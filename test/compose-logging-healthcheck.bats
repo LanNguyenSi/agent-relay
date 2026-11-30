@@ -186,9 +186,75 @@ _have_compose() {
 
 # ─── Dockerfile HEALTHCHECK ──────────────────────────────────────────────────
 
+# Reads the HEALTHCHECK command text (everything after " CMD ") from the
+# Dockerfile, so the behaviour tests below run exactly what the image runs.
+_healthcheck_cmd() {
+  sed -n 's/^HEALTHCHECK.* CMD //p' "${ROOT}/Dockerfile"
+}
+
+# _probe_url <value>: runs that command with PORT set to <value> (the literal
+# UNSET leaves it unset) and a stub wget first on PATH that records the URL it
+# was called with, then prints that URL. The stub records its last argument,
+# which is the probe URL.
+_probe_url() {
+  local cmd url_file value="$1" url
+  cmd="$(_healthcheck_cmd)"
+  [ -n "$cmd" ] || { echo "no HEALTHCHECK CMD line in the Dockerfile"; return 1; }
+  url_file="${COMPOSE_DIR}/probe-url"
+  mkdir -p "${COMPOSE_DIR}/stubbin"
+  printf '%s\n' '#!/bin/sh' 'for a in "$@"; do url="$a"; done' 'printf "%s\n" "$url" > "$WGET_URL_FILE"' \
+    > "${COMPOSE_DIR}/stubbin/wget"
+  chmod +x "${COMPOSE_DIR}/stubbin/wget"
+  rm -f "$url_file"
+  if [ "$value" = "UNSET" ]; then
+    env -u PORT PATH="${COMPOSE_DIR}/stubbin:${PATH}" WGET_URL_FILE="$url_file" sh -c "$cmd"
+  else
+    env PORT="$value" PATH="${COMPOSE_DIR}/stubbin:${PATH}" WGET_URL_FILE="$url_file" sh -c "$cmd"
+  fi
+  [ -f "$url_file" ] || { echo "the healthcheck command never called wget"; return 1; }
+  url="$(cat "$url_file")"
+  printf '%s\n' "$url"
+}
+
 @test "Dockerfile declares the HEALTHCHECK against /health" {
-  grep -qxF 'HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --start-interval=2s --retries=3 CMD wget -qO- "http://127.0.0.1:${PORT:-8222}/health" >/dev/null || exit 1' \
+  grep -qxF 'HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --start-interval=2s --retries=3 CMD p=${PORT:-}; [ -n "$(printf '"'"'%s'"'"' "$p" | tr -d '"'"' \t\n\r'"'"')" ] || p=8222; wget -qO- "http://127.0.0.1:$p/health" >/dev/null || exit 1' \
     "${ROOT}/Dockerfile"
+}
+
+@test "HEALTHCHECK probes 8222 when PORT is unset" {
+  url="$(_probe_url UNSET)"
+  echo "probed: $url"
+  [ "$url" = "http://127.0.0.1:8222/health" ]
+}
+
+@test "HEALTHCHECK probes 8222 for an empty PORT" {
+  url="$(_probe_url '')"
+  echo "probed: $url"
+  [ "$url" = "http://127.0.0.1:8222/health" ]
+}
+
+@test "HEALTHCHECK probes 8222 for a spaces-only PORT" {
+  url="$(_probe_url '   ')"
+  echo "probed: $url"
+  [ "$url" = "http://127.0.0.1:8222/health" ]
+}
+
+@test "HEALTHCHECK probes 8222 for a tab-only PORT" {
+  url="$(_probe_url "$(printf '\t')")"
+  echo "probed: $url"
+  [ "$url" = "http://127.0.0.1:8222/health" ]
+}
+
+@test "HEALTHCHECK probes 8222 for a CR/LF-only PORT" {
+  url="$(_probe_url "$(printf ' \r\n')")"
+  echo "probed: $url"
+  [ "$url" = "http://127.0.0.1:8222/health" ]
+}
+
+@test "HEALTHCHECK probes a plain-digits PORT as is" {
+  url="$(_probe_url '9000')"
+  echo "probed: $url"
+  [ "$url" = "http://127.0.0.1:9000/health" ]
 }
 
 @test ".env.example ships AUTH_TOKEN empty (no public placeholder token)" {
