@@ -91,12 +91,15 @@ export function runExec(
 
 /**
  * Trust boundary: runShell executes an arbitrary shell command string via
- * /bin/sh -c. Only call this for values that originate from .relay.yml fields
- * that are under operator control (pre_update, post_update, command). Operators
- * who have push access to .relay.yml are trusted to supply these values; they
- * are NOT safe for any user-supplied or network-derived input. All docker and
- * git invocations that accept external data must use runExec with an arg array
- * instead.
+ * /bin/sh -c. Exactly two sources of `command` are allowed: (1) .relay.yml
+ * fields under operator control (pre_update, post_update, command), where
+ * operators who have push access to .relay.yml are trusted to supply these
+ * values; and (2) fixed command strings chosen by the code itself, with no
+ * caller-, request- or config-derived part in them (the `free -m | awk` and
+ * `df -h / | awk` pipelines in GET /api/system are the example). Nothing
+ * else may reach this function: user-supplied or network-derived input is
+ * NOT safe here, and all docker and git invocations that accept external
+ * data must use runExec with an arg array instead.
  */
 export async function runShell(
   command: string,
