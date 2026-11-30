@@ -1,13 +1,21 @@
 /**
  * Pins the env schema's PORT handling after the empty-PORT hardening.
  * An empty or whitespace-only PORT is preprocessed to undefined before the
- * zod 4 default short-circuits, so it counts as unset (8222); a non-empty
- * value is coerced and must be an integer in 1..65535. The cases:
+ * zod 4 default short-circuits, so it counts as unset (8222); a non-blank
+ * value must be plain decimal digits without a leading zero and lands as an
+ * integer in 1..65535. The cases:
  *   - absent PORT / "" / "   "  -> 8222 (from the default, no coercion)
  *   - PORT="9000" or "80"       -> coerced number (a non-empty value wins
  *                                  over the default)
  *   - PORT="0", "-1", "1.5", "65536", "abc", "Infinity", "-Infinity"
  *                               -> rejected with the issue path ["PORT"]
+ *   - PORT=" 9000 ", "9000 ", "09000", "0x10", "1e3", "80.0", "+80"
+ *                               -> rejected with the issue path ["PORT"]
+ *                                  (a non-blank PORT must be plain decimal
+ *                                  digits without a leading zero, so the
+ *                                  container healthcheck probes the raw value
+ *                                  the relay actually listens on)
+ *   - PORT="1", "65535"         -> accepted (the range bounds)
  * (The old "v3 parity" case, PORT="" -> 0, was the bug: Number("") === 0
  * means "any free port" while the container healthcheck probes 8222.)
  * Error message texts are pinned verbatim because env.ts prints them to
@@ -121,5 +129,33 @@ describe("envSchema required/default fields", () => {
     const result = envSchema.safeParse({ AUTH_TOKEN: "t" });
     expect(result.success).toBe(true);
     expect(result.data?.APPS_DIR).toBe("/apps");
+  });
+});
+
+// A non-blank PORT must be plain decimal digits without a leading zero
+// (^[1-9][0-9]*$) before the integer 1..65535 range check: the image
+// healthcheck probes the raw $PORT text, so anything the relay started with
+// has to be exactly that text (see src/config/port-healthcheck.test.ts).
+describe("envSchema PORT rejects anything but plain decimal digits", () => {
+  const rejected = [" 9000 ", "9000 ", "9000\t", "0x10", "1e3", "80.0", "80,0", "09000", "+80", "٣", "1_000", "65536 ", "9 000"];
+
+  for (const port of rejected) {
+    it(`rejects the non-plain-digits PORT ${JSON.stringify(port)} with the PORT issue path`, () => {
+      const result = parsePort({ PORT: port });
+      expect(result.success).toBe(false);
+      expect(result.error?.issues[0]?.path).toEqual(["PORT"]);
+    });
+  }
+
+  it("accepts the lowest valid plain-digits PORT \"1\"", () => {
+    const result = parsePort({ PORT: "1" });
+    expect(result.success).toBe(true);
+    expect(result.data?.PORT).toBe(1);
+  });
+
+  it("accepts the highest valid plain-digits PORT \"65535\"", () => {
+    const result = parsePort({ PORT: "65535" });
+    expect(result.success).toBe(true);
+    expect(result.data?.PORT).toBe(65535);
   });
 });
