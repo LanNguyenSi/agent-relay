@@ -736,13 +736,6 @@ export function capStepOutput(output: string): string {
   return `[relay] output truncated: showing the last ${STEP_OUTPUT_MAX_CHARS} of ${total} characters\n${tail}`;
 }
 
-/**
- * Runs one deploy step. `timeoutNote` replaces the `[relay] step timed out`
- * line appended when the process was killed on its own timeout; only the
- * build-cache prune passes one, because the default line points at
- * `.relay.yml`'s `step_timeout_seconds` and is wrong for a step whose timeout
- * is fixed in code.
- */
 /** Health-check attempts when `.relay.yml` omits `health_retries` (unchanged
  * default: 5). */
 export const HEALTH_CHECK_RETRIES_DEFAULT = 5;
@@ -766,6 +759,13 @@ function healthRetryDelayMs(config: RelayConfig): number {
   );
 }
 
+/**
+ * Runs one deploy step. `timeoutNote` replaces the `[relay] step timed out`
+ * line appended when the process was killed on its own timeout; only the
+ * build-cache prune passes one, because the default line points at
+ * `.relay.yml`'s `step_timeout_seconds` and is wrong for a step whose timeout
+ * is fixed in code.
+ */
 async function runStep(name: string, fn: () => Promise<ExecResult>, timeoutNote?: string): Promise<DeployStep> {
   const start = Date.now();
   try {
