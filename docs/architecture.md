@@ -88,8 +88,10 @@ The same chain in words:
 - `src/server.ts` routes `/mcp` to the MCP transport after checking the token,
   and everything else to the Hono app that serves `GET /health` and mounts the
   `/api` router.
-- `src/api/routes.ts` and `src/mcp/server.ts` are the two surfaces: each checks
-  auth, caps and validates its input, then calls the same functions in
+- `src/api/routes.ts` and `src/mcp/server.ts` are the two surfaces. The `/api`
+  router checks auth and caps request bodies; the `/mcp` auth check lives in
+  `src/server.ts`, and `/mcp` has no body cap of its own. Each surface validates
+  its own inputs (zod schemas on the MCP side), then calls the same functions in
   `src/services/apps.ts` and records history through `src/services/history.ts`.
 - `src/services/apps.ts` resolves and contains the app directory, loads the
   app's `.relay.yml`, and hands the work to `deploy()` in `src/deploy/engine.ts`.
@@ -100,7 +102,7 @@ The same chain in words:
   the mounted socket.
 - `src/deploy/self-update.ts` is a side path from `POST /api/self-update` that
   updates the relay's own image through the same exec helper.
-- The surfaces also call the exec helper directly for the two fixed host-metric
+- The API surface also calls the exec helper directly for the two fixed host-metric
   pipelines behind `GET /api/system`, and call `src/services/history.ts` to
   append a deploy record after a deploy or rollback.
 - What lands on disk is on the right of the picture: `git` reads and writes each
@@ -114,7 +116,7 @@ The same chain in words:
 | Module | Owns | Calls |
 |--------|------|-------|
 | `src/index.ts` | process entry: reads env, builds the server, binds `PORT` | `src/server.ts` |
-| `src/server.ts` | the single HTTP server, `/mcp` routing and its auth check, `GET /health` | `src/api`, `src/mcp`, `src/config/auth.ts` |
+| `src/server.ts` | the single HTTP server, `/mcp` routing and its auth check, `GET /health`, the start-up reconcile of an interrupted self-update | `src/api`, `src/mcp`, `src/config/auth.ts`, `src/deploy/self-update.ts` |
 | `src/api/routes.ts` | every HTTP route, the `/api` auth middleware, SSE deploy streaming, deploy-id and branch pre-validation | `src/services`, `src/config`, `src/deploy/exec.ts`, `src/deploy/self-update.ts` |
 | `src/api/body-limit.ts` | the request body caps: 1 MiB, plus the computed cap for the env PUT | -- |
 | `src/mcp/server.ts` | the 5 `relay_*` tools and their zod input schemas | `src/services`, `src/config/version.ts` |
@@ -135,8 +137,9 @@ The same chain in words:
 | `src/config/version.ts` | the version and revision reported by `/health` | -- |
 
 The call direction is one way: interface to surface to services to engine to
-exec, and outward from there. The surfaces never run a command themselves
-except the fixed host-metric pipelines in `GET /api/system`; `src/deploy` never
+exec, and outward from there (the one shortcut: at start-up `src/server.ts`
+calls `src/deploy/self-update.ts` to finish the record of an interrupted
+self-update). The surfaces never run a command themselves except the fixed host-metric pipelines in `GET /api/system`; `src/deploy` never
 imports `src/api` or `src/mcp`. The one cross-layer import is
 `src/deploy/engine.ts` on `src/services/branch-name.ts`, a validator leaf with
 no imports of its own, placed there so the engine can validate an
@@ -155,7 +158,7 @@ the host apps directory). There is no database and no queue.
   time.
 - `.relay.yml` per app: the app's deploy contract (health path, compose file,
   hooks, rollback flag, timeout and retry budgets). Parsed and schema-validated
-  twice per default deploy, once before `git pull` and once after, so a commit
+  before `git pull` and again after it, so a commit
   that fixes a broken config is not gated on the stale copy.
 - `.relay-history.json`: the last 100 deploy and rollback records across all
   apps, with commit before and after, status, duration, trigger source (`api`
@@ -227,9 +230,9 @@ resolved and rejected when they land outside `APPS_DIR`. Details in
   the in-memory lock only keeps a self-update from overlapping a deploy or
   rollback. Deploys of different apps are not serialized against each other.
 - It does not terminate TLS and does not rate limit. It does not install or
-  rewrite compose files: `install.sh` writes them, the self-update path reads
-  the relay's own compose file through a read-only container, and the helper it
-  spawns only runs `docker compose up -d` for the relay service.
+  rewrite compose files: `install.sh` writes them, the self-update helper
+  container mounts the relay's compose directory read-only and only runs
+  `docker compose up -d` for the relay service.
 - It does not treat its own token as a per-app secret: a caller with the token
   can read and write any app's `.env` and run hooks as the relay user, which is
   why the shell-exec trust boundary is about branch push access, not about the
