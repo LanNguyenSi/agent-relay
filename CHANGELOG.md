@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **Two docs claims now match the code they describe.** The `auto` row of the install modes table in `docs/operations.md` documents the re-run guard: a Traefik container on :80 gives `existing-traefik`, except the installer's own Traefik (container `traefik` with `/opt/traefik/docker-compose.yml`), which stays `greenfield` so a re-run keeps its compose shape. The `stream` query param of `POST /api/apps/:name/deploy` in `docs/integration.md` is typed `string`, not `boolean`: only the exact value `true` returns the SSE stream, any other value (`1`, `TRUE`, `yes`, empty) returns the JSON answer.
 
+- **`docs/architecture.md` is a new module map.** One place that says which module of `src/` owns what and in which direction they call: interface (`src/server.ts`) to surface (`src/api`, `src/mcp`) to services (`src/services`) to the deploy engine (`src/deploy/engine.ts`) to preflight and exec, and from exec out to `git` and the Docker daemon. It lists the files the relay keeps under `APPS_DIR` (app directories, `.relay-history.json`, `.relay-self-update.json`, per-app `.env`), restates the boundaries (one `AUTH_TOKEN` on both surfaces, what may reach `/bin/sh -c` and what goes through an `execFile` argv array, what the relay never does) and links the deploy lifecycle, the endpoint reference and the knowledge bundle instead of repeating them. The README's Documentation section links it.
+
 ## [0.9.0] - 2026-11-17
 
 ### Added

@@ -63,6 +63,7 @@ That call runs `git pull`, pre-flight checks, `docker compose build`/`up`, and t
 
 ## Documentation
 
+- [docs/architecture.md](docs/architecture.md): the modules of `src/` and their call direction, what state the relay keeps, its trust boundaries and what it never does.
 - [docs/operations.md](docs/operations.md): installing on a VPS, install modes, running locally, the deploy lifecycle, runtime env vars.
 - [docs/integration.md](docs/integration.md): `.relay.yml` config reference, the HTTP API, the 5 MCP tools.
 - [docs/security.md](docs/security.md): the auth model, the shell-exec trust boundary, public vs authenticated endpoints.
