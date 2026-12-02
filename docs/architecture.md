@@ -1,0 +1,255 @@
+# Architecture
+
+agent-relay exists because deploying a Docker Compose app from an AI agent or a
+web panel otherwise means driving `ssh` and a shell: no audit trail, nothing
+checked before or after, and a private key to hand out. The relay is the daemon
+that replaces that path. It runs on the VPS next to the apps it deploys, exposes
+one HTTP API and one MCP endpoint behind one bearer token, and does the git and
+Docker work itself with pre-flight checks, a health check, and an automatic
+rollback. This document maps the code: which module owns what, which direction
+the calls go, what state the process keeps, and where the trust boundaries sit.
+Reference material (install modes, the `.relay.yml` fields, the endpoint
+reference) stays where it already lives and is linked, not copied.
+
+## Shape
+
+```mermaid
+flowchart TD
+    subgraph CALLERS["Callers"]
+        CC["MCP client, for example Claude Code"]
+        PANEL["deploy-panel"]
+        PROBE["uptime probe"]
+    end
+
+    subgraph IFACE["Interface: src/server.ts"]
+        SRV["one Node HTTP server<br/>PORT, default 8222<br/>/mcp auth, /health public"]
+    end
+
+    subgraph SURFACE["Surface modules"]
+        API["src/api/routes.ts<br/>bearer auth, body cap, HTTP routes"]
+        MCP["src/mcp/server.ts<br/>5 relay_* tools"]
+    end
+
+    subgraph SERVICES["Services: src/services"]
+        APPS["apps.ts<br/>safeAppDir, deploy, rollback, logs"]
+        HISTM["history.ts"]
+        ENVM["env.ts"]
+    end
+
+    subgraph ENGINE["Deploy engine: src/deploy"]
+        ENG["engine.ts<br/>deploy flow, operation lock, cache prune"]
+        PRE["preflight.ts<br/>8 checks, pre-pull and post-pull"]
+        SELF["self-update.ts<br/>relay image update"]
+        EXEC["exec.ts<br/>runExec argv, runShell sh -c"]
+    end
+
+    subgraph OUTSIDE["Outside the process"]
+        GIT["git CLI<br/>run on each app checkout"]
+        DOCKER["Docker daemon<br/>via the mounted socket"]
+    end
+
+    subgraph STATE["State on disk, under APPS_DIR"]
+        APPSDIR[("one directory per app<br/>checkout, compose file, .relay.yml")]
+        HIST[(".relay-history.json")]
+        SELFST[(".relay-self-update.json")]
+        APPENV[("per-app .env")]
+    end
+
+    CC -->|"/mcp"| SRV
+    PANEL -->|"/api"| SRV
+    PROBE -->|"/health"| SRV
+    SRV --> API
+    SRV --> MCP
+    API --> APPS
+    MCP --> APPS
+    API --> HISTM
+    MCP --> HISTM
+    API --> ENVM
+    API --> SELF
+    API --> EXEC
+    APPS --> ENG
+    APPS --> EXEC
+    ENG --> PRE
+    ENG --> EXEC
+    SELF --> EXEC
+    EXEC --> GIT
+    EXEC --> DOCKER
+    GIT -->|"reads and writes"| APPSDIR
+    HISTM --> HIST
+    SELF --> SELFST
+    ENVM --> APPENV
+```
+
+The same chain in words:
+
+- Callers reach one TCP port: MCP clients hit `/mcp`, deploy-panel and other
+  HTTP clients hit `/api`, uptime probes hit the public `GET /health`
+  (`src/server.ts`).
+- `src/server.ts` routes `/mcp` to the MCP transport after checking the token,
+  and everything else to the Hono app that serves `GET /health` and mounts the
+  `/api` router.
+- `src/api/routes.ts` and `src/mcp/server.ts` are the two surfaces: each checks
+  auth, caps and validates its input, then calls the same functions in
+  `src/services/apps.ts` and records history through `src/services/history.ts`.
+- `src/services/apps.ts` resolves and contains the app directory, loads the
+  app's `.relay.yml`, and hands the work to `deploy()` in `src/deploy/engine.ts`.
+- The engine drives the deploy steps, calling `src/deploy/preflight.ts` for the
+  checks and `src/deploy/exec.ts` for every command.
+- `src/deploy/exec.ts` is the only place commands leave the process: `git` runs
+  against the app's own checkout, `docker compose` against the daemon through
+  the mounted socket.
+- `src/deploy/self-update.ts` is a side path from `POST /api/self-update` that
+  updates the relay's own image through the same exec helper.
+- The surfaces also call the exec helper directly for the two fixed host-metric
+  pipelines behind `GET /api/system`, and call `src/services/history.ts` to
+  append a deploy record after a deploy or rollback.
+- What lands on disk is on the right of the picture: `git` reads and writes each
+  app's checkout, `src/services/history.ts` writes `.relay-history.json`,
+  `src/deploy/self-update.ts` writes `.relay-self-update.json`, and
+  `src/services/env.ts` rewrites each app's `.env`. All four sit under
+  `APPS_DIR`.
+
+## Modules
+
+| Module | Owns | Calls |
+|--------|------|-------|
+| `src/index.ts` | process entry: reads env, builds the server, binds `PORT` | `src/server.ts` |
+| `src/server.ts` | the single HTTP server, `/mcp` routing and its auth check, `GET /health` | `src/api`, `src/mcp`, `src/config/auth.ts` |
+| `src/api/routes.ts` | every HTTP route, the `/api` auth middleware, SSE deploy streaming, deploy-id and branch pre-validation | `src/services`, `src/config`, `src/deploy/exec.ts`, `src/deploy/self-update.ts` |
+| `src/api/body-limit.ts` | the request body caps: 1 MiB, plus the computed cap for the env PUT | -- |
+| `src/mcp/server.ts` | the 5 `relay_*` tools and their zod input schemas | `src/services`, `src/config/version.ts` |
+| `src/services/apps.ts` | app-name and path containment (`safeAppDir`), app listing and detail, deploy and rollback entrypoints, log fetch | `src/deploy/engine.ts`, `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config` |
+| `src/services/history.ts` | the deploy history file, newest 100 records, atomic writes | `src/config/env.ts` |
+| `src/services/env.ts` | read and write of each app's `.env` (flat `KEY=VALUE`) | `src/services/apps.ts` for containment |
+| `src/services/upstream.ts` | read-only upstream state per app (`git ls-remote`, cached) | `src/deploy/exec.ts` |
+| `src/services/cpu.ts` | host CPU usage from `/proc/stat` | -- |
+| `src/services/branch-name.ts`, `src/services/deploy-id.ts` | leaf validators shared across layers | -- |
+| `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config/relay.ts` |
+| `src/deploy/preflight.ts` | the 8 pre-flight checks and which phases and `force` levels they gate | `src/deploy/exec.ts` |
+| `src/deploy/exec.ts` | `runExec` (`execFile` argv) and `runShell` (`/bin/sh -c`), step timeout and output buffer budgets | -- |
+| `src/deploy/self-update.ts` | relay image update: validation, pull, state file, detached helper container | `src/deploy/engine.ts` (lock), `src/deploy/exec.ts` |
+| `src/deploy/timeouts.ts` | the 30 s bound for read-only compose and git queries | -- |
+| `src/config/env.ts` | process env parsing (`PORT`, `AUTH_TOKEN`, `APPS_DIR`), fatal on invalid | -- |
+| `src/config/auth.ts` | constant-time bearer comparison, shared by both surfaces | `src/config/env.ts` |
+| `src/config/relay.ts` | `.relay.yml` schema, parse, and compose-file containment under `APPS_DIR` | -- |
+| `src/config/version.ts` | the version and revision reported by `/health` | -- |
+
+The call direction is one way: interface to surface to services to engine to
+exec, and outward from there. The surfaces never run a command themselves
+except the fixed host-metric pipelines in `GET /api/system`; `src/deploy` never
+imports `src/api` or `src/mcp`. The one cross-layer import is
+`src/deploy/engine.ts` on `src/services/branch-name.ts`, a validator leaf with
+no imports of its own, placed there so the engine can validate an
+auto-detected branch without importing `src/services/apps.ts` and closing an
+import cycle.
+
+## Data kept
+
+Everything is plain files under `APPS_DIR` (default `/apps`, container view of
+the host apps directory). There is no database and no queue.
+
+- App directories: one direct child of `APPS_DIR` per app, each a git checkout
+  with its own compose file and `.relay.yml` (`safeAppDir` in
+  `src/services/apps.ts`, `src/config/relay.ts`). The host and container views
+  must be congruent, which is what two of the pre-flight checks test at deploy
+  time.
+- `.relay.yml` per app: the app's deploy contract (health path, compose file,
+  hooks, rollback flag, timeout and retry budgets). Parsed and schema-validated
+  twice per default deploy, once before `git pull` and once after, so a commit
+  that fixes a broken config is not gated on the stale copy.
+- `.relay-history.json`: the last 100 deploy and rollback records across all
+  apps, with commit before and after, status, duration, trigger source (`api`
+  or `mcp`) and an optional caller-supplied deploy id. Written atomically, read
+  once into memory at first use.
+- `.relay-self-update.json`: the current or last relay image-update attempt and
+  its outcome, reconciled at start-up.
+- Each app's `.env`: read and rewritten through the API as a flat key and value
+  list.
+- In memory only: the operation lock that keeps a self-update from overlapping a
+  deploy or rollback, the upstream `ls-remote` cache, and the history cache.
+  Deploy step outputs (build and log tails) are streamed and returned but only
+  the summary record is persisted.
+
+## Boundaries
+
+### One token
+
+`AUTH_TOKEN` (required, `src/config/env.ts`) is the whole auth model. It is
+compared in constant time against the `Authorization: Bearer` value in one
+helper (`src/config/auth.ts`) that both surfaces call: the `/api` middleware in
+`src/api/routes.ts` and the `/mcp` check in `src/server.ts`. The body cap is
+mounted after auth so an unauthorized request is answered before its body is
+buffered. `GET /health` is the only public route (`src/server.ts`). TLS is not
+the relay's job; whatever sits in front terminates it. See
+[security.md](security.md#api-authentication).
+
+### What runs through a shell
+
+`runShell` is `/bin/sh -c` on an arbitrary string, and its contract
+(`src/deploy/exec.ts`) admits exactly two sources:
+
+- the `.relay.yml` fields `command`, `pre_update` and `post_update`, which are
+  documented arbitrary shell under the "push access to the deployed branch"
+  trust boundary; and
+- fixed command strings chosen in the code, with no request- or
+  config-derived part in them, namely the `free` and `df` pipelines behind
+  `GET /api/system`.
+
+Everything else that carries external data goes through `runExec`, which passes
+an `execFile` argument array with no shell in between: every `git` and `docker`
+invocation in the deploy engine, the pre-flight checks, the status and log
+reads, the rollback, and the whole self-update path. `config.health` is the
+documented residual: it is interpolated into a `node -e` probe snippet that runs
+inside the app container, so it sits behind the same trust boundary as the shell
+fields but by a different mechanism. Untrusted input reaches the relay only
+after name and path validation: app names, branches, service names, commit refs
+and deploy ids are pattern-checked, and app paths and `compose_file` values are
+resolved and rejected when they land outside `APPS_DIR`. Details in
+[exec-trust-boundary.md](okf/exec-trust-boundary.md) and
+[path-containment-idiom.md](okf/path-containment-idiom.md).
+
+### What the relay never does
+
+- It opens no SSH session: it runs commands locally in its own container and
+  talks to the Docker daemon through the mounted socket, and nothing in `src/`
+  invokes `ssh`. Git's own transport may need credentials for a private remote
+  (the development compose file mounts a key directory read-only), but that is
+  git's transport, not a shell the relay drives.
+- It never writes to a git remote: the git commands it runs are `pull`,
+  `reset --hard`, `rev-parse`, `status` and `ls-remote`. No `push`, `fetch`,
+  `clone` or `commit`.
+- It resolves no app outside `APPS_DIR`: the name checks plus the path and
+  symlink containment in `src/services/apps.ts` and `src/config/relay.ts`
+  reject any app directory or `compose_file` that resolves outside it. (The
+  Docker socket it is given is host-wide, which is the point of the boundaries
+  above rather than a gap in them.)
+- It never schedules, retries or queues a deploy: one request is one run, and
+  the in-memory lock only keeps a self-update from overlapping a deploy or
+  rollback. Deploys of different apps are not serialized against each other.
+- It does not terminate TLS and does not rate limit. It does not install or
+  rewrite compose files: `install.sh` writes them, the self-update path reads
+  the relay's own compose file through a read-only container, and the helper it
+  spawns only runs `docker compose up -d` for the relay service.
+- It does not treat its own token as a per-app secret: a caller with the token
+  can read and write any app's `.env` and run hooks as the relay user, which is
+  why the shell-exec trust boundary is about branch push access, not about the
+  API.
+
+## Where the details live
+
+- [operations.md](operations.md#deploy-lifecycle): the deploy lifecycle with the
+  step-by-step diagrams (default path, every exit, the auto-rollback), install
+  modes, runtime environment variables, runtime state files.
+- [integration.md](integration.md): the `.relay.yml` reference, every HTTP
+  endpoint and response shape, the 5 MCP tools.
+- [security.md](security.md): the auth model, the shell-exec trust boundary
+  rationale, public versus authenticated endpoints.
+- [README.md](../README.md): the short pitch, the installer quick start.
+- Knowledge bundle (`docs/okf/`), the cross-file semantics no single file
+  states: [deploy-phase-model.md](okf/deploy-phase-model.md) (which check runs
+  in which phase, what `force` may skip, which config a rollback uses),
+  [exec-trust-boundary.md](okf/exec-trust-boundary.md),
+  [apps-dir-contract.md](okf/apps-dir-contract.md),
+  [health-check-reality.md](okf/health-check-reality.md),
+  [deploy-failure-surfaces.md](okf/deploy-failure-surfaces.md),
+  [path-containment-idiom.md](okf/path-containment-idiom.md).
