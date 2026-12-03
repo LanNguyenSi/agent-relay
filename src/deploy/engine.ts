@@ -66,11 +66,11 @@ export interface DeployOptions {
   /**
    * Skip non-critical preflight checks. Mirrors the API's `force` query
    * param — the critical ones (`compose_file_exists`, `health_defined`,
-   * `apps_root_mount_congruence`, `compose_bind_mount_sources_exist`)
-   * still gate: the first two because a deploy with those failing cannot
-   * succeed, the latter two because letting them through silently masks
-   * a deployed app's on-host config with an empty directory (the APPS_DIR
-   * mismatch failure class) rather than merely failing the deploy.
+   * `apps_root_mount_congruence`, `compose_bind_mount_sources_exist`,
+   * `compose_drift`) still gate: the first two because a deploy with those
+   * failing cannot succeed, the rest because letting them through masks an
+   * app's on-host config (the APPS_DIR mismatch failure class) or builds a
+   * compose file nobody pushed, rather than merely failing the deploy.
    */
   force?: boolean;
   /**
@@ -580,12 +580,12 @@ async function captureContainerLogsTail(
  *
  * `only: ROLLBACK_CRITICAL_CHECKS` restricts the battery to exactly
  * `apps_root_mount_congruence` (bucketed "pre-pull" in preflight.ts, but it
- * only probes the host/relay APPS_DIR view — nothing about `git pull`) and
+ * only probes the host/relay APPS_DIR view — nothing about `git pull`),
  * `compose_bind_mount_sources_exist` ("post-pull", validated against the
  * tree `git reset --hard` just moved to, same as a forward deploy validates
- * against the tree `git pull` just moved to). `phase: "all"` stays explicit
- * so both checks' phase buckets are visited before `only` narrows within
- * them.
+ * against the tree `git pull` just moved to) and `compose_drift` ("post-pull",
+ * compose file vs the commit the reset moved to). `phase: "all"` stays explicit
+ * so every check's phase bucket is visited before `only` narrows within them.
  *
  * Unlike `force` alone (which still RUNS every check and only changes how
  * `passed` is computed), `only` means the other 6 checks are never even
@@ -603,7 +603,7 @@ async function captureContainerLogsTail(
  * `rollback: health check`; `failure` output starts with `ROLLBACK
  * UNHEALTHY`), and the check's outcome does not change the deploy result,
  * which is already a failure. `force: true` is kept alongside `only`
- * for defense in depth: both remaining checks are critical, so it's
+ * for defense in depth: all three remaining checks are critical, so it's
  * currently a no-op on the `passed` computation, but it keeps the intent
  * ("only critical checks gate here") explicit even if a future check name
  * were added to `ROLLBACK_CRITICAL_CHECKS` without being critical.

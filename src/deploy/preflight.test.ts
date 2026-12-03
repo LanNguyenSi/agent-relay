@@ -39,19 +39,29 @@ vi.mock("node:fs/promises", () => {
   };
 });
 
+// The compose drift check reads real git and a real file; its behaviour is
+// covered against real checkouts in compose-drift.test.ts. Here it is a stub
+// that passes, so the battery's own counts and gating stay independent of it.
+vi.mock("./compose-drift.js", async () => {
+  const actual = await vi.importActual<typeof import("./compose-drift.js")>("./compose-drift.js");
+  return { ...actual, checkComposeDrift: vi.fn() };
+});
+
 // Fixed (via a vi.fn() so individual tests can override it) so
 // mount-congruence assertions on the probe token / hostname-based docker
 // inspect argv are deterministic across machines.
 vi.mock("node:crypto", () => ({ randomUUID: vi.fn(() => "test-mount-probe-token") }));
 vi.mock("node:os", () => ({ hostname: () => "relay-container-id" }));
 
-import { runPreflightChecks } from "./preflight.js";
+import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS } from "./preflight.js";
+import { checkComposeDrift, COMPOSE_DRIFT_CHECK_NAME } from "./compose-drift.js";
 import { runExec } from "./exec.js";
 import { access, readFile, stat, writeFile, unlink, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { env } from "../config/env.js";
 
 const mockRunExec = vi.mocked(runExec);
+const mockCheckComposeDrift = vi.mocked(checkComposeDrift);
 const mockAccess = vi.mocked(access);
 const mockReadFile = vi.mocked(readFile);
 const mockStat = vi.mocked(stat);
@@ -102,6 +112,12 @@ beforeEach(() => {
   mockWriteFile.mockResolvedValue(undefined);
   mockUnlink.mockResolvedValue(undefined);
   mockRealpath.mockImplementation(async (path) => String(path));
+  mockCheckComposeDrift.mockResolvedValue({
+    name: COMPOSE_DRIFT_CHECK_NAME,
+    passed: true,
+    message: "stub",
+    critical: true,
+  });
   mockRunExec.mockImplementation(async (command, args) => {
     if (command === "docker") {
       return { stdout: "abc123\n", stderr: "", exitCode: 0 }; // containers present
@@ -125,7 +141,7 @@ describe("runPreflightChecks", () => {
     const report = await runPreflightChecks({ appDir: "/app", config: baseConfig });
 
     expect(report.passed).toBe(true);
-    expect(report.checks).toHaveLength(8);
+    expect(report.checks).toHaveLength(9);
     expect(report.checks.every((c) => c.passed)).toBe(true);
   });
 
@@ -269,7 +285,7 @@ describe("runPreflightChecks", () => {
     expect(check?.critical).toBe(true);
   });
 
-  it("runs all 8 checks", async () => {
+  it("runs all 9 checks", async () => {
     const report = await runPreflightChecks({ appDir: "/app", config: baseConfig });
 
     const names = report.checks.map((c) => c.name);
@@ -281,6 +297,8 @@ describe("runPreflightChecks", () => {
     expect(names).toContain("git_remote_reachable");
     expect(names).toContain("apps_root_mount_congruence");
     expect(names).toContain("compose_bind_mount_sources_exist");
+    expect(names).toContain("compose_drift");
+    expect(names).toHaveLength(9);
   });
 
   describe("phase parameter", () => {
@@ -306,6 +324,7 @@ describe("runPreflightChecks", () => {
       expect(names).not.toContain("traefik_labels");
       expect(names).not.toContain("health_defined");
       expect(names).not.toContain("compose_bind_mount_sources_exist");
+      expect(names).not.toContain(COMPOSE_DRIFT_CHECK_NAME);
       expect(report.checks).toHaveLength(3);
     });
 
@@ -329,12 +348,13 @@ describe("runPreflightChecks", () => {
           "traefik_labels",
           "health_defined",
           "compose_bind_mount_sources_exist",
+          COMPOSE_DRIFT_CHECK_NAME,
         ]),
       );
       expect(names).not.toContain("git_clean");
       expect(names).not.toContain("git_remote_reachable");
       expect(names).not.toContain("apps_root_mount_congruence");
-      expect(report.checks).toHaveLength(5);
+      expect(report.checks).toHaveLength(6);
     });
 
     it('phase: "all" (or omitted) runs every check, preserving back-compat for the standalone preflight endpoint', async () => {
@@ -348,8 +368,8 @@ describe("runPreflightChecks", () => {
       });
       const reportDefault = await runPreflightChecks({ appDir: "/app", config: baseConfig });
 
-      expect(reportAll.checks).toHaveLength(8);
-      expect(reportDefault.checks).toHaveLength(8);
+      expect(reportAll.checks).toHaveLength(9);
+      expect(reportDefault.checks).toHaveLength(9);
       expect(reportAll.checks.map((c) => c.name).sort()).toEqual(
         reportDefault.checks.map((c) => c.name).sort(),
       );
@@ -470,7 +490,7 @@ describe("runPreflightChecks", () => {
       expect(names).toContain("git_clean");
       expect(names).toContain("git_remote_reachable");
       expect(names).toContain("containers_running");
-      expect(report.checks).toHaveLength(8);
+      expect(report.checks).toHaveLength(9);
     });
 
     it("gates on all checks named in `only` when passed together with a critical failure (force does not exempt them)", async () => {
@@ -1107,5 +1127,61 @@ describe("runPreflightChecks", () => {
       expect(check?.message).toMatch(/escapes APPS_DIR/i);
       expect(mockStat).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("compose_drift in the battery", () => {
+  const driftRefusal = {
+    name: COMPOSE_DRIFT_CHECK_NAME,
+    passed: false,
+    message: "docker-compose.yml differs from commit abc",
+    critical: true,
+  };
+  const driftWarning = {
+    name: COMPOSE_DRIFT_CHECK_NAME,
+    passed: true,
+    message: "WARNING: not tracked",
+    critical: true,
+  };
+
+  it("runs in the post-pull and the all phase, never pre-pull, with the app dir and the compose file", async () => {
+    await runPreflightChecks({ appDir: "/app", config: { ...baseConfig, compose_file: "deploy/c.yml" }, phase: "post-pull" });
+    expect(mockCheckComposeDrift.mock.calls).toEqual([["/app", "deploy/c.yml"]]);
+
+    mockCheckComposeDrift.mockClear();
+    await runPreflightChecks({ appDir: "/app", config: baseConfig, phase: "all" });
+    expect(mockCheckComposeDrift).toHaveBeenCalledTimes(1);
+
+    mockCheckComposeDrift.mockClear();
+    await runPreflightChecks({ appDir: "/app", config: baseConfig, phase: "pre-pull" });
+    expect(mockCheckComposeDrift).not.toHaveBeenCalled();
+  });
+
+  for (const force of [false, true]) {
+    it(`a refusal blocks the report with force: ${force}`, async () => {
+      mockCheckComposeDrift.mockResolvedValue(driftRefusal);
+      const report = await runPreflightChecks({ appDir: "/app", config: baseConfig, phase: "post-pull", force });
+      expect(report.passed).toBe(false);
+      expect(report.checks.find((c) => c.name === COMPOSE_DRIFT_CHECK_NAME)).toEqual(driftRefusal);
+    });
+
+    it(`a warning does not block the report with force: ${force}`, async () => {
+      mockCheckComposeDrift.mockResolvedValue(driftWarning);
+      const report = await runPreflightChecks({ appDir: "/app", config: baseConfig, phase: "post-pull", force });
+      expect(report.passed).toBe(true);
+      expect(report.checks.find((c) => c.name === COMPOSE_DRIFT_CHECK_NAME)).toEqual(driftWarning);
+    });
+  }
+
+  it("is one of the checks a rollback is gated on, and `only` with them runs exactly those", async () => {
+    expect(ROLLBACK_CRITICAL_CHECKS).toContain(COMPOSE_DRIFT_CHECK_NAME);
+    const report = await runPreflightChecks({
+      appDir: "/apps/app",
+      config: baseConfig,
+      only: ROLLBACK_CRITICAL_CHECKS,
+    });
+    expect(report.checks.map((c) => c.name).sort()).toEqual(
+      ["apps_root_mount_congruence", COMPOSE_DRIFT_CHECK_NAME, "compose_bind_mount_sources_exist"].sort(),
+    );
   });
 });

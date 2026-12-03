@@ -769,7 +769,7 @@ describe("rollbackApp — preflight gate", () => {
     expect(upCall?.[3]).toEqual({ timeoutMs: 900_000 });
   });
 
-  it("runs preflight with phase: 'all', force: true, only: the two critical rollback checks against the app dir before gating", async () => {
+  it("runs preflight with phase: 'all', force: true, only: the critical rollback checks against the app dir before gating", async () => {
     mockRunPreflightChecks.mockResolvedValue({ passed: true, checks: [] });
 
     await rollbackApp("myapp");
@@ -779,8 +779,9 @@ describe("rollbackApp — preflight gate", () => {
     expect(callArgs.phase).toBe("all");
     expect(callArgs.force).toBe(true);
     expect(callArgs.config).toEqual(fakeConfig);
-    // MED-3: the rollback gate must restrict the battery to exactly the two
-    // checks that catch the DooD host/relay APPS_DIR mismatch — the other 6
+    // MED-3: the rollback gate must restrict the battery to exactly the
+    // critical checks (the two that catch the DooD host/relay APPS_DIR
+    // mismatch, and the compose drift check) — the other 6
     // (git-pull-only or non-critical signal) must never even be requested,
     // since an emergency rollback shouldn't wait on runExec calls (300s
     // timeout each) that buy it nothing. Negative control: deleting `only`
@@ -789,6 +790,7 @@ describe("rollbackApp — preflight gate", () => {
     expect(callArgs.only).toEqual([
       "apps_root_mount_congruence",
       "compose_bind_mount_sources_exist",
+      "compose_drift",
     ]);
   });
 

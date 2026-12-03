@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Real git against repositories created under the OS temp directory. runExec
 // is the real implementation wrapped in a spy, so the tests can assert both
@@ -18,6 +19,7 @@ vi.mock("../deploy/exec.js", async () => {
 import { runExec } from "../deploy/exec.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "../deploy/timeouts.js";
 import { isFullCommitSha, readCommittedFile, resolveHeadCommit } from "./committed-file.js";
+import { GIT_EXCERPT_MAX_CHARS } from "./git-failure.js";
 import {
   loadCommittedRelayConfig,
   loadHeadRelayConfig,
@@ -70,8 +72,12 @@ async function initRepo(root: string, name: string): Promise<string> {
   return repo;
 }
 
+// git runs through `env LC_ALL=C git ...` so its messages are untranslated;
+// this returns the git argv of those calls, the `env LC_ALL=C git` prefix cut off.
 function gitCalls(): string[][] {
-  return mockRunExec.mock.calls.filter(([command]) => command === "git").map(([, args]) => args);
+  return mockRunExec.mock.calls
+    .filter(([command, args]) => command === "env" && args[0] === "LC_ALL=C" && args[1] === "git")
+    .map(([, args]) => args.slice(2));
 }
 
 const MAX = 64;
@@ -119,13 +125,18 @@ describe("readCommittedFile (real git)", { timeout: TIMEOUT_MS }, () => {
     });
   });
 
-  it("runs exactly two argv-only git cat-file calls, size first, both bounded", async () => {
+  it("runs exactly two argv-only git cat-file calls under LC_ALL=C, size first, both bounded", async () => {
     await readCommittedFile(repo, sha, ".relay.yml", { maxBytes: MAX });
     expect(mockRunExec.mock.calls).toEqual([
-      ["git", ["cat-file", "-s", `${sha}:./.relay.yml`], repo, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS }],
       [
-        "git",
-        ["cat-file", "blob", `${sha}:./.relay.yml`],
+        "env",
+        ["LC_ALL=C", "git", "cat-file", "-s", `${sha}:./.relay.yml`],
+        repo,
+        { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS },
+      ],
+      [
+        "env",
+        ["LC_ALL=C", "git", "cat-file", "blob", `${sha}:./.relay.yml`],
         repo,
         { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS, maxBufferBytes: MAX },
       ],
@@ -152,22 +163,25 @@ describe("readCommittedFile (real git)", { timeout: TIMEOUT_MS }, () => {
 
   it("only in the working tree (untracked): missing", async () => {
     await writeFile(join(repo, "untracked.yml"), "name: planted\nhealth: /planted\n");
-    await expect(readCommittedFile(repo, sha, "untracked.yml", { maxBytes: MAX })).resolves.toEqual({
+    await expect(readCommittedFile(repo, sha, "untracked.yml", { maxBytes: MAX })).resolves.toMatchObject({
       kind: "missing",
+      failure: { kind: "unknown-object" },
     });
   });
 
   it("neither committed nor on disk: missing", async () => {
-    await expect(readCommittedFile(repo, sha, "nope.yml", { maxBytes: MAX })).resolves.toEqual({
+    await expect(readCommittedFile(repo, sha, "nope.yml", { maxBytes: MAX })).resolves.toMatchObject({
       kind: "missing",
+      failure: { kind: "unknown-object" },
     });
   });
 
   it("staged but not committed: missing", async () => {
     await writeFile(join(repo, "staged.yml"), "name: staged\nhealth: /staged\n");
     git(repo, "add", "staged.yml");
-    await expect(readCommittedFile(repo, sha, "staged.yml", { maxBytes: MAX })).resolves.toEqual({
+    await expect(readCommittedFile(repo, sha, "staged.yml", { maxBytes: MAX })).resolves.toMatchObject({
       kind: "missing",
+      failure: { kind: "unknown-object" },
     });
   });
 
@@ -187,15 +201,16 @@ describe("readCommittedFile (real git)", { timeout: TIMEOUT_MS }, () => {
   it("a well-formed SHA that names no commit in the repository: missing", async () => {
     await expect(
       readCommittedFile(repo, "0123456789abcdef0123456789abcdef01234567", ".relay.yml", { maxBytes: MAX }),
-    ).resolves.toEqual({ kind: "missing" });
+    ).resolves.toMatchObject({ kind: "missing", failure: { kind: "unknown-object" } });
   });
 
-  it("a directory that is not a git repository: missing", async () => {
+  it("a directory that is not a git repository: unreadable, named not-a-repository", async () => {
     const plain = resolve(root, "plain");
     await mkdir(plain);
     await writeFile(join(plain, ".relay.yml"), COMMITTED);
-    await expect(readCommittedFile(plain, sha, ".relay.yml", { maxBytes: MAX })).resolves.toEqual({
-      kind: "missing",
+    await expect(readCommittedFile(plain, sha, ".relay.yml", { maxBytes: MAX })).resolves.toMatchObject({
+      kind: "unreadable",
+      failure: { kind: "not-a-repository" },
     });
   });
 
@@ -234,8 +249,9 @@ describe("readCommittedFile (real git)", { timeout: TIMEOUT_MS }, () => {
     const withDir = commitAll(repo, "add dir");
     // A cap well above git's one-line error: the buffer cap of the read also
     // bounds stderr, and a cap below that line would report too_large instead.
-    await expect(readCommittedFile(repo, withDir, "dir.yml", { maxBytes: 4096 })).resolves.toEqual({
+    await expect(readCommittedFile(repo, withDir, "dir.yml", { maxBytes: 4096 })).resolves.toMatchObject({
       kind: "unreadable",
+      failure: { kind: "other" },
     });
   });
 
@@ -290,6 +306,7 @@ describe("readCommittedFile: git answers that real git does not give on demand",
     mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 1, killReason: "timeout" });
     await expect(readCommittedFile(root, SHA, ".relay.yml", { maxBytes: MAX })).resolves.toEqual({
       kind: "unreadable",
+      failure: { kind: "timeout", excerpt: "" },
     });
     expect(mockRunExec).toHaveBeenCalledTimes(1);
   });
@@ -330,6 +347,7 @@ describe("readCommittedFile: git answers that real git does not give on demand",
         .mockResolvedValueOnce({ stdout: "partial", stderr: "", exitCode, killReason: "timeout" });
       await expect(readCommittedFile(root, SHA, ".relay.yml", { maxBytes: MAX })).resolves.toEqual({
         kind: "unreadable",
+        failure: { kind: "timeout", excerpt: "" },
       });
     });
   }
@@ -338,6 +356,7 @@ describe("readCommittedFile: git answers that real git does not give on demand",
     mockRunExec.mockResolvedValueOnce({ stdout: "10\n", stderr: "", exitCode: 0, killReason: "timeout" });
     await expect(readCommittedFile(root, SHA, ".relay.yml", { maxBytes: MAX })).resolves.toEqual({
       kind: "unreadable",
+      failure: { kind: "timeout", excerpt: "" },
     });
     expect(mockRunExec).toHaveBeenCalledTimes(1);
   });
@@ -357,6 +376,7 @@ describe("readCommittedFile: git answers that real git does not give on demand",
       .mockResolvedValueOnce({ stdout: "name: x\nhealth: /h\n", stderr: "fatal: bad file", exitCode: 128 });
     await expect(readCommittedFile(root, SHA, ".relay.yml", { maxBytes: MAX })).resolves.toEqual({
       kind: "unreadable",
+      failure: { kind: "other", excerpt: "fatal: bad file" },
     });
   });
 });
@@ -368,36 +388,87 @@ describe("resolveHeadCommit", { timeout: TIMEOUT_MS }, () => {
     const sha = commitAll(repo, "first");
     mockRunExec.mockClear();
 
-    await expect(resolveHeadCommit(repo)).resolves.toBe(sha);
+    await expect(resolveHeadCommit(repo)).resolves.toEqual({ kind: "sha", sha });
     expect(mockRunExec.mock.calls).toEqual([
-      ["git", ["rev-parse", "--verify", "HEAD"], repo, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS }],
+      [
+        "env",
+        ["LC_ALL=C", "git", "rev-parse", "--verify", "-q", "HEAD"],
+        repo,
+        { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS },
+      ],
     ]);
   });
 
-  it("returns null for a directory that is not a git repository", async () => {
+  it("names a directory that is not a git repository", async () => {
     const plain = resolve(root, "plain");
     await mkdir(plain);
-    await expect(resolveHeadCommit(plain)).resolves.toBeNull();
+    await expect(resolveHeadCommit(plain)).resolves.toMatchObject({
+      kind: "failed",
+      failure: { kind: "not-a-repository", excerpt: expect.stringContaining("not a git repository") },
+    });
   });
 
-  it("returns null for a repository without a commit", async () => {
+  it("names a repository without a commit by exit status, with no message to read", async () => {
     const repo = await initRepo(root, "empty");
-    await expect(resolveHeadCommit(repo)).resolves.toBeNull();
+    await expect(resolveHeadCommit(repo)).resolves.toEqual({
+      kind: "failed",
+      failure: { kind: "no-head", excerpt: "" },
+    });
   });
 
-  it("returns null when git exits non-zero, even with a SHA on stdout", async () => {
+  it("names a repository owned by another user as dubious ownership", async () => {
+    const repo = await initRepo(root, "owned");
+    await writeFile(join(repo, "f"), "x\n");
+    commitAll(repo, "first");
+    const previous = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+    // git's own switch for exactly this refusal; a fixture cannot chown to another user.
+    process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+    try {
+      await expect(resolveHeadCommit(repo)).resolves.toMatchObject({
+        kind: "failed",
+        failure: { kind: "dubious-ownership", excerpt: expect.stringContaining("dubious ownership") },
+      });
+    } finally {
+      if (previous === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+      else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = previous;
+    }
+  });
+
+  it("names a git that was killed by its timeout, whatever the exit status", async () => {
+    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 1, killReason: "timeout" });
+    await expect(resolveHeadCommit(root)).resolves.toEqual({
+      kind: "failed",
+      failure: { kind: "timeout", excerpt: "" },
+    });
+  });
+
+  it("does not take exit status 1 for an empty checkout when git printed a message", async () => {
+    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "spawn env ENOENT", exitCode: 1 });
+    await expect(resolveHeadCommit(root)).resolves.toEqual({
+      kind: "failed",
+      failure: { kind: "other", excerpt: "spawn env ENOENT" },
+    });
+  });
+
+  it("names any other non-zero exit as other, even with a SHA on stdout", async () => {
     mockRunExec.mockResolvedValueOnce({
       stdout: "0123456789abcdef0123456789abcdef01234567\n",
-      stderr: "",
+      stderr: "fatal: something else",
       exitCode: 128,
     });
-    await expect(resolveHeadCommit(root)).resolves.toBeNull();
+    await expect(resolveHeadCommit(root)).resolves.toEqual({
+      kind: "failed",
+      failure: { kind: "other", excerpt: "fatal: something else" },
+    });
   });
 
   for (const stdout of ["HEAD\n", "abc123\n", `${"0".repeat(64)}\n`, ""]) {
-    it(`returns null when git prints ${JSON.stringify(stdout)} instead of a full SHA`, async () => {
+    it(`fails when git prints ${JSON.stringify(stdout)} instead of a full SHA`, async () => {
       mockRunExec.mockResolvedValueOnce({ stdout, stderr: "", exitCode: 0 });
-      await expect(resolveHeadCommit(root)).resolves.toBeNull();
+      await expect(resolveHeadCommit(root)).resolves.toMatchObject({
+        kind: "failed",
+        failure: { kind: "other" },
+      });
     });
   }
 });
@@ -590,7 +661,7 @@ describe("loadHeadRelayConfig (real git)", { timeout: TIMEOUT_MS }, () => {
     mockRunExec.mockClear();
     await expect(loadHeadRelayConfig(repo)).resolves.toMatchObject({ name: "first" });
     expect(gitCalls()).toEqual([
-      ["rev-parse", "--verify", "HEAD"],
+      ["rev-parse", "--verify", "-q", "HEAD"],
       ["cat-file", "-s", `${first}:./.relay.yml`],
       ["cat-file", "blob", `${first}:./.relay.yml`],
     ]);
@@ -625,5 +696,138 @@ describe("loadHeadRelayConfig (real git)", { timeout: TIMEOUT_MS }, () => {
   it("refuses a repository without a commit", async () => {
     await writeFile(join(repo, ".relay.yml"), "name: uncommitted\nhealth: /h\n");
     await expect(loadHeadRelayConfig(repo)).rejects.toThrow(/could not name the checked-out commit/);
+  });
+});
+
+// What a deployer reads when the committed `.relay.yml` cannot be loaded: the
+// message names the failure kind and carries git's own words as a bounded,
+// escaped, single-line excerpt. Real git where it can be made to fail on
+// demand, a stubbed answer for the rest.
+describe("load errors name the git failure kind", { timeout: TIMEOUT_MS }, () => {
+  const SHA = "0123456789abcdef0123456789abcdef01234567";
+  const EXCERPT_AT = "git said: ";
+
+  async function messageOf(promise: Promise<unknown>): Promise<string> {
+    const err = await promise.then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(RelayConfigError);
+    return (err as RelayConfigError).message;
+  }
+
+  function excerptOf(message: string): string {
+    const at = message.indexOf(EXCERPT_AT);
+    expect(at).toBeGreaterThan(-1);
+    return message.slice(at + EXCERPT_AT.length);
+  }
+
+  let repo: string;
+
+  beforeEach(async () => {
+    repo = await initRepo(resolve(root, "apps"), "my-app");
+  });
+
+  it("no HEAD: a checkout without a commit", async () => {
+    await writeFile(join(repo, ".relay.yml"), "name: uncommitted\nhealth: /h\n");
+    const message = await messageOf(loadHeadRelayConfig(repo));
+    expect(message).toContain("no-head (the checkout has no commit yet)");
+    expect(message).not.toContain(EXCERPT_AT);
+  });
+
+  it("unknown object: the path is not in the commit, with git's own words", async () => {
+    await writeFile(join(repo, "README"), "x\n");
+    const sha = commitAll(repo, "no config");
+    const message = await messageOf(loadCommittedRelayConfig(repo, sha));
+    expect(message).toContain("unknown-object");
+    expect(excerptOf(message)).toMatch(/^fatal: path '\.relay\.yml' (does not exist in|exists on disk, but not in) /);
+  });
+
+  it("dubious ownership: a checkout owned by another user", async () => {
+    await writeFile(join(repo, ".relay.yml"), "name: owned\nhealth: /h\n");
+    commitAll(repo, "add config");
+    const previous = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+    process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+    try {
+      const message = await messageOf(loadHeadRelayConfig(repo));
+      expect(message).toContain("dubious-ownership");
+      expect(excerptOf(message)).toContain("fatal: detected dubious ownership in repository at");
+    } finally {
+      if (previous === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+      else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = previous;
+    }
+  });
+
+  // docs/operations.md says what a deploy prints for a checkout git refuses
+  // as dubious; the text the code produces must be the text the doc quotes.
+  it("dubious ownership: the text docs/operations.md quotes is the text the deploy path prints", async () => {
+    await writeFile(join(repo, ".relay.yml"), "name: owned\nhealth: /h\n");
+    commitAll(repo, "add config");
+    const previous = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+    process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+    let message: string;
+    try {
+      message = await messageOf(loadHeadRelayConfig(repo));
+    } finally {
+      if (previous === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+      else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = previous;
+    }
+    const quoted = message.slice(0, message.indexOf(EXCERPT_AT) + EXCERPT_AT.length).replace(repo, "<dir>");
+    const operations = await readFile(
+      fileURLToPath(new URL("../../docs/operations.md", import.meta.url)),
+      "utf8",
+    );
+    expect(quoted).toMatch(/^Cannot read \.relay\.yml from a commit in <dir>: git could not name the checked-out commit: dubious-ownership \(/);
+    expect(operations).toContain(quoted);
+    expect(operations).toContain(`${EXCERPT_AT}fatal: detected dubious ownership in repository at '<dir>'`);
+    expect(excerptOf(message)).toContain("fatal: detected dubious ownership in repository at '");
+  });
+
+  it("not a repository: a plain directory", async () => {
+    const plain = resolve(root, "apps", "plain-app");
+    await mkdir(plain, { recursive: true });
+    const message = await messageOf(loadHeadRelayConfig(plain));
+    expect(message).toContain("not-a-repository");
+    expect(excerptOf(message)).toContain("not a git repository");
+  });
+
+  it("timeout: git killed while naming the commit", async () => {
+    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 1, killReason: "timeout" });
+    const message = await messageOf(loadHeadRelayConfig(repo));
+    expect(message).toContain("timeout (git did not answer within 30 seconds)");
+  });
+
+  it("timeout: git killed while reading the committed file", async () => {
+    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 1, killReason: "timeout" });
+    const message = await messageOf(loadCommittedRelayConfig(repo, SHA));
+    expect(message).toContain("timeout (git did not answer within 30 seconds)");
+  });
+
+  it("other: an unrecognised failure of the commit lookup", async () => {
+    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "fatal: something unexpected\n", exitCode: 128 });
+    const message = await messageOf(loadHeadRelayConfig(repo));
+    expect(message).toContain("other (git failed)");
+    expect(excerptOf(message)).toBe("fatal: something unexpected");
+  });
+
+  it("other: an unrecognised failure of the file read", async () => {
+    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "fatal: something unexpected\n", exitCode: 128 });
+    const message = await messageOf(loadCommittedRelayConfig(repo, SHA));
+    expect(message).toContain("other (git failed)");
+    expect(excerptOf(message)).toBe("fatal: something unexpected");
+  });
+
+  it("an stderr with a line break, an escape sequence and 10 KiB of text gives one line within the bound", async () => {
+    const stderr = `fatal: first line\n\u001b[31mred\u001b[0m\r\n${"x".repeat(10 * 1024)}\n`;
+    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr, exitCode: 128 });
+    const message = await messageOf(loadHeadRelayConfig(repo));
+
+    // eslint-disable-next-line no-control-regex
+    expect(message).not.toMatch(/[\u0000-\u001f\u007f]/);
+    const excerpt = excerptOf(message);
+    expect(excerpt.length).toBeLessThanOrEqual(GIT_EXCERPT_MAX_CHARS);
+    expect(excerpt.startsWith("fatal: first line\\n\\x1b[31mred\\x1b[0m\\r\\nxxx")).toBe(true);
+    expect(excerpt.endsWith("...")).toBe(true);
+    expect(message.length).toBeLessThan(repo.length + 600);
   });
 });

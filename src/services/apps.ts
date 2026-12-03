@@ -446,14 +446,14 @@ async function rollbackAppInner(
   // bind-mount directory over a deployed app's config) applies just as much
   // to this standalone rollback path as it does to auto-rollback or a
   // forward deploy. `only: ROLLBACK_CRITICAL_CHECKS` restricts the battery
-  // to exactly `apps_root_mount_congruence` and
-  // `compose_bind_mount_sources_exist` — the other checks
+  // to exactly the three in ROLLBACK_CRITICAL_CHECKS (the mount congruence,
+  // the bind-mount sources and `compose_drift`) — the other checks
   // (`git_clean`/`git_remote_reachable` protect a `git pull`, which this
   // function never runs; the rest are non-critical signal) are never even
   // started, so this emergency-restore path isn't waiting on runExec calls
   // (300s timeout each) that buy it nothing. `phase: "all"` stays explicit
-  // so both checks' phase buckets (pre-pull and post-pull) are visited —
-  // `only` then narrows within that to just the two.
+  // so every phase bucket (pre-pull and post-pull) is visited —
+  // `only` then narrows within that to just those three.
   const preflight = await runPreflightChecks({
     appDir: dir,
     config,

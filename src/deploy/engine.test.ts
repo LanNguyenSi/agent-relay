@@ -999,17 +999,18 @@ describe("deploy — auto-rollback preflight gate", () => {
     expect(rollbackSteps.slice(0, 4).every((s) => s.status === "success")).toBe(true);
     expect(rollbackSteps[4]?.status).toBe("failure");
 
-    // Rollback preflight must be gated by exactly the two critical checks —
-    // apps_root_mount_congruence ("pre-pull" bucket) and
-    // compose_bind_mount_sources_exist ("post-pull" bucket) — via `only`,
-    // with `phase: "all"` so both buckets are visited and `force: true` for
-    // defense in depth. The other 6 checks (git-pull-only or non-critical
-    // signal) must not even be requested.
+    // Rollback preflight must be gated by exactly the three critical checks:
+    // apps_root_mount_congruence ("pre-pull" bucket),
+    // compose_bind_mount_sources_exist and compose_drift ("post-pull" bucket),
+    // via `only`, with `phase: "all"` so both buckets are visited and
+    // `force: true` for defense in depth. The other 6 checks (git-pull-only
+    // or non-critical signal) must not even be requested.
     const rollbackPreflightCall = mockRunPreflightChecks.mock.calls.find((c) => c[0].phase === "all");
     expect(rollbackPreflightCall?.[0].force).toBe(true);
     expect(rollbackPreflightCall?.[0].only).toEqual([
       "apps_root_mount_congruence",
       "compose_bind_mount_sources_exist",
+      "compose_drift",
     ]);
   });
 });

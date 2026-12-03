@@ -7,6 +7,7 @@ import type { RelayConfig } from "../config/relay.js";
 import { readBoundedRegularFile } from "../config/bounded-file.js";
 import { yamlErrorPosition } from "../config/yaml-error.js";
 import { runExec } from "./exec.js";
+import { checkComposeDrift, COMPOSE_DRIFT_CHECK_NAME } from "./compose-drift.js";
 import { env } from "../config/env.js";
 
 export interface PreflightCheck {
@@ -59,21 +60,22 @@ export interface PreflightOptions {
 }
 
 /**
- * The two critical checks that catch the DooD host/relay `APPS_DIR`
- * mismatch (2026-07-15 incident class) — `apps_root_mount_congruence` and
- * `compose_bind_mount_sources_exist` — and nothing else. Shared by both
- * rollback gates (`rollbackApp` in `services/apps.ts` and
- * `rollbackIfEnabled` in `deploy/engine.ts`) via `only`, so the two paths
- * can't drift on which checks a rollback is gated on. The other 6 checks
- * (`git_clean`, `git_remote_reachable`, `compose_file_exists`,
- * `containers_running`, `traefik_labels`, `health_defined`) either protect
- * `git pull` (which a rollback never runs) or are non-critical signal —
- * gating a rollback on them, or even just running them before restoring
- * the last-known-good containers, buys nothing but latency.
+ * The critical checks a rollback is gated on, and nothing else: the two
+ * that catch the DooD host/relay `APPS_DIR` mismatch (2026-07-15 incident
+ * class), `apps_root_mount_congruence` and `compose_bind_mount_sources_exist`,
+ * and `compose_drift` (see compose-drift.ts). Shared by both rollback gates
+ * (`rollbackApp` in `services/apps.ts` and `rollbackIfEnabled` in
+ * `deploy/engine.ts`) via `only`, so the two paths can't drift on which
+ * checks a rollback is gated on. The other 6 checks (`git_clean`,
+ * `git_remote_reachable`, `compose_file_exists`, `containers_running`,
+ * `traefik_labels`, `health_defined`) either protect `git pull` (which a
+ * rollback never runs) or are non-critical signal; gating a rollback on
+ * them buys nothing but latency.
  */
 export const ROLLBACK_CRITICAL_CHECKS: readonly string[] = [
   "apps_root_mount_congruence",
   "compose_bind_mount_sources_exist",
+  COMPOSE_DRIFT_CHECK_NAME,
 ];
 
 export async function runPreflightChecks(options: PreflightOptions): Promise<PreflightReport> {
@@ -93,6 +95,7 @@ export async function runPreflightChecks(options: PreflightOptions): Promise<Pre
     if (include("traefik_labels")) tasks.push(checkTraefikLabels(appDir, config.compose_file));
     if (include("health_defined")) tasks.push(checkHealthDefined(config));
     if (include("compose_bind_mount_sources_exist")) tasks.push(checkComposeBindMountSourcesExist(appDir, config.compose_file));
+    if (include(COMPOSE_DRIFT_CHECK_NAME)) tasks.push(checkComposeDrift(appDir, config.compose_file));
   }
   const checks = await Promise.all(tasks);
 

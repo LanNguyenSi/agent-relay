@@ -1,9 +1,9 @@
 ---
 type: invariant
 title: Deploy preflight phase model — which checks run when, and rollback's config source
-description: runPreflightChecks splits its 8 checks across pre-pull/post-pull/all phases by when each check has signal; force bypasses only non-critical checks; only (PR #73) restricts the battery to named checks regardless of phase, skipping the excluded checks' runExec calls entirely rather than just discarding their results — both rollback gates use it to run only the two critical checks; auto-rollback always reruns against prePullConfig/preCommandConfig, never the post-pull reloaded config, even when the new commit disabled rollback, while the standalone rollbackApp re-reads .relay.yml from the commit it resets to.
+description: runPreflightChecks splits its 9 checks across pre-pull/post-pull/all phases by when each check has signal; force bypasses only non-critical checks; only (PR #73) restricts the battery to named checks regardless of phase, skipping the excluded checks' runExec calls entirely rather than just discarding their results — both rollback gates use it to run only the three critical rollback checks; auto-rollback always reruns against prePullConfig/preCommandConfig, never the post-pull reloaded config, even when the new commit disabled rollback, while the standalone rollbackApp re-reads .relay.yml from the commit it resets to.
 tags: [deploy, preflight, phases, rollback, force, only]
-timestamp: 2026-12-03T09:42:19Z
+timestamp: 2026-12-03T15:22:43Z
 sources:
   - src/deploy/preflight.ts
   - src/deploy/engine.ts
@@ -13,9 +13,9 @@ sources:
 
 # Deploy preflight phase model — which checks run when, and rollback's config source
 
-`runPreflightChecks` (`src/deploy/preflight.ts:79-104`) does not always run all 8 checks. A `phase` option (`PreflightPhase = "pre-pull" | "post-pull" | "all"`, default `"all"`) selects a subset, because half the checks only have signal against one side of `git pull`.
+`runPreflightChecks` (`src/deploy/preflight.ts:81-107`) does not always run all 9 checks. A `phase` option (`PreflightPhase = "pre-pull" | "post-pull" | "all"`, default `"all"`) selects a subset, because half the checks only have signal against one side of `git pull`.
 
-## The 8 checks, by phase
+## The 9 checks, by phase
 
 Pre-pull (`phase === "pre-pull" || "all"`), against the tree as it sits before any pull:
 
@@ -29,19 +29,20 @@ Post-pull (`phase === "post-pull" || "all"`), against the freshly-pulled tree an
 - `containers_running` — non-critical.
 - `traefik_labels` — non-critical.
 - `health_defined` — critical.
-- `compose_bind_mount_sources_exist` — **critical**. Post-pull placement means a `.relay.yml`/compose fix that lands in the same commit as a new bind-mount path is checked against the tree that actually has it (`preflight.ts:404-417`).
+- `compose_bind_mount_sources_exist` — **critical**. Post-pull placement means a `.relay.yml`/compose fix that lands in the same commit as a new bind-mount path is checked against the tree that actually has it (`preflight.ts:407-420`).
+- `compose_drift`: **critical**. Compares the compose file in the working tree with the file at the checked-out commit, just before `compose build` (`src/deploy/compose-drift.ts`; what it does and does not cover is in [docs/security.md](../security.md#relayyml-shell-exec-trust-boundary)). A tracked file that differs, or a git failure, refuses the build even with `force`; an untracked file or one outside the app checkout passes with a `WARNING:` message, and so does a difference in line endings alone (CRLF against LF, decided in-process on the bytes read, without asking git; `ident`, `working-tree-encoding` and `filter` conversions are drift). The commit decides the path too: every directory on the compose path is looked up with `git ls-tree`, a symlink there must be the same symlink at the commit (it is then followed by its committed link text), and a tracked directory replaced by a symlink is refused.
 
 `checkGitClean` and `checkGitRemoteReachable` are tautologies after a successful pull (a pull that succeeded already proves the tree is clean and the remote reachable), which is why the default flow runs them only pre-pull rather than in both slices — re-running them post-pull would just duplicate signal (`engine.ts:234-236`).
 
 ## Force: which checks it can skip, and why two can't be skipped
 
-`runPreflightChecks` gates on **all** checks by default, or only **critical** checks when `force: true` (`preflight.ts:99-101`):
+`runPreflightChecks` gates on **all** checks by default, or only **critical** checks when `force: true` (`preflight.ts:102-104`):
 
 ```
 passed = force ? checks.filter(c => c.critical).every(c => c.passed) : checks.every(c => c.passed)
 ```
 
-Four of the 8 are critical and survive `force`: `compose_file_exists`, `health_defined`, `apps_root_mount_congruence`, `compose_bind_mount_sources_exist`. The `DeployOptions.force` JSDoc (`engine.ts:66-75`) states the rationale for the two APPS_DIR checks explicitly: `compose_file_exists`/`health_defined` are critical because a deploy simply cannot succeed without them, but `apps_root_mount_congruence` and `compose_bind_mount_sources_exist` are critical for a different reason — letting either through **silently masks a deployed app's on-host config with an empty directory** (the APPS_DIR mismatch failure class: the docker daemon auto-creates a missing bind-mount source as an empty directory rather than erroring) instead of merely failing the deploy. `force` is "I know what I'm doing, skip the git checks", not "let a mount mismatch corrupt my app's on-disk config" — those are different risk classes, so force's semantics deliberately does not extend to them (`engine.ts:148-156`).
+Five of the 9 are critical and survive `force`: `compose_file_exists`, `health_defined`, `apps_root_mount_congruence`, `compose_bind_mount_sources_exist`, `compose_drift`. The `DeployOptions.force` JSDoc (`engine.ts:66-75`) states the rationale for the two APPS_DIR checks explicitly: `compose_file_exists`/`health_defined` are critical because a deploy simply cannot succeed without them, but `apps_root_mount_congruence` and `compose_bind_mount_sources_exist` are critical for a different reason — letting either through **silently masks a deployed app's on-host config with an empty directory** (the APPS_DIR mismatch failure class: the docker daemon auto-creates a missing bind-mount source as an empty directory rather than erroring) instead of merely failing the deploy. `force` is "I know what I'm doing, skip the git checks", not "let a mount mismatch corrupt my app's on-disk config" — those are different risk classes, so force's semantics deliberately does not extend to them (`engine.ts:148-156`). `compose_drift` is critical for the same reason: it stops a compose file nobody pushed from being built, and the JSDoc names it among the checks that still gate.
 
 ## Auto-rollback always uses the pre-pull (or pre-command) config, never the reloaded one
 
@@ -54,33 +55,33 @@ This is deliberate, not an oversight: `rollback: boolean` is read from whichever
 
 The standalone rollback (`rollbackApp`, `src/services/apps.ts:390-477#"return { success: true, commitBefore, commitAfter }"`, behind `POST /api/apps/:name/rollback` and the MCP `relay_rollback` tool) works the other way: after `git reset --hard` it re-reads `.relay.yml` from the target commit, out of the commit object and not from the working tree (`apps.ts:431-442#"const config = await loadHeadRelayConfig(dir)"`) and uses that config for its preflight gate and for `compose build`/`up` (`apps.ts:457-473#"up.exitCode !== 0"`).
 
-## Rollback gates on `only` two checks, not `phase`'s whole battery
+## Rollback gates on `only` three checks, not `phase`'s whole battery
 
 Both rollback call sites — `rollbackApp` (`services/apps.ts:457-463`) and
 the auto-rollback path `rollbackIfEnabled` (`engine.ts:648-653`) — pass
 `phase: "all", force: true` **and** `only: ROLLBACK_CRITICAL_CHECKS`
-(`preflight.ts:74-78`), where `ROLLBACK_CRITICAL_CHECKS` is exactly
-`["apps_root_mount_congruence", "compose_bind_mount_sources_exist"]`. `only`
-(`PreflightOptions.only`, `preflight.ts:42-58`) is a third, independent
+(`preflight.ts:75-79`), where `ROLLBACK_CRITICAL_CHECKS` is exactly
+`["apps_root_mount_congruence", "compose_bind_mount_sources_exist", "compose_drift"]`. `only`
+(`PreflightOptions.only`, `preflight.ts:43-59`) is a third, independent
 knob alongside `phase` and `force`: unlike `force` (which still runs every
 check for the given phase and only changes how `passed` is computed), a
 check name not in `only` is never pushed onto the `tasks` array at all
-(`preflight.ts:84-96`) — its `runExec` call (each bounded by `exec.ts`'s
+(`preflight.ts:86-99`) — its `runExec` call (each bounded by `exec.ts`'s
 300s timeout) never fires.
 
 This matters specifically for rollback because it's the emergency-restore
-path: before `only` existed, both rollback gates ran the full 8-check
+path: before `only` existed, both rollback gates ran the full
 battery via `phase: "all"` (git status, git ls-remote, docker compose ps,
 the mount-congruence `docker run` probe, …) before compose build/up could
-restore the last-known-good containers, even though 6 of those 8 checks
+restore the last-known-good containers, even though 6 of those checks
 either protect a `git pull` (which rollback never runs) or are non-critical
 signal already thrown away by `force: true`. `only` makes that skip literal
 instead of just discarding the results: `phase: "all"` still visits both
 phase buckets (`apps_root_mount_congruence` is bucketed pre-pull,
-`compose_bind_mount_sources_exist` post-pull — the same either/or split
-described above), but within each bucket only a check whose name is in
+`compose_bind_mount_sources_exist` and `compose_drift` post-pull — the same
+either/or split described above), but within each bucket only a check whose name is in
 `only` is started. `phase: "pre-pull"`/`"post-pull"` alone could not
-express "exactly these two, spanning both buckets" — hence `phase: "all"`
+express "exactly these three, spanning both buckets" — hence `phase: "all"`
 stays required alongside `only`, not replaced by it. Regression-pinned by
 `src/deploy/preflight.test.ts`'s "only parameter" describe block (checks
 the excluded git/docker calls are never made, not just filtered from the
@@ -89,7 +90,7 @@ report) and by the `only` assertions in both `apps.test.ts`'s and
 
 ## Command-mode deploys and the standalone/MCP preflight view
 
-Command-mode (`.relay.yml` with a `command:` field) has no natural pre/post-pull split — the command is opaque, so `customCommandDeploy` runs preflight once, pre-command, with no `phase` argument (`engine.ts:328`), which defaults to `"all"`. The same default applies to the two read-only entry points that inspect current disk state without deploying: `runPreflight` in `src/services/apps.ts:505-509` (backing both the standalone `GET /api/apps/:name/preflight` HTTP route and the MCP `relay_preflight` tool) calls `runPreflightChecks({ appDir, config })` with no `phase`, so it always runs the full 8-check battery against whatever is on disk right now.
+Command-mode (`.relay.yml` with a `command:` field) has no natural pre/post-pull split — the command is opaque, so `customCommandDeploy` runs preflight once, pre-command, with no `phase` argument (`engine.ts:328`), which defaults to `"all"`. The same default applies to the two read-only entry points that inspect current disk state without deploying: `runPreflight` in `src/services/apps.ts:505-509` (backing both the standalone `GET /api/apps/:name/preflight` HTTP route and the MCP `relay_preflight` tool) calls `runPreflightChecks({ appDir, config })` with no `phase`, so it always runs the full 9-check battery against whatever is on disk right now.
 
 ## What this doc does not restate
 
