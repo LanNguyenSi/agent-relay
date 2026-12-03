@@ -101,6 +101,25 @@ async function gate(force: boolean, config: RelayConfig = baseConfig, dir: strin
   return { passed: report.passed, check: report.checks[0]! };
 }
 
+// git's GIT_TEST_ASSUME_DIFFERENT_OWNER only shows the refusal when no
+// safe.directory entry allows the path; CI runners set safe.directory = *
+// in their global config, so the global and system config are hidden here.
+async function asAnotherOwner<T>(fn: () => Promise<T>): Promise<T> {
+  const keys = ["GIT_TEST_ASSUME_DIFFERENT_OWNER", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] as const;
+  const previous = keys.map((key) => process.env[key]);
+  process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+  process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+  process.env.GIT_CONFIG_NOSYSTEM = "1";
+  try {
+    return await fn();
+  } finally {
+    keys.forEach((key, i) => {
+      if (previous[i] === undefined) delete process.env[key];
+      else process.env[key] = previous[i];
+    });
+  }
+}
+
 describe("compose_drift against a real checkout", { timeout: TIMEOUT_MS }, () => {
   for (const force of [false, true]) {
     describe(`force: ${force}`, () => {
@@ -160,16 +179,11 @@ describe("compose_drift against a real checkout", { timeout: TIMEOUT_MS }, () =>
   it("git error: dubious ownership is named and refused", async () => {
     await writeFile(join(repo, "docker-compose.yml"), COMMITTED);
     commitAll(repo, "add compose");
-    const previous = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
-    process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
-    try {
+    await asAnotherOwner(async () => {
       const { passed, check } = await gate(true);
       expect(passed).toBe(false);
       expect(check.message).toContain("dubious-ownership");
-    } finally {
-      if (previous === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
-      else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = previous;
-    }
+    });
   });
 
   it("git error: a checkout without a commit is refused as no-head", async () => {

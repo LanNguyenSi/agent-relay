@@ -96,6 +96,25 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+// git's GIT_TEST_ASSUME_DIFFERENT_OWNER only shows the refusal when no
+// safe.directory entry allows the path; CI runners set safe.directory = *
+// in their global config, so the global and system config are hidden here.
+async function asAnotherOwner<T>(fn: () => Promise<T>): Promise<T> {
+  const keys = ["GIT_TEST_ASSUME_DIFFERENT_OWNER", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] as const;
+  const previous = keys.map((key) => process.env[key]);
+  process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+  process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+  process.env.GIT_CONFIG_NOSYSTEM = "1";
+  try {
+    return await fn();
+  } finally {
+    keys.forEach((key, i) => {
+      if (previous[i] === undefined) delete process.env[key];
+      else process.env[key] = previous[i];
+    });
+  }
+}
+
 describe("isFullCommitSha", () => {
   it("accepts a full lowercase 40-hex id and nothing else", () => {
     expect(isFullCommitSha("0123456789abcdef0123456789abcdef01234567")).toBe(true);
@@ -420,18 +439,13 @@ describe("resolveHeadCommit", { timeout: TIMEOUT_MS }, () => {
     const repo = await initRepo(root, "owned");
     await writeFile(join(repo, "f"), "x\n");
     commitAll(repo, "first");
-    const previous = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
     // git's own switch for exactly this refusal; a fixture cannot chown to another user.
-    process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
-    try {
+    await asAnotherOwner(async () => {
       await expect(resolveHeadCommit(repo)).resolves.toMatchObject({
         kind: "failed",
         failure: { kind: "dubious-ownership", excerpt: expect.stringContaining("dubious ownership") },
       });
-    } finally {
-      if (previous === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
-      else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = previous;
-    }
+    });
   });
 
   it("names a git that was killed by its timeout, whatever the exit status", async () => {
@@ -746,16 +760,11 @@ describe("load errors name the git failure kind", { timeout: TIMEOUT_MS }, () =>
   it("dubious ownership: a checkout owned by another user", async () => {
     await writeFile(join(repo, ".relay.yml"), "name: owned\nhealth: /h\n");
     commitAll(repo, "add config");
-    const previous = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
-    process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
-    try {
+    await asAnotherOwner(async () => {
       const message = await messageOf(loadHeadRelayConfig(repo));
       expect(message).toContain("dubious-ownership");
       expect(excerptOf(message)).toContain("fatal: detected dubious ownership in repository at");
-    } finally {
-      if (previous === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
-      else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = previous;
-    }
+    });
   });
 
   // docs/operations.md says what a deploy prints for a checkout git refuses
@@ -763,15 +772,7 @@ describe("load errors name the git failure kind", { timeout: TIMEOUT_MS }, () =>
   it("dubious ownership: the text docs/operations.md quotes is the text the deploy path prints", async () => {
     await writeFile(join(repo, ".relay.yml"), "name: owned\nhealth: /h\n");
     commitAll(repo, "add config");
-    const previous = process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
-    process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
-    let message: string;
-    try {
-      message = await messageOf(loadHeadRelayConfig(repo));
-    } finally {
-      if (previous === undefined) delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
-      else process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = previous;
-    }
+    const message = await asAnotherOwner(() => messageOf(loadHeadRelayConfig(repo)));
     const quoted = message.slice(0, message.indexOf(EXCERPT_AT) + EXCERPT_AT.length).replace(repo, "<dir>");
     const operations = await readFile(
       fileURLToPath(new URL("../../docs/operations.md", import.meta.url)),
