@@ -4,7 +4,7 @@ How the relay is consumed: by [deploy-panel](https://github.com/LanNguyenSi/depl
 
 ## `.relay.yml` config reference
 
-Place a `.relay.yml` at the root of each app under `APPS_DIR`. It must be a regular file of at most 256 KiB: a symlink, FIFO, device or directory at that path, or a larger file, is refused with an invalid-config error (the relay does not follow a `.relay.yml` symlink).
+Place a `.relay.yml` at the root of each app under `APPS_DIR` and commit it. A deploy and a rollback read `.relay.yml` from the checked-out commit, never from the working tree: an untracked or uncommitted `.relay.yml` is refused with an invalid-config error (`.relay.yml is not committed ...`), an edit that is not committed is not used, and an app directory that is not a git checkout cannot be deployed. The file may be at most 256 KiB. The app list, app detail, logs and standalone pre-flight read the file on disk, where it must be a regular file with a single hard link: a symlink, FIFO, device or directory at that path, a hard link to another file, or a larger file, is refused with an invalid-config error (the relay does not follow a `.relay.yml` symlink). See [security.md](security.md#relayyml-shell-exec-trust-boundary) for the reasons.
 
 ```yaml
 # Required

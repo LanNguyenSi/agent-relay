@@ -29,17 +29,18 @@ vi.mock("../config/relay.js", async () => {
   const actual = await vi.importActual<typeof import("../config/relay.js")>(
     "../config/relay.js",
   );
-  return { ...actual, loadRelayConfig: vi.fn() };
+  return { ...actual, loadHeadRelayConfig: vi.fn() };
 });
 
 import { deploy, HEALTH_CHECK_RETRY_DELAY_MS } from "./engine.js";
 import { runShell, runExec } from "./exec.js";
-import { loadRelayConfig } from "../config/relay.js";
+import { loadHeadRelayConfig } from "../config/relay.js";
 import { runPreflightChecks } from "./preflight.js";
 
 const mockRunShell = vi.mocked(runShell);
 const mockRunExec = vi.mocked(runExec);
-const mockLoadRelayConfig = vi.mocked(loadRelayConfig);
+// The engine's `.relay.yml` reload reads the committed config at HEAD.
+const mockLoadRelayConfig = vi.mocked(loadHeadRelayConfig);
 const mockRunPreflightChecks = vi.mocked(runPreflightChecks);
 
 const baseConfig: RelayConfig = {

@@ -29,6 +29,7 @@ vi.mock("../config/relay.js", async () => {
   return {
     ...actual,
     loadRelayConfig: vi.fn(),
+    loadHeadRelayConfig: vi.fn(),
   };
 });
 
@@ -73,7 +74,8 @@ vi.mock("../deploy/self-update.js", async () => {
   };
 });
 
-const mockLoadRelayConfig = vi.mocked(relayMod.loadRelayConfig);
+// The route's pre-deploy await: the committed config at HEAD.
+const mockLoadRelayConfig = vi.mocked(relayMod.loadHeadRelayConfig);
 const mockRecordDeploy = vi.mocked(historyMod.recordDeploy);
 
 const AUTH = `Bearer ${env.AUTH_TOKEN}`;

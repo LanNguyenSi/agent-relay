@@ -41,6 +41,8 @@ vi.mock("../config/relay.js", async () => {
   return {
     ...actual,
     loadRelayConfig: vi.fn().mockResolvedValue({ compose_file: "docker-compose.yml" } as never),
+    // The stream deploy route's pre-check reads the committed config at HEAD.
+    loadHeadRelayConfig: vi.fn().mockResolvedValue({ compose_file: "docker-compose.yml" } as never),
   };
 });
 
@@ -70,7 +72,7 @@ const mockRecordDeploy = vi.mocked(historyMod.recordDeploy);
 const mockGetHistory = vi.mocked(historyMod.getHistory);
 const mockRunShell = vi.mocked(runShell);
 const mockReadCpuUsage = vi.mocked(readCpuUsage);
-const mockLoadRelayConfig = vi.mocked(relayMod.loadRelayConfig);
+const mockLoadRelayConfig = vi.mocked(relayMod.loadHeadRelayConfig);
 
 const AUTH = `Bearer ${env.AUTH_TOKEN}`;
 

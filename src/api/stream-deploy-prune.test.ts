@@ -26,7 +26,7 @@ vi.mock("../deploy/preflight.js", async () => {
 });
 vi.mock("../config/relay.js", async () => {
   const actual = await vi.importActual<typeof import("../config/relay.js")>("../config/relay.js");
-  return { ...actual, loadRelayConfig: vi.fn() };
+  return { ...actual, loadRelayConfig: vi.fn(), loadHeadRelayConfig: vi.fn() };
 });
 vi.mock("../services/history.js", () => ({ recordDeploy: vi.fn(), getHistory: vi.fn() }));
 
@@ -34,7 +34,7 @@ import { api } from "./routes.js";
 import { env } from "../config/env.js";
 import { runExec, runShell } from "../deploy/exec.js";
 import { runPreflightChecks } from "../deploy/preflight.js";
-import { loadRelayConfig } from "../config/relay.js";
+import { loadHeadRelayConfig } from "../config/relay.js";
 import { recordDeploy } from "../services/history.js";
 import {
   BUILD_CACHE_PRUNE_STEP_NAME,
@@ -44,7 +44,9 @@ import {
 
 const mockRunExec = vi.mocked(runExec);
 const mockRunShell = vi.mocked(runShell);
-const mockLoadRelayConfig = vi.mocked(loadRelayConfig);
+// Route pre-check, deploy entry point and engine reload all read the
+// committed config at HEAD.
+const mockLoadRelayConfig = vi.mocked(loadHeadRelayConfig);
 const mockRunPreflightChecks = vi.mocked(runPreflightChecks);
 const mockRecordDeploy = vi.mocked(recordDeploy);
 

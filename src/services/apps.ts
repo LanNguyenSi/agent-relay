@@ -1,7 +1,7 @@
 import { resolve, sep, dirname, basename, isAbsolute } from "node:path";
 import { readdir, stat, lstat, readlink, realpath } from "node:fs/promises";
 import { env } from "../config/env.js";
-import { loadRelayConfig, RelayConfigError } from "../config/relay.js";
+import { loadRelayConfig, loadHeadRelayConfig, RelayConfigError } from "../config/relay.js";
 import { deploy, stepExecOptions, capStepOutput, DeployConflictError, acquireOperationLock, acquireOperationEntry, assertOperationAllowed, isOperationLocked, type ActiveOperation } from "../deploy/engine.js";
 import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } from "../deploy/preflight.js";
 import { runExec } from "../deploy/exec.js";
@@ -308,8 +308,15 @@ export async function getAppDetail(name: string) {
 export async function deployApp(name: string, options?: { branch?: string; force?: boolean }) {
   assertOperationAllowed("deploy"); // fail fast; deploy() takes the real lock
   const dir = await safeAppDir(name);
-  const config = await loadRelayConfig(dir);
+  // Validated before the config load: that load runs git, and an invalid
+  // branch is rejected with no exec at all.
   const branch = options?.branch ? validateBranch(options.branch) : undefined;
+  // The deploy config (and with it the `pre_update` / `command` shell hooks)
+  // comes from the checked-out COMMIT, not from the working tree: a container
+  // that can write the checkout must not be able to plant what the relay runs.
+  // An untracked or uncommitted `.relay.yml` fails here as a RelayConfigError,
+  // before any hook runs.
+  const config = await loadHeadRelayConfig(dir);
   return deploy({ appDir: dir, config, branch, force: options?.force });
 }
 
@@ -320,8 +327,9 @@ export async function deployAppStreaming(
 ) {
   assertOperationAllowed("deploy"); // fail fast; deploy() takes the real lock
   const dir = await safeAppDir(name);
-  const config = await loadRelayConfig(dir);
+  // Branch first, then the committed config: same order and reasons as deployApp.
   const branch = options?.branch ? validateBranch(options.branch) : undefined;
+  const config = await loadHeadRelayConfig(dir);
   return deploy({
     appDir: dir,
     config,
@@ -426,9 +434,12 @@ async function rollbackAppInner(
   // rollback values, and the preflight + build/up below must validate and
   // run against THAT config, not whatever was loaded from the pre-reset
   // tree. (If the rolled-back commit's .relay.yml is itself invalid,
-  // loadRelayConfig throws RelayConfigError here, same as every other
-  // safeAppDir()-then-loadRelayConfig() call site in this module.)
-  const config = await loadRelayConfig(dir);
+  // the loader throws RelayConfigError here, same as every other
+  // safeAppDir()-then-load call site in this module.)
+  // It is read from the commit the reset just checked out, not from the
+  // working tree, for the same reason as in deployApp: `compose_file` and the
+  // timeouts below must come from what was pushed.
+  const config = await loadHeadRelayConfig(dir);
 
   // Same gate, same rationale, as deploy/engine.ts's rollbackIfEnabled: the
   // 2026-07-15 incident class (docker silently auto-creating an empty
