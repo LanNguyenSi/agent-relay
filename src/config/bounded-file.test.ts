@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { readBoundedRegularFile } from "./bounded-file.js";
@@ -159,5 +159,116 @@ describe("readBoundedRegularFile (real fs)", () => {
     await expect(
       readBoundedRegularFile(resolve(path, "child"), { maxBytes: MAX, followSymlinks: false }),
     ).rejects.toMatchObject({ code: "ENOTDIR" });
+  });
+});
+
+// A hard link is a second name for a file that already exists elsewhere on
+// the same filesystem. O_NOFOLLOW does not notice it, so a path that must be
+// a file of its own is checked by link count on the opened handle.
+describe("readBoundedRegularFile: refuseHardlinks (real fs)", () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(resolve(tmpdir(), "agent-relay-bounded-hardlink-"));
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  async function hardlinked(content: string): Promise<string> {
+    const original = resolve(root, "original");
+    await writeFile(original, content);
+    const second = resolve(root, "second-name");
+    await link(original, second);
+    return second;
+  }
+
+  // Each combination of the option (absent, false, true) and the link count
+  // (one, two) is its own case. Only `true` with two links refuses.
+  it("option absent, one link: reads the file", async () => {
+    const path = resolve(root, "single");
+    await writeFile(path, "a: 1\n");
+    await expect(
+      readBoundedRegularFile(path, { maxBytes: MAX, followSymlinks: false }),
+    ).resolves.toEqual({ kind: "content", content: "a: 1\n" });
+  });
+
+  it("option absent, two links: reads the file", async () => {
+    const path = await hardlinked("a: 1\n");
+    await expect(
+      readBoundedRegularFile(path, { maxBytes: MAX, followSymlinks: false }),
+    ).resolves.toEqual({ kind: "content", content: "a: 1\n" });
+  });
+
+  it("option false, one link: reads the file", async () => {
+    const path = resolve(root, "single");
+    await writeFile(path, "a: 1\n");
+    await expect(
+      readBoundedRegularFile(path, { maxBytes: MAX, followSymlinks: false, refuseHardlinks: false }),
+    ).resolves.toEqual({ kind: "content", content: "a: 1\n" });
+  });
+
+  it("option false, two links: reads the file", async () => {
+    const path = await hardlinked("a: 1\n");
+    await expect(
+      readBoundedRegularFile(path, { maxBytes: MAX, followSymlinks: false, refuseHardlinks: false }),
+    ).resolves.toEqual({ kind: "content", content: "a: 1\n" });
+  });
+
+  it("option true, one link: reads the file", async () => {
+    const path = resolve(root, "single");
+    await writeFile(path, "a: 1\n");
+    await expect(
+      readBoundedRegularFile(path, { maxBytes: MAX, followSymlinks: false, refuseHardlinks: true }),
+    ).resolves.toEqual({ kind: "content", content: "a: 1\n" });
+  });
+
+  it("option true, two links: refuses the file as hardlinked", async () => {
+    const path = await hardlinked("a: 1\n");
+    await expect(
+      readBoundedRegularFile(path, { maxBytes: MAX, followSymlinks: false, refuseHardlinks: true }),
+    ).resolves.toEqual({ kind: "hardlinked" });
+  });
+
+  it("refuses through either name of the pair", async () => {
+    await hardlinked("a: 1\n");
+    await expect(
+      readBoundedRegularFile(resolve(root, "original"), {
+        maxBytes: MAX,
+        followSymlinks: false,
+        refuseHardlinks: true,
+      }),
+    ).resolves.toEqual({ kind: "hardlinked" });
+  });
+
+  it("reads the file again once the second name is gone", async () => {
+    const second = await hardlinked("a: 1\n");
+    await rm(second);
+    await expect(
+      readBoundedRegularFile(resolve(root, "original"), {
+        maxBytes: MAX,
+        followSymlinks: false,
+        refuseHardlinks: true,
+      }),
+    ).resolves.toEqual({ kind: "content", content: "a: 1\n" });
+  });
+
+  // The link count is checked before the size, so an oversize hard link is
+  // reported as a hard link.
+  it("reports an oversize hard link as hardlinked, not too_large", async () => {
+    const path = await hardlinked("a".repeat(MAX + 1));
+    await expect(
+      readBoundedRegularFile(path, { maxBytes: MAX, followSymlinks: false, refuseHardlinks: true }),
+    ).resolves.toEqual({ kind: "hardlinked" });
+  });
+
+  it("refuses a followed symlink whose target has two links", async () => {
+    const target = await hardlinked("a: 1\n");
+    const viaLink = resolve(root, "via-symlink");
+    await symlink(target, viaLink);
+    await expect(
+      readBoundedRegularFile(viaLink, { maxBytes: MAX, followSymlinks: true, refuseHardlinks: true }),
+    ).resolves.toEqual({ kind: "hardlinked" });
   });
 });

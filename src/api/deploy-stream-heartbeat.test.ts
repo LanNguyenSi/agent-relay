@@ -15,7 +15,7 @@ import { isOperationLocked, resetOperationLockForTests } from "../deploy/engine.
 
 vi.mock("../config/relay.js", async () => {
   const actual = await vi.importActual<typeof import("../config/relay.js")>("../config/relay.js");
-  return { ...actual, loadRelayConfig: vi.fn() };
+  return { ...actual, loadRelayConfig: vi.fn(), loadHeadRelayConfig: vi.fn() };
 });
 
 vi.mock("../services/history.js", () => ({
@@ -23,7 +23,8 @@ vi.mock("../services/history.js", () => ({
   getHistory: vi.fn(),
 }));
 
-const mockLoadRelayConfig = vi.mocked(relayMod.loadRelayConfig);
+// The route's pre-stream config check: the committed config at HEAD.
+const mockLoadRelayConfig = vi.mocked(relayMod.loadHeadRelayConfig);
 const mockRecordDeploy = vi.mocked(historyMod.recordDeploy);
 
 const OK_RESULT = { success: true, commitBefore: "aaa", commitAfter: "bbb", durationMs: 1, steps: [] };

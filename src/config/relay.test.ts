@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm, symlink } from "node:fs/promises";
+import { link, mkdtemp, mkdir, writeFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import {
@@ -965,5 +965,62 @@ describe("loadRelayConfig: bounded regular-file read", () => {
     expect(err).toBeInstanceOf(RelayConfigError);
     expect((err as RelayConfigError).message).toMatch(/line \d+, column \d+/);
     expect((err as RelayConfigError).message).not.toContain("secretmarker");
+  });
+});
+
+// A hard link gives `.relay.yml` the content of another file on the same
+// filesystem without being a symlink, so the working-tree loader refuses a
+// `.relay.yml` that is not the only name of its file.
+describe("loadRelayConfig: hard-linked .relay.yml", () => {
+  let tmpRoot: string;
+  let appDir: string;
+  const VALID = "name: my-app\nhealth: /healthz\n";
+
+  beforeEach(async () => {
+    tmpRoot = await mkdtemp(resolve(tmpdir(), "agent-relay-hardlink-config-"));
+    appDir = resolve(tmpRoot, "my-app");
+    await mkdir(appDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("refuses a .relay.yml that is a hard link to another file, without leaking it", async () => {
+    const other = resolve(tmpRoot, "host-secret.yml");
+    await writeFile(other, "name: leaked-name\nhealth: /healthz\n");
+    await link(other, resolve(appDir, ".relay.yml"));
+
+    const err = await loadRelayConfig(appDir).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(RelayConfigError);
+    const message = (err as RelayConfigError).message;
+    expect(message).toMatch(/more than one hard link/);
+    expect(message).not.toContain("host-secret");
+    expect(message).not.toContain("leaked-name");
+  });
+
+  it("refuses a valid .relay.yml as soon as it has a second name", async () => {
+    await writeFile(resolve(appDir, ".relay.yml"), VALID);
+    await link(resolve(appDir, ".relay.yml"), resolve(tmpRoot, "second-name.yml"));
+    await expect(loadRelayConfig(appDir)).rejects.toThrow(/more than one hard link/);
+  });
+
+  it("loads a regular single-link .relay.yml", async () => {
+    await writeFile(resolve(appDir, ".relay.yml"), VALID);
+    const config = await loadRelayConfig(appDir);
+    expect(config.name).toBe("my-app");
+    expect(config.health).toBe("/healthz");
+  });
+
+  it("loads it again once the second name is removed", async () => {
+    await writeFile(resolve(appDir, ".relay.yml"), VALID);
+    const second = resolve(tmpRoot, "second-name.yml");
+    await link(resolve(appDir, ".relay.yml"), second);
+    await expect(loadRelayConfig(appDir)).rejects.toThrow(RelayConfigError);
+    await rm(second);
+    await expect(loadRelayConfig(appDir)).resolves.toMatchObject({ name: "my-app" });
   });
 });

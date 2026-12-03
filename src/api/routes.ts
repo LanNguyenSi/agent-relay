@@ -10,7 +10,7 @@ import {
   bodyLimitFor,
 } from "./body-limit.js";
 import { getRelayRevision, RELAY_VERSION } from "../config/version.js";
-import { loadRelayConfig, RelayConfigError } from "../config/relay.js";
+import { loadHeadRelayConfig, RelayConfigError } from "../config/relay.js";
 import * as apps from "../services/apps.js";
 import * as appEnv from "../services/env.js";
 import { recordDeploy, getHistory } from "../services/history.js";
@@ -184,15 +184,15 @@ api.post("/apps/:name/deploy", async (c) => {
     // outer try/catch that used to wrap `new Response(...)` was unreachable
     // dead code, since nothing in the synchronous part of stream construction
     // throws. Doing the same config resolution `deployAppStreaming` does
-    // internally (safeAppDir + loadRelayConfig) up front lets an unknown app /
-    // invalid config return the same 404 the non-streaming path returns.
+    // internally (safeAppDir + loadHeadRelayConfig) up front lets an unknown app,
+    // an invalid or an uncommitted config return the 404 the non-stream path returns.
     //
     // The shared operation lock is taken in the same synchronous tick as the
     // conflict check, before the config awaits below: acquireOperationEntry
     // performs the check itself (it runs assertOperationAllowed first), so
     // there is no gap between "is a self-update active?" and "the lock is
     // mine". A self-update that arrives while this handler awaits
-    // safeAppDir/loadRelayConfig therefore finds the lock held and is refused
+    // safeAppDir/loadHeadRelayConfig therefore finds the lock held and is refused
     // with 409 by POST /api/self-update, instead of slipping into the old
     // check-then-act gap and surfacing only later as an SSE `error` event
     // once deploy() takes its own lock. This route-level hold is shared like
@@ -215,7 +215,7 @@ api.post("/apps/:name/deploy", async (c) => {
       const lock = apps.acquireOperationEntry("deploy", name);
       heldOperation = lock.entry;
       releaseStreamLock = lock.release;
-      const dir = await apps.safeAppDir(name); await loadRelayConfig(dir);
+      const dir = await apps.safeAppDir(name); await loadHeadRelayConfig(dir);
     } catch (err) {
       releaseStreamLock?.();
       if (err instanceof RelayConfigError) return c.json({ error: err.message }, 404);

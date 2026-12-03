@@ -17,6 +17,11 @@ import { open } from "node:fs/promises";
 //  - The size is checked against the cap, and the read itself is bounded to
 //    `maxBytes + 1` bytes, so a file that grows after the fstat cannot make
 //    the relay buffer more than the cap plus one byte.
+//  - With `refuseHardlinks`, a file with more than one hard link is refused,
+//    again on the opened handle. O_NOFOLLOW does not see a hard link: a second
+//    name for some other file on the same filesystem opens like any regular
+//    file, so the link count is the only signal that the path was not created
+//    as a file of its own.
 //  - The handle is closed in a `finally`.
 
 export type BoundedReadOutcome =
@@ -24,6 +29,7 @@ export type BoundedReadOutcome =
   | { kind: "missing" }
   | { kind: "symlink" }
   | { kind: "not_regular" }
+  | { kind: "hardlinked" }
   | { kind: "too_large" };
 
 export interface BoundedReadOptions {
@@ -31,13 +37,18 @@ export interface BoundedReadOptions {
   maxBytes: number;
   /** When false the open uses O_NOFOLLOW and a symlink is refused. */
   followSymlinks: boolean;
+  /**
+   * When true a regular file whose link count is above one is refused
+   * (`hardlinked`) and never read. Absent or false keeps hard links readable.
+   */
+  refuseHardlinks?: boolean;
 }
 
 export async function readBoundedRegularFile(
   path: string,
   options: BoundedReadOptions,
 ): Promise<BoundedReadOutcome> {
-  const { maxBytes, followSymlinks } = options;
+  const { maxBytes, followSymlinks, refuseHardlinks = false } = options;
   let flags = constants.O_RDONLY | constants.O_NONBLOCK;
   if (!followSymlinks) flags |= constants.O_NOFOLLOW;
 
@@ -55,6 +66,7 @@ export async function readBoundedRegularFile(
   try {
     const st = await handle.stat();
     if (!st.isFile()) return { kind: "not_regular" };
+    if (refuseHardlinks && st.nlink > 1) return { kind: "hardlinked" };
     if (st.size > maxBytes) return { kind: "too_large" };
 
     const limit = maxBytes + 1;

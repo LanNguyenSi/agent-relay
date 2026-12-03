@@ -1,4 +1,4 @@
-import { loadRelayConfig, RelayConfigError, type RelayConfig } from "../config/relay.js";
+import { loadHeadRelayConfig, RelayConfigError, type RelayConfig } from "../config/relay.js";
 import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } from "./preflight.js";
 import { runExec, runShell, type ExecOptions, type ExecResult } from "./exec.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "./timeouts.js";
@@ -51,6 +51,14 @@ export interface DeployBlockedResult {
 
 export interface DeployOptions {
   appDir: string;
+  /**
+   * The config the deploy starts with: `pre_update` and `command` are run as
+   * shell from it. It must be the COMMITTED `.relay.yml` of the commit that is
+   * checked out when the deploy starts (`loadHeadRelayConfig`, as
+   * services/apps.ts does), never the working-tree loader's result: a
+   * container that can write the checkout can plant a working-tree
+   * `.relay.yml`, and nothing it writes there may reach `runShell`.
+   */
   config: RelayConfig;
   branch?: string;
   healthBaseUrl?: string;
@@ -178,7 +186,9 @@ async function defaultFlowDeploy(
   }
 
   // Pre-update commands run against the PRE-pull working tree, so the
-  // pre-pull config is the right source of truth for them.
+  // pre-pull config is the right source of truth for them. That config is the
+  // committed `.relay.yml` of the pre-pull commit (see DeployOptions.config),
+  // not the file in the working tree.
   // runShell: pre_update values are operator-supplied shell commands in .relay.yml
   // (trust boundary — see runShell JSDoc in exec.ts).
   for (const cmd of prePullConfig.pre_update) {
@@ -198,30 +208,21 @@ async function defaultFlowDeploy(
     return result(false, commitBefore, commitBefore, steps, start);
   }
 
-  // Re-load .relay.yml against the freshly-pulled tree. Anything below
+  // Re-load .relay.yml from the freshly-pulled commit. Anything below
   // describes the NEW desired state (compose_file, post_update, health,
   // health_port, rollback) and must see the post-pull values. Without
   // this reload, a config edit shipped in the same commit as the code
   // change it supports does not take effect until the NEXT deploy. If
   // the new config is invalid, fail loudly and roll back — the tree is
   // already at the new commit so the broken config is live.
-  const reloadStep = await runStep("reload .relay.yml", async () => {
-    try {
-      await loadRelayConfig(appDir);
-      return { stdout: "Re-read .relay.yml at new commit", stderr: "", exitCode: 0 };
-    } catch (err) {
-      const msg = err instanceof RelayConfigError ? err.message : String(err);
-      return { stdout: "", stderr: msg, exitCode: 1 };
-    }
-  });
-  emit(reloadStep);
-  if (reloadStep.status === "failure") {
+  const reload = await reloadCommittedConfig(appDir, "Re-read .relay.yml at new commit");
+  emit(reload.step);
+  if (reload.config === undefined) {
     await rollbackIfEnabled(prePullConfig, appDir, commitBefore, steps, onStep);
     const commitAfter = await getCurrentCommit(appDir);
     return result(false, commitBefore, commitAfter, steps, start);
   }
-  // Safe: reload step above already validated.
-  const config = await loadRelayConfig(appDir);
+  const config = reload.config;
 
   // Post-pull preflight against the new on-disk state + new config.
   // Pre-PR #64 this ran in `services/apps.ts` before pull, so a commit
@@ -365,24 +366,19 @@ async function customCommandDeploy(
   // the command did not touch `.relay.yml` this is a cheap idempotent
   // re-read. If it broke the config we fail loudly and roll back with
   // the pre-command config — the tree may already be at a new commit.
-  const reloadStep = await runStep("reload .relay.yml", async () => {
-    try {
-      await loadRelayConfig(appDir);
-      return { stdout: "Re-read .relay.yml after custom command", stderr: "", exitCode: 0 };
-    } catch (err) {
-      const msg = err instanceof RelayConfigError ? err.message : String(err);
-      return { stdout: "", stderr: msg, exitCode: 1 };
-    }
-  });
-  steps.push(reloadStep);
-  onStep?.(reloadStep);
-  if (reloadStep.status === "failure") {
+  // The re-read comes from the commit checked out after the command, like
+  // the default flow's: a `.relay.yml` the command (or anything else) left
+  // uncommitted in the working tree is not what the health check and the
+  // rollback decision use.
+  const reload = await reloadCommittedConfig(appDir, "Re-read .relay.yml after custom command");
+  steps.push(reload.step);
+  onStep?.(reload.step);
+  if (reload.config === undefined) {
     await rollbackIfEnabled(preCommandConfig, appDir, commitBefore, steps, onStep);
     const commitAfter = await getCurrentCommit(appDir);
     return result(false, commitBefore, commitAfter, steps, start);
   }
-  // Safe: reload step above already validated.
-  const config = await loadRelayConfig(appDir);
+  const config = reload.config;
 
   const healthOk = await runHealthCheck({ ...options, config }, steps);
   if (steps.length > 0) onStep?.(steps[steps.length - 1]!); // emit health check step
@@ -798,6 +794,33 @@ async function runStep(name: string, fn: () => Promise<ExecResult>, timeoutNote?
       durationMs: Date.now() - start,
     };
   }
+}
+
+/**
+ * The "reload .relay.yml" step of both deploy flows: loads the config once,
+ * from the commit that is checked out now (after `git pull` or after the
+ * custom command), and hands back that same object for the rest of the
+ * deploy. It never reads the working-tree `.relay.yml`: `post_update`
+ * (shell), `health` (JavaScript in the app container) and `compose_file` all
+ * come from what was pushed. `config` is undefined exactly when the step
+ * failed (invalid, oversize or uncommitted `.relay.yml`, or no resolvable
+ * commit).
+ */
+async function reloadCommittedConfig(
+  appDir: string,
+  successMessage: string,
+): Promise<{ step: DeployStep; config?: RelayConfig }> {
+  let config: RelayConfig | undefined;
+  const step = await runStep("reload .relay.yml", async () => {
+    try {
+      config = await loadHeadRelayConfig(appDir);
+      return { stdout: successMessage, stderr: "", exitCode: 0 };
+    } catch (err) {
+      const msg = err instanceof RelayConfigError ? err.message : String(err);
+      return { stdout: "", stderr: msg, exitCode: 1 };
+    }
+  });
+  return { step, config };
 }
 
 async function getCurrentCommit(appDir: string): Promise<string> {

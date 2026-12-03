@@ -21,15 +21,19 @@ vi.mock("./preflight.js", async () => {
   };
 });
 
-// Mock loadRelayConfig so we can simulate `.relay.yml` mutating between
+// Mock the config loaders so we can simulate `.relay.yml` mutating between
 // the pre-pull load (in services/apps.ts) and the post-pull reload (in
-// engine.ts). By default it returns whatever config the test passed in;
-// the bug-regression suite below overrides it per-test.
+// engine.ts). The engine's reload reads the COMMITTED config of the
+// checked-out commit (loadHeadRelayConfig); by default that mock returns
+// baseConfig, and the bug-regression suite below overrides it per-test.
+// loadRelayConfig is the WORKING-TREE loader, which the engine must never
+// call: its mock throws by default, so a deploy that reached for the working
+// tree fails its reload step in every test of this file.
 vi.mock("../config/relay.js", async () => {
   const actual = await vi.importActual<typeof import("../config/relay.js")>(
     "../config/relay.js",
   );
-  return { ...actual, loadRelayConfig: vi.fn() };
+  return { ...actual, loadRelayConfig: vi.fn(), loadHeadRelayConfig: vi.fn() };
 });
 
 import {
@@ -45,12 +49,15 @@ import {
   setHealthCheckRetryDelayMsForTests,
 } from "./engine.js";
 import { runShell, runExec } from "./exec.js";
-import { loadRelayConfig } from "../config/relay.js";
+import { loadRelayConfig, loadHeadRelayConfig } from "../config/relay.js";
 import { runPreflightChecks } from "./preflight.js";
 
 const mockRunShell = vi.mocked(runShell);
 const mockRunExec = vi.mocked(runExec);
-const mockLoadRelayConfig = vi.mocked(loadRelayConfig);
+// The engine's `.relay.yml` reload: the committed config at HEAD.
+const mockLoadRelayConfig = vi.mocked(loadHeadRelayConfig);
+// The working-tree loader, which the engine must not use.
+const mockLoadWorkingTreeConfig = vi.mocked(loadRelayConfig);
 const mockRunPreflightChecks = vi.mocked(runPreflightChecks);
 
 const baseConfig: RelayConfig = {
@@ -79,6 +86,9 @@ beforeEach(() => {
   // Default: post-pull reload returns the same config as the caller passed.
   // Tests that care about the pre/post-pull divergence override this.
   mockLoadRelayConfig.mockImplementation(async () => baseConfig);
+  mockLoadWorkingTreeConfig.mockImplementation(async () => {
+    throw new Error("the deploy engine read the working-tree .relay.yml");
+  });
 
   // Default: preflight passes. Preflight-specific tests override.
   mockRunPreflightChecks.mockResolvedValue({
@@ -2295,5 +2305,147 @@ describe("deploy - health_retries from .relay.yml", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+// The working tree of an app checkout can be written by a container that
+// bind-mounts it, a commit cannot. Every value the engine re-reads during a
+// deploy (post_update shell, the health path run as JavaScript in the app
+// container, compose_file, rollback) therefore comes from the commit that is
+// checked out, through loadHeadRelayConfig; the working-tree loader
+// (loadRelayConfig) is never called. In these tests the working-tree loader
+// returns a planted config, so any use of it shows up as a planted command.
+describe("deploy: .relay.yml is re-read from the commit, never from the working tree", () => {
+  const planted: RelayConfig = {
+    name: "planted-app",
+    health: "/planted-health",
+    health_port: 6666,
+    compose_file: "planted-compose.yml",
+    pre_update: ["touch PLANTED-pre"],
+    post_update: ["touch PLANTED-post"],
+    rollback: false,
+  };
+  const committedPrePull: RelayConfig = {
+    ...baseConfig,
+    pre_update: ["echo committed-pre"],
+  };
+  const committedPostPull: RelayConfig = {
+    ...baseConfig,
+    health: "/committed-health",
+    health_port: 4000,
+    compose_file: "committed-compose.yml",
+    pre_update: ["echo committed-pre"],
+    post_update: ["echo committed-post"],
+  };
+
+  function shellCommands(): string[] {
+    return mockRunShell.mock.calls.map(([command]) => command);
+  }
+
+  function composeFilesUsed(): string[] {
+    return mockRunExec.mock.calls
+      .filter(([command, args]) => command === "docker" && args.includes("compose"))
+      .map(([, args]) => args[args.indexOf("-f") + 1]!);
+  }
+
+  beforeEach(() => {
+    mockLoadWorkingTreeConfig.mockImplementation(async () => planted);
+    mockLoadRelayConfig.mockImplementation(async () => committedPostPull);
+  });
+
+  it("default flow: runs the committed pre_update and post_update, never the planted ones", async () => {
+    const result = await deploy({ appDir: "/app", config: committedPrePull, branch: "main" });
+
+    expect(result.success).toBe(true);
+    expect(shellCommands()).toEqual(["echo committed-pre", "echo committed-post"]);
+    expect(mockLoadWorkingTreeConfig).not.toHaveBeenCalled();
+  });
+
+  it("default flow: compose_file and the health probe come from the committed config", async () => {
+    await deploy({ appDir: "/app", config: committedPrePull, branch: "main" });
+
+    expect(new Set(composeFilesUsed())).toEqual(new Set(["committed-compose.yml"]));
+    const probe = mockRunExec.mock.calls.find(
+      ([command, args]) => command === "docker" && args.includes("node") && args.includes("-e"),
+    );
+    const snippet = probe?.[1].at(-1) ?? "";
+    expect(snippet).toContain("localhost:4000/committed-health");
+    expect(snippet).not.toContain("planted");
+    expect(snippet).not.toContain("6666");
+  });
+
+  it("default flow: reads the committed config exactly once, after the pull, for the app directory", async () => {
+    await deploy({ appDir: "/app", config: committedPrePull, branch: "main" });
+
+    expect(mockLoadRelayConfig).toHaveBeenCalledTimes(1);
+    expect(mockLoadRelayConfig).toHaveBeenCalledWith("/app");
+    const pullIndex = mockRunExec.mock.calls.findIndex(
+      ([command, args]) => command === "git" && args[0] === "pull",
+    );
+    expect(pullIndex).toBeGreaterThanOrEqual(0);
+    expect(mockLoadRelayConfig.mock.invocationCallOrder[0]!).toBeGreaterThan(
+      mockRunExec.mock.invocationCallOrder[pullIndex]!,
+    );
+  });
+
+  it("default flow: a .relay.yml that is not committed after the pull fails the reload and rolls back, with no post_update", async () => {
+    mockLoadRelayConfig.mockRejectedValue(
+      new RelayConfigError(".relay.yml is not committed in /app at commit abc123abc123"),
+    );
+
+    const result = await deploy({ appDir: "/app", config: committedPrePull, branch: "main" });
+
+    expect(result.success).toBe(false);
+    const reload = result.steps.find((s) => s.name === "reload .relay.yml");
+    expect(reload?.status).toBe("failure");
+    expect(reload?.output).toContain("not committed");
+    expect(result.steps.find((s) => s.name === "rollback: git reset")?.status).toBe("success");
+    // Only the pre-pull hook ran; nothing after the failed reload, and nothing planted.
+    expect(shellCommands()).toEqual(["echo committed-pre"]);
+    expect(result.steps.find((s) => s.name === "compose build")).toBeUndefined();
+    expect(mockLoadWorkingTreeConfig).not.toHaveBeenCalled();
+  });
+
+  it("command mode: runs the committed command and health-checks the committed path, never the planted ones", async () => {
+    const committedCommand: RelayConfig = { ...baseConfig, command: "./committed-deploy.sh" };
+    mockLoadRelayConfig.mockImplementation(async () => ({
+      ...committedCommand,
+      health: "/committed-health",
+      health_port: 4000,
+    }));
+    mockLoadWorkingTreeConfig.mockImplementation(async () => ({ ...planted, command: "touch PLANTED-command" }));
+
+    const result = await deploy({ appDir: "/app", config: committedCommand });
+
+    expect(result.success).toBe(true);
+    expect(shellCommands()).toEqual(["./committed-deploy.sh"]);
+    const probe = mockRunExec.mock.calls.find(
+      ([command, args]) => command === "docker" && args.includes("node") && args.includes("-e"),
+    );
+    expect(probe?.[1].at(-1) ?? "").toContain("localhost:4000/committed-health");
+    expect(mockLoadRelayConfig).toHaveBeenCalledTimes(1);
+    expect(mockLoadRelayConfig).toHaveBeenCalledWith("/app");
+    expect(mockLoadWorkingTreeConfig).not.toHaveBeenCalled();
+  });
+
+  it("command mode: a .relay.yml that is not committed after the command fails the reload and rolls back with the pre-command config", async () => {
+    const committedCommand: RelayConfig = {
+      ...baseConfig,
+      command: "./committed-deploy.sh",
+      compose_file: "pre-command.yml",
+    };
+    mockLoadRelayConfig.mockRejectedValue(
+      new RelayConfigError(".relay.yml is not committed in /app at commit abc123abc123"),
+    );
+    mockLoadWorkingTreeConfig.mockImplementation(async () => ({ ...planted, command: "touch PLANTED-command" }));
+
+    const result = await deploy({ appDir: "/app", config: committedCommand });
+
+    expect(result.success).toBe(false);
+    expect(result.steps.find((s) => s.name === "reload .relay.yml")?.output).toContain("not committed");
+    expect(result.steps.find((s) => s.name === "health check")).toBeUndefined();
+    expect(new Set(composeFilesUsed())).toEqual(new Set(["pre-command.yml"]));
+    expect(shellCommands()).toEqual(["./committed-deploy.sh"]);
+    expect(mockLoadWorkingTreeConfig).not.toHaveBeenCalled();
   });
 });

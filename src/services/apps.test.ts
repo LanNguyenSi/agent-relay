@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtemp, mkdir, symlink, rm, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { safeAppDir, validateBranch, validateServiceName, fetchLogs, clampLogLines, rollbackApp, rollbackPhaseOf, deployApp, getAppDetail, FETCH_LOGS_TIMEOUT_MS } from "./apps.js";
+import { safeAppDir, validateBranch, validateServiceName, fetchLogs, clampLogLines, rollbackApp, rollbackPhaseOf, deployApp, deployAppStreaming, getAppDetail, FETCH_LOGS_TIMEOUT_MS } from "./apps.js";
 import { env } from "../config/env.js";
 import { STEP_OUTPUT_MAX_CHARS } from "../deploy/engine.js";
 import type { RelayConfig } from "../config/relay.js";
@@ -15,7 +15,7 @@ vi.mock("../deploy/exec.js", () => ({
 
 vi.mock("../config/relay.js", async () => {
   const actual = await vi.importActual<typeof import("../config/relay.js")>("../config/relay.js");
-  return { ...actual, loadRelayConfig: vi.fn() };
+  return { ...actual, loadRelayConfig: vi.fn(), loadHeadRelayConfig: vi.fn() };
 });
 
 // Mock preflight for rollbackApp's gating tests below — mirrors the pattern
@@ -28,13 +28,17 @@ vi.mock("../deploy/preflight.js", async () => {
   return { ...actual, runPreflightChecks: vi.fn() };
 });
 
-import { runExec } from "../deploy/exec.js";
+import { runExec, runShell } from "../deploy/exec.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "../deploy/timeouts.js";
-import { loadRelayConfig } from "../config/relay.js";
+import { loadRelayConfig, loadHeadRelayConfig } from "../config/relay.js";
 import { runPreflightChecks } from "../deploy/preflight.js";
 
 const mockRunExec = vi.mocked(runExec);
+const mockRunShell = vi.mocked(runShell);
+// The working-tree loader: list, detail and logs only.
 const mockLoadRelayConfig = vi.mocked(loadRelayConfig);
+// The committed config at HEAD: what deployApp and rollbackApp load.
+const mockLoadHeadRelayConfig = vi.mocked(loadHeadRelayConfig);
 const mockRunPreflightChecks = vi.mocked(runPreflightChecks);
 
 describe("validateBranch", () => {
@@ -469,7 +473,7 @@ describe("deployApp - invalid branch rejected before any exec", () => {
     await mkdir(resolve(appsDir, "myapp"), { recursive: true });
     originalAppsDir = env.APPS_DIR;
     env.APPS_DIR = appsDir;
-    mockLoadRelayConfig.mockResolvedValue({
+    mockLoadHeadRelayConfig.mockResolvedValue({
       name: "myapp",
       health: "/health",
       compose_file: "docker-compose.yml",
@@ -544,7 +548,9 @@ describe("rollbackApp — preflight gate", () => {
     await mkdir(resolve(appsDir, "myapp"), { recursive: true });
     originalAppsDir = env.APPS_DIR;
     env.APPS_DIR = appsDir;
-    mockLoadRelayConfig.mockResolvedValue(fakeConfig);
+    mockLoadHeadRelayConfig.mockResolvedValue(fakeConfig);
+    // A rollback must not read the working-tree .relay.yml at all.
+    mockLoadRelayConfig.mockRejectedValue(new Error("rollbackApp read the working-tree .relay.yml"));
     mockRunExec.mockResolvedValue({ stdout: "abc123\n", stderr: "", exitCode: 0 });
   });
 
@@ -730,7 +736,7 @@ describe("rollbackApp — preflight gate", () => {
 
   it("tags an invalid .relay.yml at the rollback target (loaded after the reset) as phase after_reset", async () => {
     const { RelayConfigError } = await import("../config/relay.js");
-    mockLoadRelayConfig.mockRejectedValue(new RelayConfigError("bad config at target"));
+    mockLoadHeadRelayConfig.mockRejectedValue(new RelayConfigError("bad config at target"));
 
     const err = await rollbackApp("myapp").catch((e: unknown) => e);
 
@@ -753,7 +759,7 @@ describe("rollbackApp — preflight gate", () => {
 
   it("forwards { timeoutMs } (derived from step_timeout_seconds) to the compose build and up calls", async () => {
     mockRunPreflightChecks.mockResolvedValue({ passed: true, checks: [] });
-    mockLoadRelayConfig.mockResolvedValue({ ...fakeConfig, step_timeout_seconds: 900 });
+    mockLoadHeadRelayConfig.mockResolvedValue({ ...fakeConfig, step_timeout_seconds: 900 });
 
     await rollbackApp("myapp");
 
@@ -835,8 +841,9 @@ describe("rollbackApp — preflight gate", () => {
     expect(resetCallIndex).toBeGreaterThanOrEqual(0);
     const resetOrder = mockRunExec.mock.invocationCallOrder[resetCallIndex]!;
 
-    expect(mockLoadRelayConfig).toHaveBeenCalledOnce();
-    const loadOrder = mockLoadRelayConfig.mock.invocationCallOrder[0]!;
+    expect(mockLoadHeadRelayConfig).toHaveBeenCalledOnce();
+    expect(mockLoadRelayConfig).not.toHaveBeenCalled();
+    const loadOrder = mockLoadHeadRelayConfig.mock.invocationCallOrder[0]!;
 
     expect(loadOrder).toBeGreaterThan(resetOrder);
   });
@@ -913,5 +920,201 @@ describe("getAppDetail: bounded read-only queries", () => {
     const detail = await getAppDetail("myapp");
     expect(detail.containers).toBeNull();
     expect(detail.commit).toBe("abc1234");
+  });
+});
+
+// The deploy entry points hand the engine the config whose `pre_update` and
+// `command` it runs as shell. That config is the committed one
+// (loadHeadRelayConfig); the working-tree loader, which a container with a
+// bind mount of the checkout can feed, is not consulted. Here the working-tree
+// loader returns a planted config, so any use of it shows up as a planted
+// command reaching runShell. Real engine, with exec, preflight and both
+// loaders mocked.
+describe("deployApp and deployAppStreaming: the deploy config is the committed one", () => {
+  let tmpRoot: string;
+  let appsDir: string;
+  let originalAppsDir: string;
+
+  const committed: RelayConfig = {
+    name: "myapp",
+    health: "/health",
+    compose_file: "docker-compose.yml",
+    pre_update: ["echo committed-pre"],
+    post_update: ["echo committed-post"],
+    rollback: true,
+  };
+  const planted: RelayConfig = {
+    name: "myapp",
+    health: "/health",
+    compose_file: "docker-compose.yml",
+    command: "touch PLANTED-command",
+    pre_update: ["touch PLANTED-pre"],
+    post_update: ["touch PLANTED-post"],
+    rollback: true,
+  };
+
+  const entryPoints = [
+    { label: "deployApp", run: (branch?: string) => deployApp("myapp", branch ? { branch } : undefined) },
+    {
+      label: "deployAppStreaming",
+      run: (branch?: string) => deployAppStreaming("myapp", branch ? { branch } : undefined),
+    },
+  ];
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    tmpRoot = await mkdtemp(resolve(tmpdir(), "agent-relay-deploy-committed-"));
+    appsDir = resolve(tmpRoot, "apps");
+    await mkdir(resolve(appsDir, "myapp"), { recursive: true });
+    originalAppsDir = env.APPS_DIR;
+    env.APPS_DIR = appsDir;
+    mockLoadHeadRelayConfig.mockReset();
+    mockLoadHeadRelayConfig.mockResolvedValue(committed);
+    mockLoadRelayConfig.mockReset();
+    mockLoadRelayConfig.mockResolvedValue(planted);
+    mockRunExec.mockReset();
+    mockRunExec.mockResolvedValue({ stdout: "abc123\n", stderr: "", exitCode: 0 });
+    mockRunShell.mockReset();
+    mockRunShell.mockResolvedValue({ stdout: "ok", stderr: "", exitCode: 0 });
+    mockRunPreflightChecks.mockReset();
+    mockRunPreflightChecks.mockResolvedValue({ passed: true, checks: [] });
+  });
+
+  afterEach(async () => {
+    env.APPS_DIR = originalAppsDir;
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  for (const { label, run } of entryPoints) {
+    it(`${label}: runs the committed hooks and never reads the working-tree .relay.yml`, async () => {
+      const result = await run();
+
+      expect(result.success).toBe(true);
+      expect(mockRunShell.mock.calls.map(([command]) => command)).toEqual([
+        "echo committed-pre",
+        "echo committed-post",
+      ]);
+      expect(mockLoadRelayConfig).not.toHaveBeenCalled();
+      // Loaded for the app directory: once by the entry point, once by the
+      // engine's reload after the pull.
+      const appDir = await realpath(resolve(appsDir, "myapp"));
+      expect(mockLoadHeadRelayConfig.mock.calls).toEqual([[appDir], [appDir]]);
+    });
+
+    it(`${label}: a .relay.yml that is not committed fails as a RelayConfigError before any hook or command runs`, async () => {
+      const { RelayConfigError } = await import("../config/relay.js");
+      mockLoadHeadRelayConfig.mockRejectedValue(
+        new RelayConfigError(".relay.yml is not committed in /apps/myapp at commit abc123abc123"),
+      );
+
+      const err = await run().then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+
+      expect(err).toBeInstanceOf(RelayConfigError);
+      expect((err as Error).message).toContain("not committed");
+      expect(mockRunShell).not.toHaveBeenCalled();
+      expect(mockRunExec).not.toHaveBeenCalled();
+      expect(mockRunPreflightChecks).not.toHaveBeenCalled();
+      expect(mockLoadRelayConfig).not.toHaveBeenCalled();
+    });
+
+    // Two refusals can apply at once. The branch is checked first, so an
+    // invalid branch wins and the config (whose load runs git) is not read.
+    it(`${label}: an invalid branch wins over an uncommitted config, and no config is loaded`, async () => {
+      const { RelayConfigError } = await import("../config/relay.js");
+      mockLoadHeadRelayConfig.mockRejectedValue(new RelayConfigError(".relay.yml is not committed"));
+
+      await expect(run("--prune")).rejects.toThrow("Invalid branch name");
+      expect(mockLoadHeadRelayConfig).not.toHaveBeenCalled();
+      expect(mockRunExec).not.toHaveBeenCalled();
+    });
+
+    it(`${label}: a valid branch with an uncommitted config fails on the config`, async () => {
+      const { RelayConfigError } = await import("../config/relay.js");
+      mockLoadHeadRelayConfig.mockRejectedValue(new RelayConfigError(".relay.yml is not committed"));
+
+      await expect(run("main")).rejects.toThrow("not committed");
+      expect(mockRunShell).not.toHaveBeenCalled();
+    });
+
+    it(`${label}: a valid branch with a committed config pulls that branch`, async () => {
+      const result = await run("release/v1");
+
+      expect(result.success).toBe(true);
+      const pull = mockRunExec.mock.calls.find(([command, args]) => command === "git" && args[0] === "pull");
+      expect(pull?.[1]).toEqual(["pull", "origin", "release/v1"]);
+    });
+  }
+});
+
+// The standalone rollback reloads the config after `git reset --hard`. That
+// reload decides `compose_file` for the rebuild, so it reads the commit the
+// reset checked out, not the working tree.
+describe("rollbackApp: the reloaded config is the committed one", () => {
+  let tmpRoot: string;
+  let appsDir: string;
+  let originalAppsDir: string;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    tmpRoot = await mkdtemp(resolve(tmpdir(), "agent-relay-rollback-committed-"));
+    appsDir = resolve(tmpRoot, "apps");
+    await mkdir(resolve(appsDir, "myapp"), { recursive: true });
+    originalAppsDir = env.APPS_DIR;
+    env.APPS_DIR = appsDir;
+    mockLoadHeadRelayConfig.mockReset();
+    mockLoadHeadRelayConfig.mockResolvedValue({
+      name: "myapp",
+      health: "/health",
+      compose_file: "committed-compose.yml",
+      pre_update: [],
+      post_update: [],
+      rollback: true,
+    });
+    mockLoadRelayConfig.mockReset();
+    mockLoadRelayConfig.mockResolvedValue({
+      name: "myapp",
+      health: "/health",
+      compose_file: "planted-compose.yml",
+      pre_update: [],
+      post_update: [],
+      rollback: true,
+    });
+    mockRunExec.mockReset();
+    mockRunExec.mockResolvedValue({ stdout: "abc123\n", stderr: "", exitCode: 0 });
+    mockRunPreflightChecks.mockReset();
+    mockRunPreflightChecks.mockResolvedValue({ passed: true, checks: [] });
+  });
+
+  afterEach(async () => {
+    env.APPS_DIR = originalAppsDir;
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("rebuilds and restarts with the committed compose_file, never the planted one", async () => {
+    const result = await rollbackApp("myapp");
+
+    expect(result.success).toBe(true);
+    const composeFiles = mockRunExec.mock.calls
+      .filter(([command, args]) => command === "docker" && args.includes("compose"))
+      .map(([, args]) => args[args.indexOf("-f") + 1]);
+    expect(composeFiles).toEqual(["committed-compose.yml", "committed-compose.yml"]);
+    expect(mockLoadRelayConfig).not.toHaveBeenCalled();
+    const [preflightOptions] = mockRunPreflightChecks.mock.calls[0]!;
+    expect(preflightOptions.config.compose_file).toBe("committed-compose.yml");
+  });
+
+  it("fails after the reset, with no build, when the target commit has no committed .relay.yml", async () => {
+    const { RelayConfigError } = await import("../config/relay.js");
+    mockLoadHeadRelayConfig.mockRejectedValue(new RelayConfigError(".relay.yml is not committed"));
+
+    const err = await rollbackApp("myapp").catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(RelayConfigError);
+    expect(rollbackPhaseOf(err)).toBe("after_reset");
+    expect(mockRunExec.mock.calls.find(([command]) => command === "docker")).toBeUndefined();
+    expect(mockLoadRelayConfig).not.toHaveBeenCalled();
   });
 });

@@ -3,6 +3,7 @@ import * as yaml from "js-yaml";
 import { realpath } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { readBoundedRegularFile } from "./bounded-file.js";
+import { readCommittedFile, resolveHeadCommit } from "./committed-file.js";
 import { yamlErrorPosition } from "./yaml-error.js";
 
 // `compose_file` is passed as a literal runExec arg-array element in
@@ -159,17 +160,28 @@ export async function assertComposeFileContained(
   }
 }
 
+/**
+ * Load `.relay.yml` from the WORKING TREE of `appDir`.
+ *
+ * For read-only views only (app list, app detail, logs, the standalone
+ * pre-flight). The working tree is content a container with a bind mount of
+ * the checkout can write, so nothing loaded here may decide what a deploy or
+ * a rollback executes: those paths use `loadHeadRelayConfig` /
+ * `loadCommittedRelayConfig` below, which read the commit.
+ */
 export async function loadRelayConfig(appDir: string): Promise<RelayConfig> {
   const configPath = join(appDir, ".relay.yml");
 
-  // The checkout is not trusted to be a well-behaved file: a symlink, a FIFO
-  // or a huge file is refused rather than read (see bounded-file.ts). The
-  // messages are generic on purpose: no link target, no content.
+  // The checkout is not trusted to be a well-behaved file: a symlink, a FIFO,
+  // a hard link to another file or a huge file is refused rather than read
+  // (see bounded-file.ts). The messages are generic on purpose: no link
+  // target, no content.
   let outcome: Awaited<ReturnType<typeof readBoundedRegularFile>>;
   try {
     outcome = await readBoundedRegularFile(configPath, {
       maxBytes: RELAY_CONFIG_MAX_BYTES,
       followSymlinks: false,
+      refuseHardlinks: true,
     });
   } catch (err) {
     throw new RelayConfigError(
@@ -184,6 +196,11 @@ export async function loadRelayConfig(appDir: string): Promise<RelayConfig> {
       `Refusing to read .relay.yml in ${appDir}: it must be a regular file, not a symlink or special file`,
     );
   }
+  if (outcome.kind === "hardlinked") {
+    throw new RelayConfigError(
+      `Refusing to read .relay.yml in ${appDir}: it has more than one hard link`,
+    );
+  }
   if (outcome.kind === "too_large") {
     throw new RelayConfigError(
       `Refusing to read .relay.yml in ${appDir}: it is larger than ${RELAY_CONFIG_MAX_BYTES / 1024} KiB`,
@@ -194,6 +211,72 @@ export async function loadRelayConfig(appDir: string): Promise<RelayConfig> {
   const config = parseRelayConfig(content);
   await assertComposeFileContained(appDir, config.compose_file);
   return config;
+}
+
+/**
+ * Load `.relay.yml` as committed in `rev`, never from the working tree.
+ *
+ * This is the source of every value a deploy or rollback acts on: the
+ * `pre_update`, `post_update` and `command` shell hooks, `health` (run as
+ * JavaScript in the app container), `compose_file`, `rollback` and the
+ * timeouts. A `.relay.yml` that is untracked, staged only, or edited in the
+ * working tree without a commit is not what this returns: an untracked one
+ * fails as "not committed", an edited one yields the committed text.
+ *
+ * `rev` must be a full 40-character commit SHA as printed by
+ * `git rev-parse HEAD` (see committed-file.ts); anything else is refused
+ * before git runs. Size cap, parsing and compose-file containment are the
+ * same as for the working-tree loader. The containment check still resolves
+ * `compose_file` on disk, where docker will read it.
+ */
+export async function loadCommittedRelayConfig(appDir: string, rev: string): Promise<RelayConfig> {
+  const outcome = await readCommittedFile(appDir, rev, ".relay.yml", {
+    maxBytes: RELAY_CONFIG_MAX_BYTES,
+  });
+  if (outcome.kind === "invalid_rev") {
+    throw new RelayConfigError(
+      `Refusing to read .relay.yml from a commit in ${appDir}: the revision is not a full 40-character commit SHA`,
+    );
+  }
+  const at = `commit ${rev.slice(0, 12)}`;
+  if (outcome.kind === "missing") {
+    throw new RelayConfigError(
+      `.relay.yml is not committed in ${appDir} at ${at}: a deploy reads it from the commit, ` +
+        `so an untracked or uncommitted .relay.yml is not used`,
+    );
+  }
+  if (outcome.kind === "too_large") {
+    throw new RelayConfigError(
+      `Refusing to read the committed .relay.yml in ${appDir} at ${at}: it is larger than ${RELAY_CONFIG_MAX_BYTES / 1024} KiB`,
+    );
+  }
+  if (outcome.kind === "unreadable") {
+    throw new RelayConfigError(
+      `Failed to read the committed .relay.yml in ${appDir} at ${at}: it is not a regular file in that commit, or git could not read it`,
+    );
+  }
+
+  const config = parseRelayConfig(outcome.content);
+  await assertComposeFileContained(appDir, config.compose_file);
+  return config;
+}
+
+/**
+ * Load `.relay.yml` as committed in the commit currently checked out in
+ * `appDir` (`git rev-parse HEAD`, then `loadCommittedRelayConfig`).
+ *
+ * Every deploy and rollback path calls this at the point where it needs a
+ * config: before the pull, again after the pull or the custom command, and
+ * after a rollback's `git reset --hard`.
+ */
+export async function loadHeadRelayConfig(appDir: string): Promise<RelayConfig> {
+  const head = await resolveHeadCommit(appDir);
+  if (head === null) {
+    throw new RelayConfigError(
+      `Cannot read .relay.yml from a commit in ${appDir}: git could not name the checked-out commit`,
+    );
+  }
+  return loadCommittedRelayConfig(appDir, head);
 }
 
 export class RelayConfigError extends Error {
