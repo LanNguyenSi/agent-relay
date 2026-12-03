@@ -38,7 +38,7 @@ flowchart TD
 
     subgraph ENGINE["Deploy engine: src/deploy"]
         ENG["engine.ts<br/>deploy flow, operation lock, cache prune"]
-        PRE["preflight.ts<br/>8 checks, pre-pull and post-pull"]
+        PRE["preflight.ts<br/>9 checks, pre-pull and post-pull"]
         SELF["self-update.ts<br/>relay image update"]
         EXEC["exec.ts<br/>runExec argv, runShell sh -c"]
     end
@@ -127,14 +127,16 @@ The same chain in words:
 | `src/services/cpu.ts` | host CPU usage from `/proc/stat` | -- |
 | `src/services/branch-name.ts`, `src/services/deploy-id.ts` | leaf validators shared across layers | -- |
 | `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config/relay.ts` |
-| `src/deploy/preflight.ts` | the 8 pre-flight checks and which phases and `force` levels they gate | `src/deploy/exec.ts` |
+| `src/deploy/preflight.ts` | the 9 pre-flight checks and which phases and `force` levels they gate | `src/deploy/compose-drift.ts`, `src/deploy/exec.ts`, `src/config` |
+| `src/deploy/compose-drift.ts` | the `compose_drift` check: the working-tree compose file against the blob at the checked-out commit, critical, not overridable by `force` | `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/deploy/exec.ts` |
 | `src/deploy/exec.ts` | `runExec` (`execFile` argv) and `runShell` (`/bin/sh -c`), step timeout and output buffer budgets | -- |
 | `src/deploy/self-update.ts` | relay image update: validation, pull, state file, detached helper container | `src/deploy/engine.ts` (lock), `src/deploy/exec.ts` |
 | `src/deploy/timeouts.ts` | the 30 s bound for read-only compose and git queries | -- |
 | `src/config/env.ts` | process env parsing (`PORT`, `AUTH_TOKEN`, `APPS_DIR`), fatal on invalid | -- |
 | `src/config/auth.ts` | constant-time bearer comparison, shared by both surfaces | `src/config/env.ts` |
 | `src/config/relay.ts` | `.relay.yml` schema, parse, the working-tree loader and the loaders that read the committed file, and compose-file containment under `APPS_DIR` | `src/config/committed-file.ts` |
-| `src/config/committed-file.ts` | bounded read of a file from a commit object (`git rev-parse`, `git cat-file`), used for the `.relay.yml` a deploy or rollback acts on | `src/deploy/exec.ts`, `src/deploy/timeouts.ts` |
+| `src/config/committed-file.ts` | bounded read of a file from a commit object (`git rev-parse`, `git cat-file`), used for the `.relay.yml` a deploy or rollback acts on | `src/config/git-failure.ts`, `src/deploy/exec.ts`, `src/deploy/timeouts.ts` |
+| `src/config/git-failure.ts` | names why a read-only git call failed (kind plus a bounded, escaped excerpt of git's stderr) for error messages | `src/deploy/exec.ts` |
 | `src/config/version.ts` | the version and revision reported by `/health` | -- |
 
 The call direction is one way: interface to surface to services to engine to

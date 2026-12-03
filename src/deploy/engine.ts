@@ -603,7 +603,7 @@ async function captureContainerLogsTail(
  * `rollback: health check`; `failure` output starts with `ROLLBACK
  * UNHEALTHY`), and the check's outcome does not change the deploy result,
  * which is already a failure. `force: true` is kept alongside `only`
- * for defense in depth: both remaining checks are critical, so it's
+ * for defense in depth: all three remaining checks are critical, so it's
  * currently a no-op on the `passed` computation, but it keeps the intent
  * ("only critical checks gate here") explicit even if a future check name
  * were added to `ROLLBACK_CRITICAL_CHECKS` without being critical.

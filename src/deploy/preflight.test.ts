@@ -285,7 +285,7 @@ describe("runPreflightChecks", () => {
     expect(check?.critical).toBe(true);
   });
 
-  it("runs all 8 checks", async () => {
+  it("runs all 9 checks", async () => {
     const report = await runPreflightChecks({ appDir: "/app", config: baseConfig });
 
     const names = report.checks.map((c) => c.name);
@@ -297,6 +297,8 @@ describe("runPreflightChecks", () => {
     expect(names).toContain("git_remote_reachable");
     expect(names).toContain("apps_root_mount_congruence");
     expect(names).toContain("compose_bind_mount_sources_exist");
+    expect(names).toContain("compose_drift");
+    expect(names).toHaveLength(9);
   });
 
   describe("phase parameter", () => {
