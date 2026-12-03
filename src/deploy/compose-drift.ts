@@ -2,7 +2,12 @@ import { lstat, readlink } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { readBoundedRegularFile } from "../config/bounded-file.js";
 import { readCommittedFile, resolveHeadCommit } from "../config/committed-file.js";
-import { boundedEscapedExcerpt, classifyGitFailure, describeGitFailure } from "../config/git-failure.js";
+import {
+  boundedEscapedExcerpt,
+  classifyGitFailure,
+  describeGitFailure,
+  type GitFailure,
+} from "../config/git-failure.js";
 import { runExec } from "./exec.js";
 import type { PreflightCheck } from "./preflight.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "./timeouts.js";
@@ -84,15 +89,25 @@ function pass(message: string): PreflightCheck {
   return { name: COMPOSE_DRIFT_CHECK_NAME, passed: true, message, critical: true };
 }
 
+// The messages put the commands they suggest between backticks, so no text
+// that comes from the checkout or from git may bring a backtick of its own.
+function withoutBackticks(text: string): string {
+  return text.replaceAll("`", "\\x60");
+}
+
 /**
  * A path that is not the configured compose_file, made safe for a message:
  * the excerpt escaper's one line, cut at 200 characters, and after that cut
  * each backtick written as an escape too (three characters more per
- * backtick), because the messages put the commands they suggest between
- * backticks.
+ * backtick).
  */
 function shownPath(text: string): string {
-  return boundedEscapedExcerpt(text).replaceAll("`", "\\x60");
+  return withoutBackticks(boundedEscapedExcerpt(text));
+}
+
+/** Why git failed, for a message: git's excerpt can quote a path, so it gets the same backtick escape. */
+function gitSaid(failure: GitFailure): string {
+  return withoutBackticks(describeGitFailure(failure));
 }
 
 function leavesCheckout(rel: string): boolean {
@@ -120,7 +135,7 @@ type CommittedEntry = { kind: "absent" } | { kind: "entry"; mode: string } | { k
 async function committedEntry(appDir: string, sha: string, path: string): Promise<CommittedEntry> {
   const listed = await runGit(["ls-tree", "-z", sha, "--", `./${path}`], appDir);
   if (listed.killReason !== undefined || listed.exitCode !== 0) {
-    return { kind: "failed", why: describeGitFailure(classifyGitFailure(listed)) };
+    return { kind: "failed", why: gitSaid(classifyGitFailure(listed)) };
   }
   if (listed.stdout === "") return { kind: "absent" };
   const entries = listed.stdout.split("\0").filter((entry) => entry !== "");
@@ -226,7 +241,7 @@ async function walkDirectories(
         committed.kind === "too_large"
           ? "its link text is longer than 4096 bytes"
           : "failure" in committed && committed.failure !== undefined
-            ? describeGitFailure(committed.failure)
+            ? gitSaid(committed.failure)
             : "git could not read it";
       return cannot(`reading the committed symlink ${shown} failed: ${why}`);
     }
@@ -267,7 +282,7 @@ export async function checkComposeDrift(appDir: string, composeFile: string): Pr
   if (head.kind === "failed") {
     return refuse(
       `Cannot compare ${composeFile} with the commit: git could not name the checked-out commit: ` +
-        describeGitFailure(head.failure),
+        gitSaid(head.failure),
     );
   }
   const at = `commit ${head.sha.slice(0, 12)}`;
@@ -296,7 +311,7 @@ export async function checkComposeDrift(appDir: string, composeFile: string): Pr
     return refuse(`Cannot compare ${named} with ${at}: the committed file is larger than 1 MiB`);
   }
   if (committed.kind === "unreadable") {
-    const why = committed.failure === undefined ? "git could not read it" : describeGitFailure(committed.failure);
+    const why = committed.failure === undefined ? "git could not read it" : gitSaid(committed.failure);
     return refuse(`Cannot compare ${named} with ${at}: ${why}`);
   }
   if (committed.kind === "invalid_rev") {

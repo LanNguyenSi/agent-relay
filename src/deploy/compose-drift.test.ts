@@ -762,6 +762,20 @@ describe("compose_drift and symlinks on the compose path", { timeout: TIMEOUT_MS
     expect(backtickSpans(drifted.check.message)).toEqual(SAFE_COMMANDS);
   });
 
+  it("git's own words about a committed path that needs escaping bring no backtick into a message", async () => {
+    // The committed path behind the link is a directory, so git fails on it and names it.
+    await mkdir(join(repo, HOSTILE, "c.yml"), { recursive: true });
+    await writeFile(join(repo, HOSTILE, "c.yml", "keep"), "x\n");
+    await symlink(HOSTILE, join(repo, "link"));
+    commitAll(repo, "a hostile name above a directory");
+    const { passed, check } = await gate(true, linked);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("git said: fatal: git cat-file");
+    expect(check.message).toContain("fake\\x60git checkout -- evil\\x60/c.yml: bad file");
+    expect(isOnePrintableLine(check.message)).toBe(true);
+    expect(backtickSpans(check.message)).toEqual([]);
+  });
+
   it("the commands a plain refusal suggests carry the configured compose_file only", async () => {
     await commitDeployDir();
     await writeFile(join(repo, "deploy", "compose.yml"), PLANTED);
