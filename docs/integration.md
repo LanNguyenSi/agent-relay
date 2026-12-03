@@ -4,7 +4,7 @@ How the relay is consumed: by [deploy-panel](https://github.com/LanNguyenSi/depl
 
 ## `.relay.yml` config reference
 
-Place a `.relay.yml` at the root of each app under `APPS_DIR` and commit it. A deploy and a rollback read `.relay.yml` from the checked-out commit, never from the working tree: an untracked or uncommitted `.relay.yml` is refused with an invalid-config error (`.relay.yml is not committed ...`), an edit that is not committed is not used, and an app directory that is not a git checkout cannot be deployed. The file may be at most 256 KiB. The app list, app detail, logs and standalone pre-flight read the file on disk, where it must be a regular file with a single hard link: a symlink, FIFO, device or directory at that path, a hard link to another file, or a larger file, is refused with an invalid-config error (the relay does not follow a `.relay.yml` symlink). See [security.md](security.md#relayyml-shell-exec-trust-boundary) for the reasons.
+Place a `.relay.yml` at the root of each app under `APPS_DIR` and commit it. A deploy and a rollback read `.relay.yml` from the checked-out commit, never from the working tree: an untracked or uncommitted `.relay.yml` is refused with an invalid-config error (`.relay.yml is not committed ...`), an edit that is not committed is not used, and an app directory in which git finds no repository cannot be deployed (git looks upward, so an app directory nested in another repository is read from that parent's commit; each app directory should be the root of its own checkout). The file may be at most 256 KiB. The app list, app detail, logs and standalone pre-flight read the file on disk, where it must be a regular file with a single hard link: a symlink, FIFO, device or directory at that path, a hard link to another file, or a larger file, is refused with an invalid-config error (the relay does not follow a `.relay.yml` symlink). See [security.md](security.md#relayyml-shell-exec-trust-boundary) for the reasons.
 
 ```yaml
 # Required
@@ -38,7 +38,7 @@ rollback: true                      # auto-rollback when the re-read .relay.yml 
 
 Health check requirement: for each running compose service the relay runs `docker compose exec -T <service> node -e "fetch('http://localhost:<port><health>')"`, up to `health_retries` attempts (default 5) `health_interval_seconds` apart (default 5 s). At least one running service image must include Node.js 18 or later (global `fetch`) and answer `health` with a 2xx on `localhost`. An app without Node.js in any service fails every health check and is rolled back when `rollback` is true. After an auto-rollback the restored stack gets the same check against the pre-deploy `.relay.yml`; its result is the step `rollback: health check` (`status: "failure"` with an `output` starting `ROLLBACK UNHEALTHY` means the restored site is not answering and may be down). The deploy's `success` is `false` whichever way that check ends.
 
-The shell-exec fields (`command`, `pre_update`, `post_update`) and `health`, which is interpolated into an in-container `node -e` snippet, cross a real trust boundary: see [docs/security.md](security.md).
+The shell-exec fields (`command`, `pre_update`, `post_update`) and `health`, which is interpolated into an in-container `node -e` snippet, cross a real trust boundary: see [docs/security.md](security.md). The hook fields are taken from the commit, but they run in the working tree, so a hook that executes a file of the checkout (`make`, a script, `npm run`) runs what is on disk there.
 
 ## HTTP API
 

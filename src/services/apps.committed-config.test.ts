@@ -77,6 +77,9 @@ function git(cwd: string, ...args: string[]): string {
     env: GIT_ENV,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    // A fixture git call that hangs must fail the test, not stall the run.
+    timeout: 20_000,
+    killSignal: "SIGKILL",
   }).trim();
 }
 

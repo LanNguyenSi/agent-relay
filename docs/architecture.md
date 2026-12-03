@@ -133,18 +133,21 @@ The same chain in words:
 | `src/deploy/timeouts.ts` | the 30 s bound for read-only compose and git queries | -- |
 | `src/config/env.ts` | process env parsing (`PORT`, `AUTH_TOKEN`, `APPS_DIR`), fatal on invalid | -- |
 | `src/config/auth.ts` | constant-time bearer comparison, shared by both surfaces | `src/config/env.ts` |
-| `src/config/relay.ts` | `.relay.yml` schema, parse, and compose-file containment under `APPS_DIR` | -- |
+| `src/config/relay.ts` | `.relay.yml` schema, parse, the working-tree loader and the loaders that read the committed file, and compose-file containment under `APPS_DIR` | `src/config/committed-file.ts` |
+| `src/config/committed-file.ts` | bounded read of a file from a commit object (`git rev-parse`, `git cat-file`), used for the `.relay.yml` a deploy or rollback acts on | `src/deploy/exec.ts`, `src/deploy/timeouts.ts` |
 | `src/config/version.ts` | the version and revision reported by `/health` | -- |
 
 The call direction is one way: interface to surface to services to engine to
 exec, and outward from there (the one shortcut: at start-up `src/server.ts`
 calls `src/deploy/self-update.ts` to finish the record of an interrupted
 self-update). The surfaces never run a command themselves except the fixed host-metric pipelines in `GET /api/system`; `src/deploy` never
-imports `src/api` or `src/mcp`. The one cross-layer import is
+imports `src/api` or `src/mcp`. One cross-layer import is
 `src/deploy/engine.ts` on `src/services/branch-name.ts`, a validator leaf with
 no imports of its own, placed there so the engine can validate an
 auto-detected branch without importing `src/services/apps.ts` and closing an
-import cycle.
+import cycle. The other runs from config to exec:
+`src/config/committed-file.ts` uses `src/deploy/exec.ts` and
+`src/deploy/timeouts.ts` to read `.relay.yml` out of a commit with git.
 
 ## Data kept
 
@@ -219,7 +222,7 @@ resolved and rejected when they land outside `APPS_DIR`. Details in
   (the development compose file mounts a key directory read-only), but that is
   git's transport, not a shell the relay drives.
 - It never writes to a git remote: the git commands it runs are `pull`,
-  `reset --hard`, `rev-parse`, `status` and `ls-remote`. No `push`, `fetch`,
+  `reset --hard`, `rev-parse`, `cat-file`, `status` and `ls-remote`. No `push`, `fetch`,
   `clone` or `commit`.
 - It resolves no app outside `APPS_DIR`: the name checks plus the path and
   symlink containment in `src/services/apps.ts` and `src/config/relay.ts`
