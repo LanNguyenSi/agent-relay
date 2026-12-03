@@ -13,7 +13,7 @@ sources:
 
 # Deploy preflight phase model — which checks run when, and rollback's config source
 
-`runPreflightChecks` (`src/deploy/preflight.ts:78-103`) does not always run all 8 checks. A `phase` option (`PreflightPhase = "pre-pull" | "post-pull" | "all"`, default `"all"`) selects a subset, because half the checks only have signal against one side of `git pull`.
+`runPreflightChecks` (`src/deploy/preflight.ts:79-104`) does not always run all 8 checks. A `phase` option (`PreflightPhase = "pre-pull" | "post-pull" | "all"`, default `"all"`) selects a subset, because half the checks only have signal against one side of `git pull`.
 
 ## The 8 checks, by phase
 
@@ -29,13 +29,13 @@ Post-pull (`phase === "post-pull" || "all"`), against the freshly-pulled tree an
 - `containers_running` — non-critical.
 - `traefik_labels` — non-critical.
 - `health_defined` — critical.
-- `compose_bind_mount_sources_exist` — **critical**. Post-pull placement means a `.relay.yml`/compose fix that lands in the same commit as a new bind-mount path is checked against the tree that actually has it (`preflight.ts:403-416`).
+- `compose_bind_mount_sources_exist` — **critical**. Post-pull placement means a `.relay.yml`/compose fix that lands in the same commit as a new bind-mount path is checked against the tree that actually has it (`preflight.ts:404-417`).
 
 `checkGitClean` and `checkGitRemoteReachable` are tautologies after a successful pull (a pull that succeeded already proves the tree is clean and the remote reachable), which is why the default flow runs them only pre-pull rather than in both slices — re-running them post-pull would just duplicate signal (`engine.ts:233-235`).
 
 ## Force: which checks it can skip, and why two can't be skipped
 
-`runPreflightChecks` gates on **all** checks by default, or only **critical** checks when `force: true` (`preflight.ts:98-100`):
+`runPreflightChecks` gates on **all** checks by default, or only **critical** checks when `force: true` (`preflight.ts:99-101`):
 
 ```
 passed = force ? checks.filter(c => c.critical).every(c => c.passed) : checks.every(c => c.passed)
@@ -59,13 +59,13 @@ The standalone rollback (`rollbackApp`, `src/services/apps.ts:382-466#"return { 
 Both rollback call sites — `rollbackApp` (`services/apps.ts:446-452`) and
 the auto-rollback path `rollbackIfEnabled` (`engine.ts:652-657`) — pass
 `phase: "all", force: true` **and** `only: ROLLBACK_CRITICAL_CHECKS`
-(`preflight.ts:73-77`), where `ROLLBACK_CRITICAL_CHECKS` is exactly
+(`preflight.ts:74-78`), where `ROLLBACK_CRITICAL_CHECKS` is exactly
 `["apps_root_mount_congruence", "compose_bind_mount_sources_exist"]`. `only`
-(`PreflightOptions.only`, `preflight.ts:41-57`) is a third, independent
+(`PreflightOptions.only`, `preflight.ts:42-58`) is a third, independent
 knob alongside `phase` and `force`: unlike `force` (which still runs every
 check for the given phase and only changes how `passed` is computed), a
 check name not in `only` is never pushed onto the `tasks` array at all
-(`preflight.ts:83-95`) — its `runExec` call (each bounded by `exec.ts`'s
+(`preflight.ts:84-96`) — its `runExec` call (each bounded by `exec.ts`'s
 300s timeout) never fires.
 
 This matters specifically for rollback because it's the emergency-restore

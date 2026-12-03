@@ -5,6 +5,7 @@ import { hostname } from "node:os";
 import * as yaml from "js-yaml";
 import type { RelayConfig } from "../config/relay.js";
 import { readBoundedRegularFile } from "../config/bounded-file.js";
+import { yamlErrorPosition } from "../config/yaml-error.js";
 import { runExec } from "./exec.js";
 import { env } from "../config/env.js";
 
@@ -453,7 +454,8 @@ async function checkComposeBindMountSourcesExist(
     return {
       name,
       passed: false,
-      message: `Could not parse ${composeFile} as YAML: ${err instanceof Error ? err.message : String(err)}`,
+      // Position only: js-yaml's message quotes the file, which can hold secrets.
+      message: `Could not parse ${composeFile} as YAML${yamlErrorPosition(err)}`,
       critical: true,
     };
   }

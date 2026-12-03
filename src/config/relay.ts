@@ -3,6 +3,7 @@ import * as yaml from "js-yaml";
 import { realpath } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { readBoundedRegularFile } from "./bounded-file.js";
+import { yamlErrorPosition } from "./yaml-error.js";
 
 // `compose_file` is passed as a literal runExec arg-array element in
 // src/deploy/engine.ts and src/services/apps.ts — never shell-interpolated.
@@ -79,15 +80,10 @@ export function parseRelayConfig(content: string): RelayConfig {
   try {
     raw = yaml.load(content);
   } catch (err) {
-    // js-yaml's message embeds a snippet of the file around the error. The
-    // error reaches API callers and logs, so name only the position.
+    // The error reaches API callers and logs and js-yaml's message embeds a
+    // snippet of the file, so name only the position.
     if (err instanceof yaml.YAMLException) {
-      const mark = err.mark as { line?: number; column?: number } | undefined;
-      const where =
-        mark && typeof mark.line === "number" && typeof mark.column === "number"
-          ? ` at line ${mark.line + 1}, column ${mark.column + 1}`
-          : "";
-      throw new RelayConfigError(`Invalid YAML in .relay.yml${where}`);
+      throw new RelayConfigError(`Invalid YAML in .relay.yml${yamlErrorPosition(err)}`);
     }
     throw err;
   }

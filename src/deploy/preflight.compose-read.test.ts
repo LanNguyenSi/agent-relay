@@ -129,4 +129,17 @@ describe("compose file reads (real fs)", () => {
     expect(traefik.passed).toBe(false);
     expect(traefik.critical).toBe(false);
   });
+
+  it("names only line and column, not the file text, when the compose file is not valid YAML", async () => {
+    await writeFile(
+      resolve(appDir, "docker-compose.yml"),
+      "services:\n  app:\n    environment:\n      TOKEN: [plantedsecretvalue\n",
+    );
+    const { mounts } = await run();
+    expect(mounts.passed).toBe(false);
+    expect(mounts.critical).toBe(true);
+    expect(mounts.message).toMatch(/^Could not parse docker-compose\.yml as YAML at line \d+, column \d+$/);
+    expect(mounts.message).not.toContain("plantedsecretvalue");
+    expect(mounts.message).not.toContain("TOKEN");
+  });
 });
