@@ -6,14 +6,38 @@ vi.mock("./exec.js", () => ({
   runExec: vi.fn(),
 }));
 
-vi.mock("node:fs/promises", () => ({
-  access: vi.fn(),
-  readFile: vi.fn(),
-  stat: vi.fn(),
-  writeFile: vi.fn(),
-  unlink: vi.fn(),
-  realpath: vi.fn(),
-}));
+vi.mock("node:fs/promises", () => {
+  const readFile = vi.fn();
+  return {
+    access: vi.fn(),
+    readFile,
+    // The compose file is read through readBoundedRegularFile, which opens a
+    // handle. This stand-in serves the handle from the mocked readFile so the
+    // tests below keep controlling file content (and read failures) through
+    // mockReadFile. It is a plain function, so vi.resetAllMocks() leaves it
+    // alone. The real open/fstat/read behaviour is covered against real files
+    // in src/config/bounded-file.test.ts and preflight.compose-read.test.ts.
+    open: async (path: string) => {
+      const content = String(await readFile(path, "utf-8"));
+      const bytes = Buffer.from(content, "utf8");
+      let offset = 0;
+      return {
+        stat: async () => ({ isFile: () => true, size: bytes.length }),
+        read: async (buf: Buffer, bufOffset: number, length: number) => {
+          const n = Math.min(length, bytes.length - offset);
+          bytes.copy(buf, bufOffset, offset, offset + n);
+          offset += n;
+          return { bytesRead: n, buffer: buf };
+        },
+        close: async () => undefined,
+      };
+    },
+    stat: vi.fn(),
+    writeFile: vi.fn(),
+    unlink: vi.fn(),
+    realpath: vi.fn(),
+  };
+});
 
 // Fixed (via a vi.fn() so individual tests can override it) so
 // mount-congruence assertions on the probe token / hostname-based docker
