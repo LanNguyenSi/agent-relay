@@ -16,6 +16,13 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+/** The git argv of a call, with the `env LC_ALL=C git` prefix cut off; undefined when the call is not git. */
+const gitArgv = vi.hoisted(() => (command: string, args: string[]): string[] | undefined => {
+  if (command === "git") return args;
+  if (command === "env" && args[0] === "LC_ALL=C" && args[1] === "git") return args.slice(2);
+  return undefined;
+});
+
 const hooks = vi.hoisted(() => ({
   /** Runs right after a real git command returned, before the caller sees its result. */
   afterGit: undefined as undefined | ((args: string[], cwd: string) => Promise<void>),
@@ -27,9 +34,11 @@ vi.mock("../deploy/exec.js", async () => {
   return {
     ...actual,
     runExec: vi.fn(async (command: string, args: string[], cwd: string, opts?: import("../deploy/exec.js").ExecOptions) => {
-      if (command === "git") {
+      // The relay's read-only git queries run as `env LC_ALL=C git ...`.
+      const gitArgs = gitArgv(command, args);
+      if (gitArgs !== undefined) {
         const result = await actual.runExec(command, args, cwd, opts);
-        await hooks.afterGit?.(args, cwd);
+        await hooks.afterGit?.(gitArgs, cwd);
         return result;
       }
       if (command === "docker") {
@@ -122,7 +131,10 @@ function shellCommands(): string[] {
 }
 
 function gitSubcommands(): string[] {
-  return mockRunExec.mock.calls.filter(([command]) => command === "git").map(([, args]) => args[0]!);
+  return mockRunExec.mock.calls.flatMap(([command, args]) => {
+    const gitArgs = gitArgv(command, args);
+    return gitArgs === undefined ? [] : [gitArgs[0]!];
+  });
 }
 
 function composeFilesUsed(): string[] {

@@ -1,5 +1,6 @@
-import { runExec } from "../deploy/exec.js";
+import { runExec, type ExecOptions, type ExecResult } from "../deploy/exec.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "../deploy/timeouts.js";
+import { boundedEscapedExcerpt, classifyGitFailure, type GitFailure } from "./git-failure.js";
 
 // Reads a file from a commit object instead of from the working tree.
 //
@@ -24,6 +25,10 @@ import { COMPOSE_QUERY_TIMEOUT_MS } from "../deploy/timeouts.js";
 //    refused without being read.
 //  - The read itself is bounded too (`maxBufferBytes`), and both calls carry
 //    the shared read-only query timeout.
+//  - git runs under `LC_ALL=C` (through `env`, because runExec passes the
+//    relay's own environment on and has no option for another one), so its
+//    messages are the untranslated ones that git-failure.ts classifies. The
+//    exit status and the kill reason still decide before any message is read.
 //  - A committed symlink is not followed: its object holds the link text, and
 //    that text is all that is returned. A directory at the path is a tree
 //    object, which `cat-file blob` refuses.
@@ -43,12 +48,25 @@ export type CommittedReadOutcome =
   | { kind: "content"; content: string }
   /** `rev` is not a full commit SHA; git was not started. */
   | { kind: "invalid_rev" }
-  /** git could not resolve the path in that commit (not committed, unknown commit, not a repository). */
-  | { kind: "missing" }
+  /** git says the path is not in that commit (never committed, or only on disk or staged). */
+  | { kind: "missing"; failure: GitFailure }
   /** The object is larger than the cap. */
   | { kind: "too_large" }
-  /** The path resolves, but not to a readable blob (a directory, a timeout, a failed read). */
-  | { kind: "unreadable" };
+  /**
+   * The path could not be read as a blob: git failed for another reason (not
+   * a repository, dubious ownership, a timeout, ...), or the path is a
+   * directory. `failure` is absent only when git answered without failing
+   * but with a size line that is not a number.
+   */
+  | { kind: "unreadable"; failure?: GitFailure };
+
+/**
+ * Run git read-only under `LC_ALL=C`. The only difference from
+ * `runExec("git", args, ...)` is the locale of git's messages.
+ */
+function runGitInCLocale(args: string[], cwd: string, options: ExecOptions): Promise<ExecResult> {
+  return runExec("env", ["LC_ALL=C", "git", ...args], cwd, options);
+}
 
 export interface CommittedReadOptions {
   /** Largest accepted object in bytes; an object of exactly this size is read. */
@@ -71,35 +89,56 @@ export async function readCommittedFile(
   const { maxBytes } = options;
   const object = `${rev}:./${relPath}`;
 
-  const size = await runExec("git", ["cat-file", "-s", object], repoDir, {
+  const size = await runGitInCLocale(["cat-file", "-s", object], repoDir, {
     timeoutMs: COMPOSE_QUERY_TIMEOUT_MS,
   });
-  if (size.killReason !== undefined) return { kind: "unreadable" };
-  if (size.exitCode !== 0) return { kind: "missing" };
+  if (size.killReason !== undefined) return { kind: "unreadable", failure: classifyGitFailure(size) };
+  if (size.exitCode !== 0) {
+    const failure = classifyGitFailure(size);
+    return failure.kind === "unknown-object" ? { kind: "missing", failure } : { kind: "unreadable", failure };
+  }
   const sizeText = size.stdout.trim();
   if (!/^[0-9]+$/.test(sizeText)) return { kind: "unreadable" };
   if (Number(sizeText) > maxBytes) return { kind: "too_large" };
 
-  const blob = await runExec("git", ["cat-file", "blob", object], repoDir, {
+  const blob = await runGitInCLocale(["cat-file", "blob", object], repoDir, {
     timeoutMs: COMPOSE_QUERY_TIMEOUT_MS,
     maxBufferBytes: maxBytes,
   });
   // The buffer cap bounds stdout and stderr alike. With a real cap only the
   // object itself can exceed it: a failing git prints one short line.
   if (blob.killReason === "maxbuffer") return { kind: "too_large" };
-  if (blob.killReason !== undefined || blob.exitCode !== 0) return { kind: "unreadable" };
+  if (blob.killReason !== undefined || blob.exitCode !== 0) {
+    return { kind: "unreadable", failure: classifyGitFailure(blob) };
+  }
   return { kind: "content", content: blob.stdout };
 }
 
+export type HeadCommitOutcome =
+  | { kind: "sha"; sha: string }
+  /** git could not name a commit; `failure` says why. */
+  | { kind: "failed"; failure: GitFailure };
+
 /**
- * The full SHA of the commit checked out in `repoDir`, or null when git
- * cannot name one (not a repository, no commit yet, git missing, a timeout).
+ * The full SHA of the commit checked out in `repoDir`, or the reason git
+ * cannot name one.
+ *
+ * `rev-parse --verify -q HEAD` exits 1 without a message when HEAD names no
+ * commit (a checkout without a commit yet) and 128 for a repository git
+ * cannot use, so "no commit yet" is told apart by the exit status alone and
+ * never by git's wording.
  */
-export async function resolveHeadCommit(repoDir: string): Promise<string | null> {
-  const head = await runExec("git", ["rev-parse", "--verify", "HEAD"], repoDir, {
+export async function resolveHeadCommit(repoDir: string): Promise<HeadCommitOutcome> {
+  const head = await runGitInCLocale(["rev-parse", "--verify", "-q", "HEAD"], repoDir, {
     timeoutMs: COMPOSE_QUERY_TIMEOUT_MS,
   });
-  if (head.exitCode !== 0) return null;
-  const sha = head.stdout.trim();
-  return isFullCommitSha(sha) ? sha : null;
+  if (head.killReason === undefined && head.exitCode === 0) {
+    const sha = head.stdout.trim();
+    if (isFullCommitSha(sha)) return { kind: "sha", sha };
+    return { kind: "failed", failure: { kind: "other", excerpt: boundedEscapedExcerpt(head.stdout) } };
+  }
+  if (head.killReason === undefined && head.exitCode === 1 && head.stderr.trim() === "") {
+    return { kind: "failed", failure: { kind: "no-head", excerpt: "" } };
+  }
+  return { kind: "failed", failure: classifyGitFailure(head) };
 }

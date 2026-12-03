@@ -4,6 +4,7 @@ import { realpath } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { readCommittedFile, resolveHeadCommit } from "./committed-file.js";
+import { describeGitFailure } from "./git-failure.js";
 import { yamlErrorPosition } from "./yaml-error.js";
 
 // `compose_file` is passed as a literal runExec arg-array element in
@@ -242,7 +243,7 @@ export async function loadCommittedRelayConfig(appDir: string, rev: string): Pro
   if (outcome.kind === "missing") {
     throw new RelayConfigError(
       `.relay.yml is not committed in ${appDir} at ${at}: a deploy reads it from the commit, ` +
-        `so an untracked or uncommitted .relay.yml is not used`,
+        `so an untracked or uncommitted .relay.yml is not used. ${describeGitFailure(outcome.failure)}`,
     );
   }
   if (outcome.kind === "too_large") {
@@ -251,9 +252,13 @@ export async function loadCommittedRelayConfig(appDir: string, rev: string): Pro
     );
   }
   if (outcome.kind === "unreadable") {
-    throw new RelayConfigError(
-      `Failed to read the committed .relay.yml in ${appDir} at ${at}: it is not a regular file in that commit, or git could not read it`,
-    );
+    const reason =
+      outcome.failure === undefined
+        ? "it is not a regular file in that commit, or git could not read it"
+        : outcome.failure.kind === "other"
+          ? `it is not a regular file in that commit, or git could not read it: ${describeGitFailure(outcome.failure)}`
+          : describeGitFailure(outcome.failure);
+    throw new RelayConfigError(`Failed to read the committed .relay.yml in ${appDir} at ${at}: ${reason}`);
   }
 
   const config = parseRelayConfig(outcome.content);
@@ -271,12 +276,13 @@ export async function loadCommittedRelayConfig(appDir: string, rev: string): Pro
  */
 export async function loadHeadRelayConfig(appDir: string): Promise<RelayConfig> {
   const head = await resolveHeadCommit(appDir);
-  if (head === null) {
+  if (head.kind === "failed") {
     throw new RelayConfigError(
-      `Cannot read .relay.yml from a commit in ${appDir}: git could not name the checked-out commit`,
+      `Cannot read .relay.yml from a commit in ${appDir}: git could not name the checked-out commit: ` +
+        describeGitFailure(head.failure),
     );
   }
-  return loadCommittedRelayConfig(appDir, head);
+  return loadCommittedRelayConfig(appDir, head.sha);
 }
 
 export class RelayConfigError extends Error {
