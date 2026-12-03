@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdtemp, mkdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -215,6 +215,7 @@ describe("compose_drift against a real checkout", { timeout: TIMEOUT_MS }, () =>
     const { passed, check } = await gate(true);
     expect(passed).toBe(false);
     expect(check.message).toContain("is missing from the working tree");
+    expect(check.message).not.toContain("If git shows no change");
   });
 
   it("a tracked file replaced by a directory is refused", async () => {
@@ -234,7 +235,7 @@ describe("compose_drift against a real checkout", { timeout: TIMEOUT_MS }, () =>
     await symlink(target, join(repo, "docker-compose.yml"));
     const { passed, check } = await gate(true);
     expect(passed).toBe(false);
-    expect(check.message).toContain("is a symlink that differs from");
+    expect(check.message).toContain("is a symlink in the working tree but a file at commit");
   });
 
   it("a committed symlink that is unchanged passes, and says its target is not compared", async () => {
@@ -317,7 +318,28 @@ describe("compose_drift against a real checkout", { timeout: TIMEOUT_MS }, () =>
   });
 });
 
-describe("compose_drift and checkout conversion", { timeout: TIMEOUT_MS }, () => {
+// Every path a suggested command carries, and every command a message puts
+// between backticks.
+function hintPaths(message: string): string[] {
+  return [...message.matchAll(/`git (?:diff|checkout) -- ([^`]*)`/g)].map((match) => match[1] as string);
+}
+
+function backtickSpans(message: string): string[] {
+  return [...message.matchAll(/`([^`]*)`/g)].map((match) => match[1] as string);
+}
+
+function isOnePrintableLine(message: string): boolean {
+  return [...message].every((char) => {
+    const code = char.codePointAt(0) as number;
+    return code >= 0x20 && code !== 0x7f;
+  });
+}
+
+function gitCalls(): string[][] {
+  return mockRunExec.mock.calls.map(([command, args]) => [command, ...args]);
+}
+
+describe("compose_drift and line endings", { timeout: TIMEOUT_MS }, () => {
   const CRLF = (text: string) => text.replace(/\n/g, "\r\n");
 
   async function commitComposeLf(attributes?: string): Promise<string> {
@@ -326,187 +348,594 @@ describe("compose_drift and checkout conversion", { timeout: TIMEOUT_MS }, () =>
     return commitAll(repo, "add compose");
   }
 
+  // Let git write the file again, with whatever conversion the checkout has.
+  async function checkOutAgain(): Promise<string> {
+    await rm(join(repo, "docker-compose.yml"));
+    git(repo, "checkout", "--", "docker-compose.yml");
+    return readFile(join(repo, "docker-compose.yml"), "utf8");
+  }
+
   for (const force of [false, true]) {
-    it(`core.autocrlf=true: a CRLF checkout of the committed content passes with a warning (force: ${force})`, async () => {
+    it(`core.autocrlf=true: the CRLF file git checks out passes with a warning (force: ${force})`, async () => {
       const sha = await commitComposeLf();
       git(repo, "config", "core.autocrlf", "true");
-      await writeFile(join(repo, "docker-compose.yml"), CRLF(COMMITTED));
+      expect(await checkOutAgain()).toBe(CRLF(COMMITTED));
+      expect(git(repo, "status", "--porcelain")).toBe("");
       const { passed, check } = await gate(force);
       expect(passed).toBe(true);
       expect(check.critical).toBe(true);
-      expect(check.message).toMatch(/^WARNING: /);
-      expect(check.message).toContain(`commit ${sha.slice(0, 12)}`);
-      expect(check.message).toContain("checkout conversion");
-      expect(check.message).toContain("the committed one");
+      expect(check.message).toBe(
+        `WARNING: docker-compose.yml differs from commit ${sha.slice(0, 12)} only in its line endings ` +
+          `(CRLF against LF), as a checkout that converts line endings writes it (core.autocrlf, an eol ` +
+          `attribute); apart from the line endings its content is the committed one`,
+      );
     });
 
-    it(`an eol=crlf attribute: a CRLF checkout of the committed content passes with a warning (force: ${force})`, async () => {
+    it(`an eol=crlf attribute: the CRLF file git checks out passes with a warning (force: ${force})`, async () => {
       await commitComposeLf("*.yml text eol=crlf\n");
-      await writeFile(join(repo, "docker-compose.yml"), CRLF(COMMITTED));
+      expect(await checkOutAgain()).toBe(CRLF(COMMITTED));
       const { passed, check } = await gate(force);
       expect(passed).toBe(true);
-      expect(check.message).toMatch(/^WARNING: .*checkout conversion/);
+      expect(check.message).toMatch(/^WARNING: .*only in its line endings/);
+    });
+
+    it(`a hand edit written with CRLF differs beyond the line endings and is refused (force: ${force})`, async () => {
+      await commitComposeLf();
+      git(repo, "config", "core.autocrlf", "true");
+      await writeFile(join(repo, "docker-compose.yml"), CRLF(PLANTED));
+      const { passed, check } = await gate(force);
+      expect(passed).toBe(false);
+      expect(check.critical).toBe(true);
+      expect(check.message).toContain("differs from commit");
+      expect(hintPaths(check.message)).toEqual(["docker-compose.yml", "docker-compose.yml"]);
+    });
+
+    it(`an ident attribute written into the working tree does not excuse an edited $Id$ line (force: ${force})`, async () => {
+      await writeFile(join(repo, "docker-compose.yml"), 'services:\n  app: {image: nginx, labels: ["rev=$Id$"]}\n');
+      commitAll(repo, "add compose");
+      await writeFile(join(repo, ".gitattributes"), "docker-compose.yml ident\n");
+      await writeFile(
+        join(repo, "docker-compose.yml"),
+        'services:\n  app: {image: nginx, labels: ["rev=$Id: "], privileged: true, x: [" $"]}\n',
+      );
+      const { passed, check } = await gate(force);
+      expect(passed).toBe(false);
+      expect(check.critical).toBe(true);
+      expect(check.message).toContain("differs from commit");
+    });
+
+    it(`a working-tree-encoding attribute does not excuse a re-encoded file (force: ${force})`, async () => {
+      await commitComposeLf();
+      await writeFile(join(repo, ".gitattributes"), "docker-compose.yml working-tree-encoding=UTF-16LE\n");
+      await writeFile(join(repo, "docker-compose.yml"), Buffer.from(COMMITTED, "utf16le"));
+      const { passed, check } = await gate(force);
+      expect(passed).toBe(false);
+      expect(check.critical).toBe(true);
+      expect(check.message).toContain("differs from commit");
     });
   }
 
-  it("a hand edit written with CRLF under conversion is still drift", async () => {
+  it("CRLF against LF passes with the warning whatever the checkout is configured to do", async () => {
     await commitComposeLf();
-    git(repo, "config", "core.autocrlf", "true");
-    await writeFile(join(repo, "docker-compose.yml"), CRLF(PLANTED));
+    await writeFile(join(repo, "docker-compose.yml"), CRLF(COMMITTED));
+    const { passed, check } = await gate(false);
+    expect(passed).toBe(true);
+    expect(check.message).toMatch(/^WARNING: .*only in its line endings/);
+  });
+
+  it("LF in the working tree against a committed CRLF file passes with the warning", async () => {
+    await writeFile(join(repo, "docker-compose.yml"), CRLF(COMMITTED));
+    commitAll(repo, "add compose with CRLF");
+    await writeFile(join(repo, "docker-compose.yml"), COMMITTED);
+    const { passed, check } = await gate(false);
+    expect(passed).toBe(true);
+    expect(check.message).toMatch(/^WARNING: .*only in its line endings/);
+  });
+
+  it("a lone CR is not a line-ending conversion and is refused", async () => {
+    await commitComposeLf();
+    await writeFile(join(repo, "docker-compose.yml"), COMMITTED.replace(/\n/g, "\r"));
     const { passed, check } = await gate(true);
     expect(passed).toBe(false);
-    expect(check.critical).toBe(true);
     expect(check.message).toContain("differs from commit");
   });
 
-  it("CRLF without any conversion configured is drift", async () => {
-    await commitComposeLf();
-    await writeFile(join(repo, "docker-compose.yml"), CRLF(COMMITTED));
+  it("the $Id$ expansion of a committed ident attribute is drift", async () => {
+    await writeFile(join(repo, ".gitattributes"), "docker-compose.yml ident\n");
+    await writeFile(join(repo, "docker-compose.yml"), "# $Id$\n" + COMMITTED);
+    commitAll(repo, "add compose with ident");
+    expect(await checkOutAgain()).toMatch(/^# \$Id: [0-9a-f]{40} \$\n/);
     const { passed, check } = await gate(true);
     expect(passed).toBe(false);
     expect(check.message).toContain("differs from commit");
   });
 
-  it("a git that fails while naming the committed blob refuses", async () => {
-    await commitComposeLf();
-    await writeFile(join(repo, "docker-compose.yml"), CRLF(COMMITTED));
-    // head, cat-file -s, cat-file blob run for real; the fourth call is the blob id.
-    for (let i = 0; i < 3; i++) mockRunExec.mockImplementationOnce(realRunExec);
-    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 1, killReason: "timeout" });
+  it("the output of a smudge filter is drift", async () => {
+    await commitComposeLf("docker-compose.yml filter=stamp\n");
+    git(repo, "config", "filter.stamp.smudge", "sed s/committed:1/smudged:2/");
+    git(repo, "config", "filter.stamp.clean", "sed s/smudged:2/committed:1/");
+    expect(await checkOutAgain()).toContain("image: smudged:2");
+    expect(git(repo, "status", "--porcelain")).toBe("");
     const { passed, check } = await gate(true);
     expect(passed).toBe(false);
-    expect(check.critical).toBe(true);
-    expect(check.message).toContain("git could not say whether a checkout conversion explains it");
-    expect(check.message).toContain("timeout");
+    expect(check.message).toContain("differs from commit");
+    // git status is clean here, so the message has to say why the file is still refused.
+    expect(check.message).toContain(
+      "If git shows no change, the checkout rewrites the file through an ident, working-tree-encoding or filter attribute",
+    );
   });
 
-  it("a git that fails while hashing the working-tree file refuses", async () => {
-    await commitComposeLf();
-    await writeFile(join(repo, "docker-compose.yml"), CRLF(COMMITTED));
-    for (let i = 0; i < 4; i++) mockRunExec.mockImplementationOnce(realRunExec);
-    mockRunExec.mockResolvedValueOnce({
-      stdout: "",
-      stderr: "fatal: could not hash",
-      exitCode: 128,
-    });
-    const { passed, check } = await gate(true);
-    expect(passed).toBe(false);
-    expect(check.message).toContain("git could not say whether a checkout conversion explains it");
-    expect(check.message).toContain("could not hash");
-  });
-
-  it("a hash-object answer that is not an object id refuses", async () => {
-    await commitComposeLf();
-    await writeFile(join(repo, "docker-compose.yml"), CRLF(COMMITTED));
-    for (let i = 0; i < 4; i++) mockRunExec.mockImplementationOnce(realRunExec);
-    mockRunExec.mockResolvedValueOnce({ stdout: "not-an-id\n", stderr: "", exitCode: 0 });
-    const { passed, check } = await gate(true);
-    expect(passed).toBe(false);
-    expect(check.message).toContain("git could not say whether a checkout conversion explains it");
-  });
-
-  it("a blob-id answer that is not an object id refuses", async () => {
-    await commitComposeLf();
-    await writeFile(join(repo, "docker-compose.yml"), CRLF(COMMITTED));
-    for (let i = 0; i < 3; i++) mockRunExec.mockImplementationOnce(realRunExec);
-    mockRunExec.mockResolvedValueOnce({ stdout: "garbage\n", stderr: "", exitCode: 0 });
-    const { passed, check } = await gate(true);
-    expect(passed).toBe(false);
-    expect(check.message).toContain("git could not say whether a checkout conversion explains it");
-  });
-
-  it("asks git with the compose path, as a bare argument after --", async () => {
-    await commitComposeLf();
+  it("decides a byte difference without asking git again and without a second read", async () => {
+    const sha = await commitComposeLf();
     await writeFile(join(repo, "docker-compose.yml"), CRLF(COMMITTED));
     mockRunExec.mockClear();
     await checkComposeDrift(repo, "docker-compose.yml");
-    const hash = mockRunExec.mock.calls.map(([, args]) => args).find((args) => args.includes("hash-object"));
-    expect(hash).toEqual([
-      "LC_ALL=C",
-      "git",
-      "hash-object",
-      "--path=docker-compose.yml",
-      "--",
-      expect.stringMatching(/docker-compose\.yml$/),
+    const object = `${sha}:./docker-compose.yml`;
+    expect(gitCalls()).toEqual([
+      ["env", "LC_ALL=C", "git", "rev-parse", "--verify", "-q", "HEAD"],
+      ["env", "LC_ALL=C", "git", "cat-file", "-s", object],
+      ["env", "LC_ALL=C", "git", "cat-file", "blob", object],
     ]);
   });
 });
 
-describe("compose_drift through symlinked directories", { timeout: TIMEOUT_MS }, () => {
-  async function commitLinkedLayout(): Promise<string> {
+describe("compose_drift and symlinks on the compose path", { timeout: TIMEOUT_MS }, () => {
+  const inDeploy = { ...baseConfig, compose_file: "deploy/compose.yml" };
+  const linked = { ...baseConfig, compose_file: "link/c.yml" };
+  // ESC, a line break, a command substitution and backticks in one name.
+  const HOSTILE = "x\u001b[31m$(touch pwned)\nfake`git checkout -- evil`";
+  const HOSTILE_SHOWN = "x\\x1b[31m$(touch pwned)\\nfake\\x60git checkout -- evil\\x60";
+  const SAFE_COMMANDS = ["git status", "git diff"];
+
+  async function commitDeployDir(): Promise<string> {
+    await mkdir(join(repo, "deploy"));
+    await writeFile(join(repo, "deploy", "compose.yml"), COMMITTED);
+    return commitAll(repo, "add compose in a directory");
+  }
+
+  // `link -> real`, both committed, the compose file is real/c.yml.
+  async function commitLinkedLayout(target: string = "real"): Promise<string> {
     await mkdir(join(repo, "real"));
     await writeFile(join(repo, "real", "c.yml"), COMMITTED);
-    await symlink("real", join(repo, "link"));
+    await symlink(target, join(repo, "link"));
     return commitAll(repo, "add compose behind a directory symlink");
   }
-  const linked = { ...baseConfig, compose_file: "link/c.yml" };
 
-  it("an unchanged file behind a committed directory symlink passes and says it was reached through a symlink", async () => {
-    await commitLinkedLayout();
+  async function replaceDeployWithLinkTo(target: string): Promise<void> {
+    await rm(join(repo, "deploy"), { recursive: true });
+    await symlink(target, join(repo, "deploy"));
+  }
+
+  for (const force of [false, true]) {
+    describe(`force: ${force}`, () => {
+      it("a tracked directory replaced by a symlink to an untracked directory in the checkout is refused", async () => {
+        const sha = await commitDeployDir();
+        await mkdir(join(repo, "evil"));
+        await writeFile(join(repo, "evil", "compose.yml"), PLANTED);
+        await replaceDeployWithLinkTo("evil");
+        const { passed, check } = await gate(force, inDeploy);
+        expect(passed).toBe(false);
+        expect(check.critical).toBe(true);
+        expect(check.message).toBe(
+          `deploy/compose.yml cannot be built: deploy is a symlink in the working tree (to evil) but not at ` +
+            `commit ${sha.slice(0, 12)}. A directory on the compose path is not the committed one, so the build ` +
+            `is refused (--force does not override this). Review the working tree with \`git status\` in the ` +
+            `app directory, then commit the change or restore the committed state.`,
+        );
+      });
+
+      it("a tracked directory replaced by a symlink that leads outside the checkout is refused", async () => {
+        await commitDeployDir();
+        const outside = resolve(root, "apps", "outside");
+        await mkdir(outside);
+        await writeFile(join(outside, "compose.yml"), PLANTED);
+        await replaceDeployWithLinkTo(outside);
+        const { passed, check } = await gate(force, inDeploy);
+        expect(passed).toBe(false);
+        expect(check.critical).toBe(true);
+        expect(check.message).toContain("deploy is a symlink in the working tree");
+        expect(check.message).not.toContain("WARNING");
+      });
+
+      it("a symlink target with control characters, shell syntax and backticks is escaped and reaches no command", async () => {
+        await commitDeployDir();
+        await mkdir(join(repo, HOSTILE));
+        await writeFile(join(repo, HOSTILE, "compose.yml"), PLANTED);
+        await replaceDeployWithLinkTo(HOSTILE);
+        const { passed, check } = await gate(force, inDeploy);
+        expect(passed).toBe(false);
+        expect(check.critical).toBe(true);
+        expect(check.message).toContain(`deploy is a symlink in the working tree (to ${HOSTILE_SHOWN}) but not at`);
+        expect(isOnePrintableLine(check.message)).toBe(true);
+        expect(hintPaths(check.message)).toEqual([]);
+        expect(backtickSpans(check.message)).toEqual(["git status"]);
+      });
+
+      it("a drifted file behind a committed directory symlink is refused", async () => {
+        const sha = await commitLinkedLayout();
+        await writeFile(join(repo, "real", "c.yml"), PLANTED);
+        const { passed, check } = await gate(force, linked);
+        expect(passed).toBe(false);
+        expect(check.critical).toBe(true);
+        expect(check.message).toBe(
+          `link/c.yml (through a committed symlink, compared as real/c.yml) differs from commit ` +
+            `${sha.slice(0, 12)}. The compose file in the working tree is not the committed one, so the build ` +
+            `is refused (--force does not override this). Review the change with \`git status\` and ` +
+            `\`git diff\` in the app directory, then commit it or restore the committed file. If git shows ` +
+            `no change, the checkout rewrites the file through an ident, working-tree-encoding or filter ` +
+            `attribute; only a line-ending conversion is accepted, so take that attribute off the compose file.`,
+        );
+      });
+
+      it("a committed directory symlink that now points elsewhere is refused", async () => {
+        await commitLinkedLayout();
+        await mkdir(join(repo, "evil"));
+        await writeFile(join(repo, "evil", "c.yml"), PLANTED);
+        await rm(join(repo, "link"));
+        await symlink("evil", join(repo, "link"));
+        const { passed, check } = await gate(force, linked);
+        expect(passed).toBe(false);
+        expect(check.critical).toBe(true);
+        expect(check.message).toContain("link is a symlink (to evil) that differs from the one committed at commit");
+      });
+
+      it("a committed directory symlink replaced by a real directory is refused", async () => {
+        await commitLinkedLayout();
+        await rm(join(repo, "link"));
+        await mkdir(join(repo, "link"));
+        await writeFile(join(repo, "link", "c.yml"), PLANTED);
+        const { passed, check } = await gate(force, linked);
+        expect(passed).toBe(false);
+        expect(check.critical).toBe(true);
+        expect(check.message).toContain("link is a symlink at commit");
+        expect(check.message).toContain("but not in the working tree");
+      });
+    });
+  }
+
+  it("an unchanged file behind a committed directory symlink passes, compared with the committed target", async () => {
+    const sha = await commitLinkedLayout();
     const { passed, check } = await gate(false, linked);
     expect(passed).toBe(true);
-    expect(check.message).toContain("reached through a symlink");
-    expect(check.message).toContain("real/c.yml");
-    expect(check.message).toContain("matches commit");
+    expect(check.message).toBe(
+      `link/c.yml (through a committed symlink, compared as real/c.yml) matches commit ${sha.slice(0, 12)}`,
+    );
   });
 
-  it("a drifted file behind a committed directory symlink is refused, force or not", async () => {
+  it("a committed directory symlink that was deleted is refused", async () => {
     await commitLinkedLayout();
-    await writeFile(join(repo, "real", "c.yml"), PLANTED);
-    for (const force of [false, true]) {
-      const { passed, check } = await gate(force, linked);
-      expect(passed).toBe(false);
-      expect(check.critical).toBe(true);
-      expect(check.message).toContain("reached through a symlink");
-      expect(check.message).toContain("differs from commit");
-      expect(check.message).toContain("`git diff -- real/c.yml`");
-      expect(check.message).toContain("`git checkout -- real/c.yml`");
-    }
+    await rm(join(repo, "link"));
+    const { passed, check } = await gate(true, linked);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("link is a symlink at commit");
   });
 
-  it("an untracked file behind a directory symlink is a warning that names the symlink", async () => {
+  it("an untracked file behind a committed directory symlink is a warning that names where it was looked for", async () => {
+    await mkdir(join(repo, "real"));
+    await writeFile(join(repo, "real", "keep"), "x\n");
+    await symlink("real", join(repo, "link"));
+    commitAll(repo, "link without compose");
+    await writeFile(join(repo, "real", "c.yml"), PLANTED);
+    const { passed, check } = await gate(false, linked);
+    expect(passed).toBe(true);
+    expect(check.message).toMatch(
+      /^WARNING: link\/c\.yml \(through a committed symlink, compared as real\/c\.yml\) is not tracked at commit/,
+    );
+  });
+
+  it("an untracked file behind a symlink that is not committed is refused, not warned about", async () => {
     await mkdir(join(repo, "real"));
     await writeFile(join(repo, "README"), "x\n");
     commitAll(repo, "readme");
     await writeFile(join(repo, "real", "c.yml"), PLANTED);
     await symlink("real", join(repo, "link"));
-    const { passed, check } = await gate(false, linked);
-    expect(passed).toBe(true);
-    expect(check.message).toMatch(/^WARNING: link\/c\.yml \(reached through a symlink, resolved to real\/c\.yml\) is not tracked/);
+    const { passed, check } = await gate(true, linked);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("link is a symlink in the working tree (to real) but not at");
   });
 
-  it("a directory symlink that leads outside the checkout is a warning, not compared", async () => {
-    await writeFile(join(repo, "README"), "x\n");
-    commitAll(repo, "readme");
+  it("a committed symlink that leads outside the checkout is a warning that names the symlink", async () => {
     const outside = resolve(root, "apps", "outside");
     await mkdir(outside);
     await writeFile(join(outside, "c.yml"), PLANTED);
-    await symlink(outside, join(repo, "out"));
-    const { passed, check } = await gate(false, { ...baseConfig, compose_file: "out/c.yml" });
+    await symlink("../outside", join(repo, "out"));
+    await symlink(outside, join(repo, "abs"));
+    commitAll(repo, "links that lead out");
+    for (const name of ["out", "abs"]) {
+      const { passed, check } = await gate(false, { ...baseConfig, compose_file: `${name}/c.yml` });
+      expect(passed).toBe(true);
+      expect(check.message).toBe(
+        `WARNING: ${name}/c.yml leads outside the app checkout through the committed symlink ${name}, ` +
+          `so it is not compared with the commit`,
+      );
+    }
+  });
+
+  it("a committed symlink with an absolute target inside the checkout is followed from the app directory", async () => {
+    await mkdir(join(repo, "real"));
+    await mkdir(join(repo, "sub"));
+    await writeFile(join(repo, "real", "c.yml"), COMMITTED);
+    await symlink(join(repo, "real"), join(repo, "sub", "link"));
+    commitAll(repo, "an absolute link below a directory");
+    const config = { ...baseConfig, compose_file: "sub/link/c.yml" };
+    const equal = await gate(false, config);
+    expect(equal.passed).toBe(true);
+    expect(equal.check.message).toContain("compared as real/c.yml) matches commit");
+    await writeFile(join(repo, "real", "c.yml"), PLANTED);
+    const drifted = await gate(true, config);
+    expect(drifted.passed).toBe(false);
+    expect(drifted.check.message).toContain("differs from commit");
+  });
+
+  it("a committed symlink to the app directory itself is followed, not treated as outside", async () => {
+    await writeFile(join(repo, "docker-compose.yml"), COMMITTED);
+    await symlink(repo, join(repo, "self"));
+    commitAll(repo, "a link to the checkout");
+    const config = { ...baseConfig, compose_file: "self/docker-compose.yml" };
+    const equal = await gate(false, config);
+    expect(equal.passed).toBe(true);
+    expect(equal.check.message).toContain("compared as docker-compose.yml) matches commit");
+    await writeFile(join(repo, "docker-compose.yml"), PLANTED);
+    expect((await gate(true, config)).passed).toBe(false);
+  });
+
+  it("a committed regular file replaced by a symlink with the file's content as its target is refused", async () => {
+    await writeFile(join(repo, "deploy"), "evil");
+    commitAll(repo, "a file whose content names a directory");
+    await mkdir(join(repo, "evil"));
+    await writeFile(join(repo, "evil", "compose.yml"), PLANTED);
+    await rm(join(repo, "deploy"));
+    await symlink("evil", join(repo, "deploy"));
+    const { passed, check } = await gate(true, inDeploy);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("deploy is a symlink in the working tree (to evil) but not at");
+  });
+
+  it("a committed symlink whose absolute target only shares a name prefix with the checkout leads outside", async () => {
+    const sibling = `${repo}-sibling`;
+    await mkdir(sibling);
+    await writeFile(join(sibling, "c.yml"), PLANTED);
+    await symlink(sibling, join(repo, "link"));
+    commitAll(repo, "link to a sibling");
+    const { passed, check } = await gate(false, linked);
     expect(passed).toBe(true);
-    expect(check.message).toContain("leads outside the app checkout through a symlink");
+    expect(check.message).toContain("leads outside the app checkout through the committed symlink link");
+  });
+
+  it("a chain of committed symlinks, with .. in a link text, is followed to the committed file", async () => {
+    await mkdir(join(repo, "real"));
+    await mkdir(join(repo, "sub"));
+    await writeFile(join(repo, "real", "c.yml"), COMMITTED);
+    await symlink("../real", join(repo, "sub", "inner"));
+    await symlink("sub/./inner", join(repo, "link"));
+    commitAll(repo, "a chain");
+    const equal = await gate(false, linked);
+    expect(equal.passed).toBe(true);
+    expect(equal.check.message).toContain("compared as real/c.yml) matches commit");
+    await writeFile(join(repo, "real", "c.yml"), PLANTED);
+    expect((await gate(true, linked)).passed).toBe(false);
+  });
+
+  it("a symlink below a committed one that is not committed is refused and named by its real location", async () => {
+    await mkdir(join(repo, "real", "sub"), { recursive: true });
+    await writeFile(join(repo, "real", "sub", "c.yml"), COMMITTED);
+    await symlink("real", join(repo, "link"));
+    commitAll(repo, "two levels");
+    await mkdir(join(repo, "evil"));
+    await writeFile(join(repo, "evil", "c.yml"), PLANTED);
+    await rm(join(repo, "real", "sub"), { recursive: true });
+    await symlink("../evil", join(repo, "real", "sub"));
+    const { passed, check } = await gate(true, { ...baseConfig, compose_file: "link/sub/c.yml" });
+    expect(passed).toBe(false);
+    expect(check.message).toContain("real/sub is a symlink in the working tree (to ../evil) but not at");
+  });
+
+  it("a loop of committed symlinks is refused after 8 links", async () => {
+    await symlink("b", join(repo, "a"));
+    await symlink("a", join(repo, "b"));
+    commitAll(repo, "a loop");
+    mockRunExec.mockClear();
+    const { passed, check } = await gate(true, { ...baseConfig, compose_file: "a/c.yml" });
+    expect(passed).toBe(false);
+    expect(check.critical).toBe(true);
+    expect(check.message).toContain("its path passes through more than 8 symlinks");
+    // 9 links looked up (ls-tree, cat-file -s, cat-file blob each) after the head.
+    expect(mockRunExec.mock.calls).toHaveLength(1 + 9 * 3);
+  });
+
+  it("a committed symlink whose name needs escaping is escaped in every message and reaches no command", async () => {
+    await mkdir(join(repo, HOSTILE));
+    await writeFile(join(repo, HOSTILE, "c.yml"), COMMITTED);
+    await symlink(HOSTILE, join(repo, "link"));
+    commitAll(repo, "a hostile name");
+    const equal = await gate(false, linked);
+    expect(equal.passed).toBe(true);
+    expect(equal.check.message).toContain(`compared as ${HOSTILE_SHOWN}/c.yml) matches commit`);
+    expect(isOnePrintableLine(equal.check.message)).toBe(true);
+
+    await writeFile(join(repo, HOSTILE, "c.yml"), PLANTED);
+    const drifted = await gate(true, linked);
+    expect(drifted.passed).toBe(false);
+    expect(drifted.check.message).toContain(`compared as ${HOSTILE_SHOWN}/c.yml) differs from commit`);
+    expect(isOnePrintableLine(drifted.check.message)).toBe(true);
+    expect(hintPaths(drifted.check.message)).toEqual([]);
+    expect(backtickSpans(drifted.check.message)).toEqual(SAFE_COMMANDS);
+  });
+
+  it("the commands a plain refusal suggests carry the configured compose_file only", async () => {
+    await commitDeployDir();
+    await writeFile(join(repo, "deploy", "compose.yml"), PLANTED);
+    const { check } = await gate(true, inDeploy);
+    expect(hintPaths(check.message)).toEqual(["deploy/compose.yml", "deploy/compose.yml"]);
+    expect(backtickSpans(check.message)).toEqual([
+      "git diff -- deploy/compose.yml",
+      "git checkout -- deploy/compose.yml",
+    ]);
+  });
+
+  it("asks the commit about each directory on the path, literally and under LC_ALL=C", async () => {
+    const sha = await commitDeployDir();
+    mockRunExec.mockClear();
+    await checkComposeDrift(repo, "deploy/compose.yml");
+    const object = `${sha}:./deploy/compose.yml`;
+    expect(gitCalls()).toEqual([
+      ["env", "LC_ALL=C", "git", "rev-parse", "--verify", "-q", "HEAD"],
+      ["env", "LC_ALL=C", "git", "ls-tree", "-z", sha, "--", "./deploy"],
+      ["env", "LC_ALL=C", "git", "cat-file", "-s", object],
+      ["env", "LC_ALL=C", "git", "cat-file", "blob", object],
+    ]);
+  });
+
+  it("a committed symlink whose name starts with a colon is still found in the commit", async () => {
+    await mkdir(join(repo, "real"));
+    await writeFile(join(repo, "real", "c.yml"), COMMITTED);
+    await symlink("real", join(repo, ":odd"));
+    await symlink(":odd", join(repo, "link"));
+    commitAll(repo, "a name git could read as pathspec magic");
+    const equal = await gate(false, linked);
+    expect(equal.passed).toBe(true);
+    expect(equal.check.message).toContain("compared as real/c.yml) matches commit");
+  });
+
+  it("a git that fails while looking up a directory refuses", async () => {
+    await commitDeployDir();
+    mockRunExec.mockImplementationOnce(realRunExec);
+    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 1, killReason: "timeout" });
+    const { passed, check } = await gate(true, inDeploy);
+    expect(passed).toBe(false);
+    expect(check.critical).toBe(true);
+    expect(check.message).toContain("git could not look up deploy: timeout");
+  });
+
+  it("a directory lookup that does not answer with one tree entry refuses", async () => {
+    await commitDeployDir();
+    for (const stdout of ["garbage\u0000", "040000 tree 0\tdeploy\u0000040000 tree 0\tdeploy2\u0000"]) {
+      mockRunExec.mockImplementationOnce(realRunExec);
+      mockRunExec.mockResolvedValueOnce({ stdout, stderr: "", exitCode: 0 });
+      const { passed, check } = await gate(true, inDeploy);
+      expect(passed).toBe(false);
+      expect(check.message).toContain("git could not look up deploy: git did not answer with one tree entry");
+    }
+  });
+
+  it("a git that fails while reading a committed link text refuses", async () => {
+    await commitLinkedLayout();
+    // head and ls-tree run for real; the third call is the size of the link blob.
+    for (let i = 0; i < 2; i++) mockRunExec.mockImplementationOnce(realRunExec);
+    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 1, killReason: "timeout" });
+    const { passed, check } = await gate(true, linked);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("reading the committed symlink link failed: timeout");
+  });
+
+  it("a committed link text over 4096 bytes refuses", async () => {
+    await commitLinkedLayout();
+    for (let i = 0; i < 2; i++) mockRunExec.mockImplementationOnce(realRunExec);
+    mockRunExec.mockResolvedValueOnce({ stdout: "4097\n", stderr: "", exitCode: 0 });
+    const { passed, check } = await gate(true, linked);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("reading the committed symlink link failed: its link text is longer than 4096 bytes");
+  });
+
+  it("a directory symlink whose link text is not valid UTF-8 refuses", async () => {
+    await commitLinkedLayout();
+    mockReadlink.mockResolvedValueOnce(Buffer.from([0x72, 0x65, 0x61, 0x6c, 0xff]) as never);
+    const { passed, check } = await gate(true, linked);
+    expect(passed).toBe(false);
+    expect(check.critical).toBe(true);
+    expect(check.message).toContain("link is a symlink whose link text is not valid UTF-8");
+  });
+
+  it("a compose file symlink whose link text is not valid UTF-8 refuses", async () => {
+    await writeFile(join(repo, "real.yml"), COMMITTED);
+    await symlink("real.yml", join(repo, "docker-compose.yml"));
+    commitAll(repo, "add compose link");
+    mockReadlink.mockResolvedValueOnce(Buffer.from([0x72, 0xff]) as never);
+    const { passed, check } = await gate(true);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("its link text is not valid UTF-8");
+  });
+
+  it("a directory that cannot be looked at refuses", async () => {
+    await mkdir(join(repo, "a", "b"), { recursive: true });
+    await writeFile(join(repo, "a", "b", "c.yml"), COMMITTED);
+    commitAll(repo, "nested compose");
+    await chmod(join(repo, "a"), 0o000);
+    try {
+      const { passed, check } = await gate(true, { ...baseConfig, compose_file: "a/b/c.yml" });
+      // Running as root can look into it anyway, and then the content is equal.
+      if (process.getuid?.() === 0) expect(passed).toBe(true);
+      else {
+        expect(passed).toBe(false);
+        expect(check.message).toContain("looking at a/b failed (EACCES)");
+      }
+    } finally {
+      await chmod(join(repo, "a"), 0o755);
+    }
+  });
+
+  it("a compose file symlink where the commit holds a regular file with the same text is refused", async () => {
+    await writeFile(join(repo, "docker-compose.yml"), "real.yml");
+    await writeFile(join(repo, "real.yml"), PLANTED);
+    commitAll(repo, "a file whose content is a path");
+    await rm(join(repo, "docker-compose.yml"));
+    await symlink("real.yml", join(repo, "docker-compose.yml"));
+    const { passed, check } = await gate(true);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("is a symlink in the working tree but a file at commit");
+  });
+
+  it("a committed compose file symlink that now points elsewhere is refused", async () => {
+    await writeFile(join(repo, "real.yml"), COMMITTED);
+    await writeFile(join(repo, "evil.yml"), PLANTED);
+    await symlink("real.yml", join(repo, "docker-compose.yml"));
+    commitAll(repo, "add compose link");
+    await rm(join(repo, "docker-compose.yml"));
+    await symlink("evil.yml", join(repo, "docker-compose.yml"));
+    const { passed, check } = await gate(true);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("is a symlink that differs from");
+  });
+
+  it("a git that fails while looking up a compose file symlink refuses", async () => {
+    await writeFile(join(repo, "real.yml"), COMMITTED);
+    await symlink("real.yml", join(repo, "docker-compose.yml"));
+    commitAll(repo, "add compose link");
+    // head, cat-file -s and cat-file blob run for real; the fourth call is the lookup.
+    for (let i = 0; i < 3; i++) mockRunExec.mockImplementationOnce(realRunExec);
+    mockRunExec.mockResolvedValueOnce({ stdout: "", stderr: "fatal: broken", exitCode: 128 });
+    const { passed, check } = await gate(true);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("git could not look it up: other (git failed); git said: fatal: broken");
   });
 
   it("a checkout reached through a symlinked app directory compares as before", async () => {
     await writeFile(join(repo, "docker-compose.yml"), COMMITTED);
-    commitAll(repo, "add compose");
+    const sha = commitAll(repo, "add compose");
     const alias = resolve(root, "apps", "alias");
     await symlink(repo, alias);
     const equal = await gate(false, baseConfig, alias);
     expect(equal.passed).toBe(true);
-    expect(equal.check.message).not.toContain("reached through a symlink");
+    expect(equal.check.message).toBe(`docker-compose.yml matches commit ${sha.slice(0, 12)}`);
     await writeFile(join(repo, "docker-compose.yml"), PLANTED);
     expect((await gate(true, baseConfig, alias)).passed).toBe(false);
   });
 
   it("a tracked file whose directory was removed is refused as missing", async () => {
-    await mkdir(join(repo, "deploy"));
-    await writeFile(join(repo, "deploy", "prod.yml"), COMMITTED);
-    commitAll(repo, "add compose");
+    await commitDeployDir();
     await rm(join(repo, "deploy"), { recursive: true });
-    const { passed, check } = await gate(true, { ...baseConfig, compose_file: "deploy/prod.yml" });
+    const { passed, check } = await gate(true, inDeploy);
     expect(passed).toBe(false);
     expect(check.message).toContain("is missing from the working tree");
+  });
+
+  it("a tracked file whose directory was replaced by a file is refused", async () => {
+    await commitDeployDir();
+    await rm(join(repo, "deploy"), { recursive: true });
+    await writeFile(join(repo, "deploy"), "x\n");
+    const { passed, check } = await gate(true, inDeploy);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("reading it failed (ENOTDIR)");
   });
 
   it("an untracked file in a directory that does not exist is a warning", async () => {
@@ -515,5 +944,23 @@ describe("compose_drift through symlinked directories", { timeout: TIMEOUT_MS },
     const { passed, check } = await gate(true, { ...baseConfig, compose_file: "nodir/c.yml" });
     expect(passed).toBe(true);
     expect(check.message).toContain("is not tracked");
+  });
+
+  it("an untracked compose path below a regular file is a warning", async () => {
+    await writeFile(join(repo, "nodir"), "x\n");
+    commitAll(repo, "a file");
+    const { passed, check } = await gate(true, { ...baseConfig, compose_file: "nodir/sub/c.yml" });
+    expect(passed).toBe(true);
+    expect(check.message).toMatch(/^WARNING: nodir\/sub\/c\.yml is not tracked at commit/);
+  });
+
+  it("an untracked file in an untracked directory is a warning", async () => {
+    await writeFile(join(repo, "README"), "x\n");
+    commitAll(repo, "readme");
+    await mkdir(join(repo, "local"));
+    await writeFile(join(repo, "local", "c.yml"), PLANTED);
+    const { passed, check } = await gate(false, { ...baseConfig, compose_file: "local/c.yml" });
+    expect(passed).toBe(true);
+    expect(check.message).toMatch(/^WARNING: local\/c\.yml is not tracked at commit/);
   });
 });

@@ -1,8 +1,8 @@
-import { readlink, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstat, readlink } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { readBoundedRegularFile } from "../config/bounded-file.js";
 import { readCommittedFile, resolveHeadCommit } from "../config/committed-file.js";
-import { classifyGitFailure, describeGitFailure } from "../config/git-failure.js";
+import { boundedEscapedExcerpt, classifyGitFailure, describeGitFailure } from "../config/git-failure.js";
 import { runExec } from "./exec.js";
 import type { PreflightCheck } from "./preflight.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "./timeouts.js";
@@ -15,44 +15,66 @@ import { COMPOSE_QUERY_TIMEOUT_MS } from "./timeouts.js";
 // committed bytes. What it can do is refuse to build when the file on disk
 // is not the file that was committed.
 //
+// The rule behind every branch below: the commit decides, never the working
+// tree. Which committed file the compose path stands for, whether a symlink
+// on the way is allowed, and what counts as the same content are all read
+// from the checked-out commit. Nothing a writer of the working tree can
+// create (a symlink, a `.gitattributes`, a directory in place of a link)
+// changes what the file is compared with.
+//
 // What this check does and does not establish:
-//  - It compares the bytes of the working-tree file with the blob at the
-//    checked-out commit (`git cat-file`, through readCommittedFile) just
-//    before `docker compose build`. A tracked file that differs is refused,
-//    and `force` does not override it: the point is to stop content that
-//    nobody pushed from reaching docker.
+//  - It compares the bytes at the compose path, the path docker opens, with
+//    the blob at the checked-out commit (`git cat-file`, through
+//    readCommittedFile) just before `docker compose build`. A tracked file
+//    that differs is refused, and `force` does not override it: the point is
+//    to stop content that nobody pushed from reaching docker.
+//  - Every directory on the compose path is looked at in the working tree
+//    and in the commit (`git ls-tree`). A directory that is a symlink in the
+//    working tree must be the same symlink in the commit (mode 120000, the
+//    same link text), and a symlink in the commit must still be that symlink
+//    in the working tree. Anything else is refused: a tracked directory
+//    replaced by a symlink would otherwise hand docker another file under
+//    the same path. A committed symlink is followed inside the commit, by
+//    its committed link text, so the file compared is the committed one the
+//    path stands for.
+//  - A difference in line endings alone (CRLF against LF, what a checkout
+//    with `core.autocrlf` or an `eol` attribute produces) passes with a
+//    WARNING. The comparison is done here, on the bytes already read: git is
+//    not asked, so the attributes and the configuration of the checkout have
+//    no say. Every other conversion (`ident`, `working-tree-encoding`, a
+//    `filter`) leaves bytes that differ, and that is drift.
 //  - It does not close the window between this read and docker's own read
 //    of the file, and it does not look at what the compose file references
 //    (`include`, `extends`, `env_file`, build contexts, Dockerfiles).
 //  - A compose file that is not tracked at the commit, or lies outside the
-//    app checkout, cannot be compared and is reported as a warning, not
-//    refused: gitignored host-specific compose files are a legitimate setup.
+//    app checkout (lexically, or through a committed symlink that leads out
+//    of it), cannot be compared and is reported as a warning, not refused:
+//    gitignored host-specific compose files are a legitimate setup.
 //  - A deploy with a custom `command` runs the check before the command; what
 //    the command builds itself is not covered.
-//  - A committed symlink is compared by its link text; the content of the
-//    target is not compared.
+//  - A committed symlink as the last path component is compared by its link
+//    text; the content of its target is not compared.
 //  - Both sides are compared as UTF-8 text, so two files that differ only in
-//    bytes that are not valid UTF-8 compare equal.
-//  - When the bytes differ, git is asked whether the difference survives its
-//    own conversion: `git hash-object --path=<file>` hashes the working-tree
-//    file the way `git add` would (`core.autocrlf`, `eol` and `filter`
-//    attributes applied) and the id is compared with the committed blob's. An
-//    equal id passes with a WARNING that names the conversion; a different id
-//    is drift. A git failure in that question is a refusal. The attributes
-//    that decide the conversion are the checkout's own, so a writer of the
-//    working tree can also write them; what that can change is limited to what
-//    git's conversions map to the committed blob (line endings, `$Id$`
-//    expansion, an encoding that git re-encodes).
-//  - The compose path is resolved through symlinks (the directory part; a
-//    symlink as the last component is still compared by its link text). A path
-//    that leads into the checkout is compared at the resolved location, and the
-//    messages say it was reached through a symlink; one that leads outside the
-//    checkout is reported as outside.
+//    bytes that are not valid UTF-8 compare equal. A link text that is not
+//    valid UTF-8 is refused, because it names a path this check cannot walk.
+//  - Messages name the configured compose_file as it is (the schema limits
+//    its characters). Every other path, a link text or a location reached
+//    through a link, is escaped and bounded, and never placed in a suggested
+//    command.
 
 export const COMPOSE_DRIFT_CHECK_NAME = "compose_drift";
 
 // Same cap as the other compose reads in preflight.ts.
 const COMPOSE_FILE_MAX_BYTES = 1024 * 1024;
+
+// Longest link text read from the commit (PATH_MAX on Linux).
+const LINK_TEXT_MAX_BYTES = 4096;
+
+// Most symlinks followed on one compose path; a loop of committed links ends here.
+const MAX_SYMLINKS_FOLLOWED = 8;
+
+// The mode git records for a symlink.
+const SYMLINK_MODE = "120000";
 
 function refuse(message: string): PreflightCheck {
   return { name: COMPOSE_DRIFT_CHECK_NAME, passed: false, message, critical: true };
@@ -62,25 +84,23 @@ function pass(message: string): PreflightCheck {
   return { name: COMPOSE_DRIFT_CHECK_NAME, passed: true, message, critical: true };
 }
 
-function isOutside(rel: string): boolean {
-  return rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+/**
+ * A path that is not the configured compose_file, made safe for a message:
+ * the excerpt escaper's one line, cut at 200 characters, and after that cut
+ * each backtick written as an escape too (three characters more per
+ * backtick), because the messages put the commands they suggest between
+ * backticks.
+ */
+function shownPath(text: string): string {
+  return boundedEscapedExcerpt(text).replaceAll("`", "\\x60");
 }
 
-/**
- * The location docker reads: the directory part of the compose path resolved
- * through symlinks, the last component kept as it is. Falls back to the
- * lexical location when a part cannot be resolved (the read then reports it).
- */
-async function resolveLocation(appDir: string, composeFile: string): Promise<{ path: string; rel: string }> {
-  const lexical = resolve(appDir, composeFile);
-  try {
-    const realApp = await realpath(appDir);
-    const realDir = await realpath(dirname(lexical));
-    const path = join(realDir, basename(lexical));
-    return { path, rel: relative(realApp, path) };
-  } catch {
-    return { path: lexical, rel: relative(resolve(appDir), lexical) };
-  }
+function leavesCheckout(rel: string): boolean {
+  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+
+function isOutside(rel: string): boolean {
+  return rel === "" || leavesCheckout(rel);
 }
 
 // Same runner and locale as the other git reads (committed-file.ts): the
@@ -89,31 +109,150 @@ function runGit(args: string[], cwd: string) {
   return runExec("env", ["LC_ALL=C", "git", ...args], cwd, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
 }
 
-const OBJECT_ID = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/;
-
-type ConversionAnswer = { kind: "same" } | { kind: "different" } | { kind: "failed"; why: string };
+type CommittedEntry = { kind: "absent" } | { kind: "entry"; mode: string } | { kind: "failed"; why: string };
 
 /**
- * Does the working-tree file hash, under git's own conversion for its path,
- * to the id of the committed blob?
+ * What the commit holds at `path` (relative to the app directory): nothing,
+ * or one tree entry with its mode. `./` keeps git from reading a name that
+ * starts with `:` or `-` as anything but a path, and ls-tree matches its
+ * path arguments literally.
  */
-async function survivesGitConversion(
+async function committedEntry(appDir: string, sha: string, path: string): Promise<CommittedEntry> {
+  const listed = await runGit(["ls-tree", "-z", sha, "--", `./${path}`], appDir);
+  if (listed.killReason !== undefined || listed.exitCode !== 0) {
+    return { kind: "failed", why: describeGitFailure(classifyGitFailure(listed)) };
+  }
+  if (listed.stdout === "") return { kind: "absent" };
+  const entries = listed.stdout.split("\0").filter((entry) => entry !== "");
+  const mode = entries.length === 1 ? /^([0-7]{6}) /.exec(entries[0] as string)?.[1] : undefined;
+  if (mode === undefined) return { kind: "failed", why: "git did not answer with one tree entry" };
+  return { kind: "entry", mode };
+}
+
+type LinkText = { kind: "link"; text: string } | { kind: "undecodable" };
+
+/** The link text of the symlink at `path`, refused when it is not valid UTF-8. */
+async function readLinkText(path: string): Promise<LinkText> {
+  const raw = await readlink(path, { encoding: "buffer" });
+  const text = raw.toString("utf8");
+  return Buffer.from(text, "utf8").equals(raw) ? { kind: "link", text } : { kind: "undecodable" };
+}
+
+type WorkingTreeLink = LinkText | { kind: "none" } | { kind: "failed"; code: string };
+
+/** Whether `path` is a symlink in the working tree; a missing path is not one. */
+async function workingTreeLink(path: string): Promise<WorkingTreeLink> {
+  try {
+    const stat = await lstat(path);
+    if (!stat.isSymbolicLink()) return { kind: "none" };
+    return await readLinkText(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { kind: "none" };
+    return { kind: "failed", code: code ?? "error" };
+  }
+}
+
+type Walk =
+  /** The committed path the compose path stands for, and whether a symlink was followed to get there. */
+  | { kind: "path"; commitPath: string; throughSymlink: boolean }
+  /** A committed symlink (`via`, escaped) leads out of the app checkout. */
+  | { kind: "outside"; via: string }
+  | { kind: "refused"; message: string };
+
+/**
+ * Walk the directory part of the compose path, in the working tree and in
+ * the commit together. `parts` is the normalised compose path split into its
+ * components; the last one is the file and is not looked at here.
+ */
+async function walkDirectories(
   appDir: string,
   sha: string,
-  gitPath: string,
-  file: string,
-): Promise<ConversionAnswer> {
-  const blob = await runGit(["rev-parse", "--verify", "-q", `${sha}:./${gitPath}`], appDir);
-  const blobId = blob.stdout.trim();
-  if (blob.killReason !== undefined || blob.exitCode !== 0 || !OBJECT_ID.test(blobId)) {
-    return { kind: "failed", why: describeGitFailure(classifyGitFailure(blob)) };
+  at: string,
+  composeFile: string,
+  parts: string[],
+): Promise<Walk> {
+  const root = resolve(appDir);
+  const cannot = (why: string): Walk => ({
+    kind: "refused",
+    message: `Cannot compare ${composeFile} with ${at}: ${why}`,
+  });
+  const notCommitted = (what: string): Walk => ({
+    kind: "refused",
+    message:
+      `${composeFile} cannot be built: ${what}. A directory on the compose path is not the committed one, ` +
+      `so the build is refused (--force does not override this). Review the working tree with ` +
+      `\`git status\` in the app directory, then commit the change or restore the committed state.`,
+  });
+
+  const pending = [...parts];
+  const walked: string[] = [];
+  let followed = 0;
+  let via = "";
+  while (pending.length > 1) {
+    const name = pending.shift() as string;
+    if (name === "..") {
+      // Only a committed link text brings `..` here; above the app directory
+      // there is nothing the commit can speak for.
+      if (walked.length === 0) return { kind: "outside", via };
+      walked.pop();
+      continue;
+    }
+    const path = [...walked, name].join("/");
+    const shown = shownPath(path);
+
+    const entry = await committedEntry(appDir, sha, path);
+    if (entry.kind === "failed") return cannot(`git could not look up ${shown}: ${entry.why}`);
+    const committedLink = entry.kind === "entry" && entry.mode === SYMLINK_MODE;
+
+    const link = await workingTreeLink(resolve(root, ...walked, name));
+    if (link.kind === "failed") return cannot(`looking at ${shown} failed (${link.code})`);
+    if (link.kind === "undecodable") {
+      return cannot(`${shown} is a symlink whose link text is not valid UTF-8`);
+    }
+    if (link.kind === "none") {
+      if (committedLink) return notCommitted(`${shown} is a symlink at ${at} but not in the working tree`);
+      walked.push(name);
+      continue;
+    }
+
+    const target = shownPath(link.text);
+    if (!committedLink) {
+      return notCommitted(`${shown} is a symlink in the working tree (to ${target}) but not at ${at}`);
+    }
+    const committed = await readCommittedFile(appDir, sha, path, { maxBytes: LINK_TEXT_MAX_BYTES });
+    if (committed.kind !== "content") {
+      const why =
+        committed.kind === "too_large"
+          ? "its link text is longer than 4096 bytes"
+          : "failure" in committed && committed.failure !== undefined
+            ? describeGitFailure(committed.failure)
+            : "git could not read it";
+      return cannot(`reading the committed symlink ${shown} failed: ${why}`);
+    }
+    if (committed.content !== link.text) {
+      return notCommitted(`${shown} is a symlink (to ${target}) that differs from the one committed at ${at}`);
+    }
+
+    followed += 1;
+    if (followed > MAX_SYMLINKS_FOLLOWED) {
+      return cannot(`its path passes through more than ${MAX_SYMLINKS_FOLLOWED} symlinks`);
+    }
+    via = shown;
+    let rest = link.text;
+    if (isAbsolute(link.text)) {
+      if (link.text !== root && !link.text.startsWith(`${root}${sep}`)) return { kind: "outside", via };
+      rest = link.text.slice(root.length);
+      walked.length = 0;
+    }
+    pending.unshift(...rest.split("/").filter((part) => part !== "" && part !== "."));
   }
-  const hashed = await runGit(["hash-object", `--path=${gitPath}`, "--", file], appDir);
-  const hashedId = hashed.stdout.trim();
-  if (hashed.killReason !== undefined || hashed.exitCode !== 0 || !OBJECT_ID.test(hashedId)) {
-    return { kind: "failed", why: describeGitFailure(classifyGitFailure(hashed)) };
-  }
-  return hashedId === blobId ? { kind: "same" } : { kind: "different" };
+  return { kind: "path", commitPath: [...walked, ...pending].join("/"), throughSymlink: followed > 0 };
+}
+
+/** `text` with every CRLF pair written as LF; a lone CR is kept. */
+function withLfLineEndings(text: string): string {
+  return text.replace(/\r\n/g, "\n");
 }
 
 export async function checkComposeDrift(appDir: string, composeFile: string): Promise<PreflightCheck> {
@@ -123,28 +262,30 @@ export async function checkComposeDrift(appDir: string, composeFile: string): Pr
       `WARNING: ${composeFile} is outside the app checkout, so it is not compared with the commit`,
     );
   }
-  const location = await resolveLocation(appDir, composeFile);
-  if (isOutside(location.rel)) {
-    return pass(
-      `WARNING: ${composeFile} leads outside the app checkout through a symlink, so it is not compared with the commit`,
-    );
-  }
-  const gitPath = location.rel.split(sep).join("/");
-  const throughSymlink = location.rel !== lexicalRel;
-  const named = throughSymlink
-    ? `${composeFile} (reached through a symlink, resolved to ${gitPath})`
-    : composeFile;
 
   const head = await resolveHeadCommit(appDir);
   if (head.kind === "failed") {
     return refuse(
-      `Cannot compare ${named} with the commit: git could not name the checked-out commit: ` +
+      `Cannot compare ${composeFile} with the commit: git could not name the checked-out commit: ` +
         describeGitFailure(head.failure),
     );
   }
   const at = `commit ${head.sha.slice(0, 12)}`;
 
-  const committed = await readCommittedFile(appDir, head.sha, gitPath, { maxBytes: COMPOSE_FILE_MAX_BYTES });
+  const walk = await walkDirectories(appDir, head.sha, at, composeFile, lexicalRel.split(sep));
+  if (walk.kind === "refused") return refuse(walk.message);
+  if (walk.kind === "outside") {
+    return pass(
+      `WARNING: ${composeFile} leads outside the app checkout through the committed symlink ${walk.via}, ` +
+        `so it is not compared with the commit`,
+    );
+  }
+  const { commitPath, throughSymlink } = walk;
+  const named = throughSymlink
+    ? `${composeFile} (through a committed symlink, compared as ${shownPath(commitPath)})`
+    : composeFile;
+
+  const committed = await readCommittedFile(appDir, head.sha, commitPath, { maxBytes: COMPOSE_FILE_MAX_BYTES });
   if (committed.kind === "missing") {
     return pass(
       `WARNING: ${named} is not tracked at ${at}, so it is not compared with the commit ` +
@@ -162,7 +303,9 @@ export async function checkComposeDrift(appDir: string, composeFile: string): Pr
     return refuse(`Cannot compare ${named} with the commit: git did not name a full commit id`);
   }
 
-  const path = location.path;
+  // The path docker opens. Directory symlinks on it were checked against the
+  // commit above; the last component is opened without following a link.
+  const path = resolve(appDir, composeFile);
   let working: Awaited<ReturnType<typeof readBoundedRegularFile>>;
   try {
     working = await readBoundedRegularFile(path, { maxBytes: COMPOSE_FILE_MAX_BYTES, followSymlinks: false });
@@ -172,41 +315,55 @@ export async function checkComposeDrift(appDir: string, composeFile: string): Pr
     );
   }
 
-  const drifted = (what: string): PreflightCheck =>
+  // The suggested commands carry the configured compose_file only. Behind a
+  // committed symlink git takes no path through the link, so none is given.
+  const remedy = throughSymlink
+    ? `Review the change with \`git status\` and \`git diff\` in the app directory, then commit it ` +
+      `or restore the committed file.`
+    : `Review the change with \`git diff -- ${composeFile}\` in the app directory, then commit it ` +
+      `or restore the file with \`git checkout -- ${composeFile}\`.`;
+  const drifted = (what: string, note: string = ""): PreflightCheck =>
     refuse(
       `${named} ${what} ${at}. The compose file in the working tree is not the committed one, ` +
-        `so the build is refused (--force does not override this). Review the change with ` +
-        `\`git diff -- ${gitPath}\` in the app directory, then commit it or restore the file ` +
-        `with \`git checkout -- ${gitPath}\`.`,
+        `so the build is refused (--force does not override this). ${remedy}${note}`,
     );
+  // git shows no change for a file its own checkout conversion rewrote, so
+  // the commands above come back empty for the conversions that are refused.
+  const conversionNote =
+    " If git shows no change, the checkout rewrites the file through an ident, working-tree-encoding " +
+    "or filter attribute; only a line-ending conversion is accepted, so take that attribute off the compose file.";
 
   if (working.kind === "content") {
     if (working.content === committed.content) return pass(`${named} matches ${at}`);
-    const answer = await survivesGitConversion(appDir, head.sha, gitPath, path);
-    if (answer.kind === "same") {
+    if (withLfLineEndings(working.content) === withLfLineEndings(committed.content)) {
       return pass(
-        `WARNING: ${named} differs byte for byte from ${at} only through a checkout conversion ` +
-          `(core.autocrlf, an eol or filter attribute); after git's own conversion its content is the committed one`,
+        `WARNING: ${named} differs from ${at} only in its line endings (CRLF against LF), as a checkout ` +
+          `that converts line endings writes it (core.autocrlf, an eol attribute); apart from the line ` +
+          `endings its content is the committed one`,
       );
     }
-    if (answer.kind === "failed") {
-      return refuse(
-        `Cannot compare ${named} with ${at}: its bytes differ and git could not say whether a checkout ` +
-          `conversion explains it: ${answer.why}`,
-      );
-    }
-    return drifted("differs from");
+    return drifted("differs from", conversionNote);
   }
   if (working.kind === "symlink") {
-    let linkText: string;
+    let link: LinkText;
     try {
-      linkText = await readlink(path);
+      link = await readLinkText(path);
     } catch (err) {
       return refuse(
         `Cannot compare ${named} with ${at}: reading the link failed (${(err as NodeJS.ErrnoException).code ?? "error"})`,
       );
     }
-    return linkText === committed.content
+    if (link.kind === "undecodable") {
+      return refuse(`Cannot compare ${named} with ${at}: its link text is not valid UTF-8`);
+    }
+    const entry = await committedEntry(appDir, head.sha, commitPath);
+    if (entry.kind === "failed") {
+      return refuse(`Cannot compare ${named} with ${at}: git could not look it up: ${entry.why}`);
+    }
+    if (entry.kind !== "entry" || entry.mode !== SYMLINK_MODE) {
+      return drifted("is a symlink in the working tree but a file at");
+    }
+    return link.text === committed.content
       ? pass(
           `${named} is a symlink and its link matches ${at}; the content of its target is not compared`,
         )
