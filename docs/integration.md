@@ -4,7 +4,7 @@ How the relay is consumed: by [deploy-panel](https://github.com/LanNguyenSi/depl
 
 ## `.relay.yml` config reference
 
-Place a `.relay.yml` at the root of each app under `APPS_DIR`:
+Place a `.relay.yml` at the root of each app under `APPS_DIR`. It must be a regular file of at most 256 KiB: a symlink, FIFO, device or directory at that path, or a larger file, is refused with an invalid-config error (the relay does not follow a `.relay.yml` symlink).
 
 ```yaml
 # Required
@@ -26,7 +26,7 @@ rollback: true                      # auto-rollback when the re-read .relay.yml 
 |-------|------|----------|---------|-------------|
 | `name` | `string` | Yes | -- | Echoed back in the app's `config`; the relay addresses the app by its directory name under `APPS_DIR`, not by this field |
 | `health` | `string` | Yes | -- | Path the health probe requests, starting with `/` (e.g. `/api/health`). The probe runs inside the app's own containers, see the note below the table |
-| `compose_file` | `string` | No | `docker-compose.yml` | Docker Compose file name. Must match `[A-Za-z0-9._/-]+`. Passed as a literal `docker compose` argument (never shell-interpolated). It must be a relative path. Absolute paths are rejected, and so is any path that resolves outside `APPS_DIR`, lexically or through a symlink. Sibling-app paths like `../other-app/docker-compose.yml` are allowed. |
+| `compose_file` | `string` | No | `docker-compose.yml` | Docker Compose file name. Must match `[A-Za-z0-9._/-]+`. Passed as a literal `docker compose` argument (never shell-interpolated). It must be a relative path. Absolute paths are rejected, and so is any path that resolves outside `APPS_DIR`, lexically or through a symlink. Sibling-app paths like `../other-app/docker-compose.yml` are allowed. The file must be a regular file of at most 1 MiB; a symlink inside `APPS_DIR` is still followed, but a FIFO, device, directory or larger file fails the `compose_bind_mount_sources_exist` (critical) and `traefik_labels` (non-critical) pre-flight checks. |
 | `command` | `string` | No | -- | Custom deploy command (replaces default git+compose flow). **Arbitrary shell.** |
 | `pre_update` | `string[]` | No | `[]` | Commands to run before the deploy. **Arbitrary shell.** |
 | `post_update` | `string[]` | No | `[]` | Commands to run after compose up. **Arbitrary shell.** |

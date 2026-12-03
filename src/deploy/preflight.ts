@@ -1,9 +1,10 @@
-import { readFile, access, stat, writeFile, unlink, realpath } from "node:fs/promises";
+import { access, stat, writeFile, unlink, realpath } from "node:fs/promises";
 import { join, resolve, sep, isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import * as yaml from "js-yaml";
 import type { RelayConfig } from "../config/relay.js";
+import { readBoundedRegularFile } from "../config/bounded-file.js";
 import { runExec } from "./exec.js";
 import { env } from "../config/env.js";
 
@@ -125,10 +126,24 @@ async function checkContainersRunning(appDir: string, composeFile: string): Prom
   };
 }
 
+// The compose file is read for two checks. Its location is already contained
+// to APPS_DIR (assertComposeFileContained), and a symlink inside the apps
+// directory is a legitimate layout, so links are followed; what is refused is
+// anything that is not a regular file after the follow (FIFO, device,
+// directory) and anything over this cap.
+const COMPOSE_FILE_MAX_BYTES = 1024 * 1024;
+
 async function checkTraefikLabels(appDir: string, composeFile: string): Promise<PreflightCheck> {
   const path = join(appDir, composeFile);
   try {
-    const content = await readFile(path, "utf-8");
+    const outcome = await readBoundedRegularFile(path, {
+      maxBytes: COMPOSE_FILE_MAX_BYTES,
+      followSymlinks: true,
+    });
+    if (outcome.kind !== "content") {
+      return { name: "traefik_labels", passed: false, message: "Could not read compose file", critical: false };
+    }
+    const content = outcome.content;
     const hasTraefik = content.includes("traefik");
     return {
       name: "traefik_labels",
@@ -408,7 +423,20 @@ async function checkComposeBindMountSourcesExist(
 
   let content: string;
   try {
-    content = await readFile(path, "utf-8");
+    const outcome = await readBoundedRegularFile(path, {
+      maxBytes: COMPOSE_FILE_MAX_BYTES,
+      followSymlinks: true,
+    });
+    if (outcome.kind !== "content") {
+      const reason =
+        outcome.kind === "missing"
+          ? "file not found"
+          : outcome.kind === "too_large"
+            ? `larger than ${COMPOSE_FILE_MAX_BYTES / (1024 * 1024)} MiB`
+            : "not a regular file";
+      return { name, passed: false, message: `Could not read ${composeFile}: ${reason}`, critical: true };
+    }
+    content = outcome.content;
   } catch (err) {
     return {
       name,

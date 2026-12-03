@@ -1,7 +1,8 @@
 import { z } from "zod";
 import * as yaml from "js-yaml";
-import { readFile, realpath } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
+import { readBoundedRegularFile } from "./bounded-file.js";
 
 // `compose_file` is passed as a literal runExec arg-array element in
 // src/deploy/engine.ts and src/services/apps.ts — never shell-interpolated.
@@ -68,8 +69,28 @@ export const relayConfigSchema = z.object({
 
 export type RelayConfig = z.infer<typeof relayConfigSchema>;
 
+// Largest `.relay.yml` the relay reads. A real file is well under a few KiB;
+// the cap only has to stop an app checkout from making the relay buffer an
+// arbitrarily large file.
+export const RELAY_CONFIG_MAX_BYTES = 256 * 1024;
+
 export function parseRelayConfig(content: string): RelayConfig {
-  const raw = yaml.load(content);
+  let raw: unknown;
+  try {
+    raw = yaml.load(content);
+  } catch (err) {
+    // js-yaml's message embeds a snippet of the file around the error. The
+    // error reaches API callers and logs, so name only the position.
+    if (err instanceof yaml.YAMLException) {
+      const mark = err.mark as { line?: number; column?: number } | undefined;
+      const where =
+        mark && typeof mark.line === "number" && typeof mark.column === "number"
+          ? ` at line ${mark.line + 1}, column ${mark.column + 1}`
+          : "";
+      throw new RelayConfigError(`Invalid YAML in .relay.yml${where}`);
+    }
+    throw err;
+  }
 
   if (raw === null || raw === undefined || typeof raw !== "object") {
     throw new RelayConfigError("Invalid YAML: expected a mapping, got " + typeof raw);
@@ -145,19 +166,34 @@ export async function assertComposeFileContained(
 export async function loadRelayConfig(appDir: string): Promise<RelayConfig> {
   const configPath = join(appDir, ".relay.yml");
 
-  let content: string;
+  // The checkout is not trusted to be a well-behaved file: a symlink, a FIFO
+  // or a huge file is refused rather than read (see bounded-file.ts). The
+  // messages are generic on purpose: no link target, no content.
+  let outcome: Awaited<ReturnType<typeof readBoundedRegularFile>>;
   try {
-    content = await readFile(configPath, "utf-8");
+    outcome = await readBoundedRegularFile(configPath, {
+      maxBytes: RELAY_CONFIG_MAX_BYTES,
+      followSymlinks: false,
+    });
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new RelayConfigError(
-        `No .relay.yml found in ${appDir}`,
-      );
-    }
     throw new RelayConfigError(
       `Failed to read ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  if (outcome.kind === "missing") {
+    throw new RelayConfigError(`No .relay.yml found in ${appDir}`);
+  }
+  if (outcome.kind === "symlink" || outcome.kind === "not_regular") {
+    throw new RelayConfigError(
+      `Refusing to read .relay.yml in ${appDir}: it must be a regular file, not a symlink or special file`,
+    );
+  }
+  if (outcome.kind === "too_large") {
+    throw new RelayConfigError(
+      `Refusing to read .relay.yml in ${appDir}: it is larger than ${RELAY_CONFIG_MAX_BYTES / 1024} KiB`,
+    );
+  }
+  const content = outcome.content;
 
   const config = parseRelayConfig(content);
   await assertComposeFileContained(appDir, config.compose_file);

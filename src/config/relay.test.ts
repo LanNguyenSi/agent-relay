@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, writeFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -7,6 +8,7 @@ import {
   loadRelayConfig,
   assertComposeFileContained,
   RelayConfigError,
+  RELAY_CONFIG_MAX_BYTES,
 } from "./relay.js";
 
 describe("parseRelayConfig", () => {
@@ -850,5 +852,118 @@ health: /health
 health_port: .inf
 `),
     ).toThrow(/health_port/);
+  });
+});
+
+describe("parseRelayConfig: YAML syntax errors", () => {
+  it("wraps a YAMLException in RelayConfigError naming line and column, not the file text", () => {
+    const content = "name: app\nhealth: /health\nsecretmarker: [unterminated\n";
+    let thrown: unknown;
+    try {
+      parseRelayConfig(content);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(RelayConfigError);
+    const message = (thrown as RelayConfigError).message;
+    expect(message).toMatch(/line \d+, column \d+/);
+    expect(message).not.toContain("secretmarker");
+    expect(message).not.toContain("unterminated");
+  });
+
+  it("reports a one-based position for a syntax error on the first line", () => {
+    expect(() => parseRelayConfig("key: a: b\n")).toThrow("Invalid YAML in .relay.yml at line 1, column 7");
+    expect(() => parseRelayConfig("name: app\nhealth: a: b\n")).toThrow("Invalid YAML in .relay.yml at line 2, column 10");
+  });
+});
+
+describe("loadRelayConfig: bounded regular-file read", () => {
+  let tmpRoot: string;
+  let appDir: string;
+  const VALID = "name: my-app\nhealth: /healthz\n";
+
+  beforeEach(async () => {
+    tmpRoot = await mkdtemp(resolve(tmpdir(), "agent-relay-bounded-config-"));
+    appDir = resolve(tmpRoot, "my-app");
+    await mkdir(appDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("loads a regular .relay.yml", async () => {
+    await writeFile(resolve(appDir, ".relay.yml"), VALID);
+    const config = await loadRelayConfig(appDir);
+    expect(config.name).toBe("my-app");
+  });
+
+  it("refuses a symlinked .relay.yml without leaking the target", async () => {
+    const target = resolve(tmpRoot, "host-secret.yml");
+    await writeFile(target, "name: leaked-name\nhealth: /healthz\n");
+    await symlink(target, resolve(appDir, ".relay.yml"));
+    const err = await loadRelayConfig(appDir).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(RelayConfigError);
+    const message = (err as RelayConfigError).message;
+    expect(message).toMatch(/regular file/);
+    expect(message).not.toContain("host-secret");
+    expect(message).not.toContain("leaked-name");
+  });
+
+  it("refuses a dangling symlinked .relay.yml", async () => {
+    await symlink(resolve(tmpRoot, "gone.yml"), resolve(appDir, ".relay.yml"));
+    await expect(loadRelayConfig(appDir)).rejects.toThrow(/regular file/);
+  });
+
+  it("refuses a symlink to /dev/zero", async () => {
+    await symlink("/dev/zero", resolve(appDir, ".relay.yml"));
+    await expect(loadRelayConfig(appDir)).rejects.toThrow(RelayConfigError);
+  });
+
+  it(
+    "refuses a FIFO .relay.yml without hanging",
+    async () => {
+      execFileSync("mkfifo", [resolve(appDir, ".relay.yml")]);
+      await expect(loadRelayConfig(appDir)).rejects.toThrow(/regular file/);
+    },
+    3000,
+  );
+
+  it("refuses a directory named .relay.yml", async () => {
+    await mkdir(resolve(appDir, ".relay.yml"));
+    await expect(loadRelayConfig(appDir)).rejects.toThrow(/regular file/);
+  });
+
+  it("refuses a .relay.yml over the size cap", async () => {
+    const comment = "#".repeat(RELAY_CONFIG_MAX_BYTES + 1 - VALID.length - 1) + "\n";
+    await writeFile(resolve(appDir, ".relay.yml"), VALID + comment);
+    await expect(loadRelayConfig(appDir)).rejects.toThrow(/larger than 256 KiB/);
+  });
+
+  it("accepts a .relay.yml of exactly the size cap", async () => {
+    const comment = "#".repeat(RELAY_CONFIG_MAX_BYTES - VALID.length - 1) + "\n";
+    const content = VALID + comment;
+    expect(Buffer.byteLength(content)).toBe(RELAY_CONFIG_MAX_BYTES);
+    await writeFile(resolve(appDir, ".relay.yml"), content);
+    const config = await loadRelayConfig(appDir);
+    expect(config.name).toBe("my-app");
+  });
+
+  it("still reports a missing .relay.yml as not found", async () => {
+    await expect(loadRelayConfig(appDir)).rejects.toThrow(/No \.relay\.yml found/);
+  });
+
+  it("reports invalid YAML on disk with line and column but not the file text", async () => {
+    await writeFile(resolve(appDir, ".relay.yml"), "name: app\nhealth: [secretmarker\n");
+    const err = await loadRelayConfig(appDir).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(RelayConfigError);
+    expect((err as RelayConfigError).message).toMatch(/line \d+, column \d+/);
+    expect((err as RelayConfigError).message).not.toContain("secretmarker");
   });
 });
