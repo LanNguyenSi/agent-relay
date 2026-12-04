@@ -139,7 +139,7 @@ The same chain in words:
 | `src/config/relay.ts` | `.relay.yml` schema, parse, the working-tree loader and the loaders that read the committed file, and compose-file containment under `APPS_DIR` | `src/config/bounded-file.ts`, `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/config/yaml-error.ts` |
 | `src/config/committed-file.ts` | bounded read of a file from a commit object (`git rev-parse`, `git cat-file`), used for the `.relay.yml` a deploy or rollback acts on | `src/config/git-failure.ts`, `src/deploy/exec.ts`, `src/deploy/timeouts.ts` |
 | `src/config/git-failure.ts` | names why a read-only git call failed (kind plus a bounded, escaped excerpt of git's stderr) for error messages | `src/deploy/exec.ts` |
-| `src/config/version.ts` | the version and revision reported by `/health` | -- |
+| `src/config/version.ts` | the version and revision reported by the authenticated `/api/health` | -- |
 
 The call direction is one way: interface to surface to services to engine to
 exec, and outward from there (the one shortcut: at start-up `src/server.ts`

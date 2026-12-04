@@ -233,7 +233,7 @@ For the repository's dev `docker-compose.yml` (no `container_name`), run `docker
 | `AUTH_TOKEN` | Yes | -- | Bearer token for API and MCP authentication |
 | `PORT` | No | `8222` | HTTP server port. Write it as plain decimal digits without a leading zero, `1` to `65535`; the container healthcheck probes the same value, so the two always agree. An empty or whitespace-only `PORT` counts as unset and uses `8222` (it does not mean "random port"). Anything else (` 9000 `, `09000`, `0x10`, `1e3`, `80.0`, `+80`, `0`, `1.5`, `65536`, `abc`) stops the relay at start-up with a `PORT:` configuration error |
 | `APPS_DIR` | No | `/apps` | Directory containing app directories, as seen by the relay process. The installer bind-mounts the host `APPS_DIR` (see [Installer environment variables](#installer-environment-variables)) onto `/apps` and writes `APPS_DIR=/apps` into the relay's `.env`, so this rarely needs overriding |
-| `RELAY_REVISION` | No | `"unknown"` | Build commit SHA reported as `revision` on `GET /health` and `GET /api/health`. Baked into the published GHCR image at build time (`ARG RELAY_REVISION=""` / `ENV RELAY_REVISION=$RELAY_REVISION` in `Dockerfile`, set from `github.sha` by `.github/workflows/publish.yml`); local or development runs without `RELAY_REVISION` (or with an empty/whitespace value) report `revision: "unknown"` |
+| `RELAY_REVISION` | No | `"unknown"` | Build commit SHA reported as `revision` on `GET /api/health` only: the public liveness probe answers `status` alone, so an anonymous caller does not learn the build. Baked into the published GHCR image at build time (`ARG RELAY_REVISION=""` / `ENV RELAY_REVISION=$RELAY_REVISION` in `Dockerfile`, set from `github.sha` by `.github/workflows/publish.yml`); local or development runs without `RELAY_REVISION` (or with an empty/whitespace value) report `revision: "unknown"` |
 | `RELAY_BUILD_CACHE_KEEP` | No | `168h` | Docker build cache retention window applied after a successful deploy (`docker builder prune -f --filter until=<value>`). Digits followed by `h` or `m` only (e.g. `90m`, `168h`); an empty value counts as unset, an invalid value logs a warning and uses the default. See [Disk and build cache](#disk-and-build-cache) |
 
 ## Runtime state and troubleshooting
@@ -267,13 +267,13 @@ Use this when the build currently running has regressed and you need the relay t
    docker compose pull && docker compose up -d
    ```
 
-4. Verify the rollback answers and is the build you expect. `/health` needs no token and reports the build commit SHA as `revision` (baked in at publish time), so a `main-<sha>` image reports that SHA:
+4. Verify the rollback answers and is the build you expect. The public `/health` answers `status` alone, so read the build commit SHA from `GET /api/health`: it needs the bearer token, and a `main-<sha>` image reports that SHA. Run the request inside the container so the token is read from the container's own environment and never appears in the host's command line, shell history or output:
 
    ```bash
-   docker exec agent-relay sh -c 'wget -qO- "http://127.0.0.1:${PORT:-8222}/health"'
+   docker exec agent-relay node -e 'const p=(process.env.PORT||"").trim()||8222;fetch("http://127.0.0.1:"+p+"/api/health",{headers:{authorization:"Bearer "+process.env.AUTH_TOKEN}}).then((r)=>r.json()).then((j)=>console.log(j.revision))'
    ```
 
-   The container reads `PORT` from `$RELAY_DIR/.env` (`install.sh` writes `PORT` there, its value taken from `RELAY_PORT`, default 8222), so the command also works on an install with a custom port.
+   The container gets `PORT` and `AUTH_TOKEN` from `$RELAY_DIR/.env` (`install.sh` writes both there, `PORT`'s value taken from `RELAY_PORT`, default 8222), so the command also works on an install with a custom port; a blank or unset `PORT` probes `8222`, which is what the relay itself does with it. The command prints only the revision.
 
 **Self-update refuses while the image is pinned.** `POST /api/self-update` (deploy-panel's `Update relay` button sends the default request, which means the `latest` tag) refuses with `SelfUpdateRefusedError` (HTTP 422) unless the compose file's `image:` is exactly the requested `ghcr.io/lannguyensi/agent-relay:<tag>` (the exact-match check in `src/deploy/self-update.ts`), so a hand-pinned compose makes every default request fail and the button shows the refusal. This is deliberate: compose would recreate the relay from the pinned image, not from the requested one, so pulling and reporting success would be wrong. The self-update tag allowlist accepts only `latest` and `main-<sha>`, so a semver pin can never be requested through self-update at all; move between pinned images with this section.
 

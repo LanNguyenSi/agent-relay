@@ -97,7 +97,7 @@ async function readFrame(
 }
 
 describe("relay server over a real socket: routing", () => {
-  it("GET /health answers JSON with revision \"unknown\" when RELAY_REVISION is absent", async () => {
+  it("GET /health answers the exact key set {status} when RELAY_REVISION is absent", async () => {
     const prev = process.env.RELAY_REVISION;
     delete process.env.RELAY_REVISION;
     try {
@@ -105,47 +105,84 @@ describe("relay server over a real socket: routing", () => {
       const res = await fetch(`${url}/health`);
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toMatch(/application\/json/);
-      expect(await res.json()).toEqual({
-        status: "ok",
-        version: RELAY_VERSION,
-        revision: "unknown",
-      });
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual(["status"]);
+      expect(body).toEqual({ status: "ok" });
     } finally {
       if (prev === undefined) delete process.env.RELAY_REVISION;
       else process.env.RELAY_REVISION = prev;
     }
   });
 
-  it("GET /health reports the running commit SHA when RELAY_REVISION is set", async () => {
+  it("GET /health answers no build identity when RELAY_REVISION is set", async () => {
     const prev = process.env.RELAY_REVISION;
     process.env.RELAY_REVISION = "89b3f8b920be3ae58617395fddb4d73fe5138f72";
     try {
       const url = await listen();
       const res = await fetch(`${url}/health`);
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({
-        status: "ok",
-        version: RELAY_VERSION,
-        revision: "89b3f8b920be3ae58617395fddb4d73fe5138f72",
-      });
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual(["status"]);
+      expect(body).toEqual({ status: "ok" });
     } finally {
       if (prev === undefined) delete process.env.RELAY_REVISION;
       else process.env.RELAY_REVISION = prev;
     }
   });
 
-  it("GET /health falls back to \"unknown\" when RELAY_REVISION is empty or whitespace", async () => {
+  it("GET /health answers no build identity when RELAY_REVISION is empty or whitespace", async () => {
     const prev = process.env.RELAY_REVISION;
     process.env.RELAY_REVISION = "   ";
     try {
       const url = await listen();
       const res = await fetch(`${url}/health`);
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({
-        status: "ok",
-        version: RELAY_VERSION,
-        revision: "unknown",
-      });
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual(["status"]);
+      expect(body).toEqual({ status: "ok" });
+    } finally {
+      if (prev === undefined) delete process.env.RELAY_REVISION;
+      else process.env.RELAY_REVISION = prev;
+    }
+  });
+
+  it("GET /api/health rejects a request without a token with 401 JSON", async () => {
+    const url = await listen();
+    const res = await fetch(`${url}/api/health`);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("content-type")).toMatch(/application\/json/);
+    expect(await res.json()).toEqual({ error: "unauthorized" });
+  });
+
+  it("GET /api/health with the bearer reports the running commit SHA when RELAY_REVISION is set", async () => {
+    const prev = process.env.RELAY_REVISION;
+    process.env.RELAY_REVISION = "89b3f8b920be3ae58617395fddb4d73fe5138f72";
+    try {
+      const url = await listen();
+      const res = await fetch(`${url}/api/health`, { headers: { Authorization: AUTH } });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual(["revision", "status", "uptime", "version"]);
+      expect(body.status).toBe("ok");
+      expect(body.version).toBe(RELAY_VERSION);
+      expect(body.revision).toBe("89b3f8b920be3ae58617395fddb4d73fe5138f72");
+      expect(typeof body.uptime).toBe("number");
+    } finally {
+      if (prev === undefined) delete process.env.RELAY_REVISION;
+      else process.env.RELAY_REVISION = prev;
+    }
+  });
+
+  it("GET /api/health with the bearer reports revision \"unknown\" when RELAY_REVISION is absent", async () => {
+    const prev = process.env.RELAY_REVISION;
+    delete process.env.RELAY_REVISION;
+    try {
+      const url = await listen();
+      const res = await fetch(`${url}/api/health`, { headers: { Authorization: AUTH } });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual(["revision", "status", "uptime", "version"]);
+      expect(body.revision).toBe("unknown");
     } finally {
       if (prev === undefined) delete process.env.RELAY_REVISION;
       else process.env.RELAY_REVISION = prev;

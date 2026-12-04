@@ -699,4 +699,31 @@ describe("GET /api/health", () => {
       else process.env.RELAY_REVISION = prev;
     }
   });
+
+  it("is the only place the build identity is served: exact key set with the bearer", async () => {
+    const prev = process.env.RELAY_REVISION;
+    process.env.RELAY_REVISION = "89b3f8b920be3ae58617395fddb4d73fe5138f72";
+    try {
+      const res = await request("/health");
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual(["revision", "status", "uptime", "version"]);
+    } finally {
+      if (prev === undefined) delete process.env.RELAY_REVISION;
+      else process.env.RELAY_REVISION = prev;
+    }
+  });
+
+  it("answers 401 before the handler when no bearer is presented", async () => {
+    const prev = process.env.RELAY_REVISION;
+    process.env.RELAY_REVISION = "89b3f8b920be3ae58617395fddb4d73fe5138f72";
+    try {
+      const res = await api.fetch(new Request("http://test/health"));
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: "unauthorized" });
+    } finally {
+      if (prev === undefined) delete process.env.RELAY_REVISION;
+      else process.env.RELAY_REVISION = prev;
+    }
+  });
 });

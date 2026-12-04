@@ -1,6 +1,6 @@
 // Single source of truth for the runtime-reported relay version.
 // Reads package.json once at import time so a release that bumps
-// only package.json's "version" propagates to /health, /api/health,
+// only package.json's "version" propagates to /api/health
 // and the MCP server-info response without further source edits.
 //
 // Implementation note: uses fs.readFileSync rather than a static
