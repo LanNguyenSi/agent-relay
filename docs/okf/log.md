@@ -2,6 +2,7 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-04T14:28:46Z, Re-stamp after the public /health stopped reporting the build identity; the stamped docs make no claim about /health fields.
 - 2026-12-04T13:21:26Z, re-verified compose_drift claims after the compose-file symlink now resolves to its tracked target (apps-dir-contract, health-check-reality, deploy-phase-model, exec-trust-boundary, deploy-failure-surfaces)
 - 2026-12-04T07:36:55Z, Re-verified after the build, installer header and CI compose changes: install.sh edits were in place (line count unchanged, the contract citation still exact), the docs/operations.md Scripts row and the new CHANGELOG Fixed bullet change no bundle claim; no claim changed.
 - 2026-12-04T06:32:40Z, Re-verified after the docs alignment (git command list, module table, check count, health revision, rollback and backup notes): no claim changed.
