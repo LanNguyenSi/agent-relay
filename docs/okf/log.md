@@ -2,6 +2,7 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-04T06:32:40Z, Re-verified after the docs alignment (git command list, module table, check count, health revision, rollback and backup notes): no claim changed.
 - 2026-12-03T15:22:43Z, Re-stamp after the compose_drift pre-flight check and head-config error work (batch 231 T6): claims re-verified in the task's implementation and review rounds.
 - 2026-12-03T09:42:19Z, re-stamp of all six module docs after the deploy config moved to the commit (`src/config/committed-file.ts` new; `src/config/relay.ts` `loadCommittedRelayConfig`, `loadHeadRelayConfig` and the hard-link refusal; `src/deploy/engine.ts` reload through the committed loader; `src/services/apps.ts` and `src/api/routes.ts` call sites; `docs/security.md`, `docs/integration.md`, `docs/operations.md`, `docs/architecture.md`, `CHANGELOG.md`). Citations were re-pointed with `okf-kit repoint` and by hand in the change itself and re-read in its two reviews: `deploy-phase-model.md` (rollback call lines, reload now via `loadHeadRelayConfig`), `deploy-failure-surfaces.md` (stream pre-check names `loadHeadRelayConfig`), `exec-trust-boundary.md` (`committed-file.ts` added to the `runExec` call sites, hook call lines), `health-check-reality.md` and `path-containment-idiom.md` (moved `engine.ts` and `relay.ts` lines), `apps-dir-contract.md` (no claim affected). Checked with `npx -y okf-kit@0.23.0 check --require-anchors docs/okf`.
 - 2026-12-03T07:34:31Z, Re-stamp after bounded config and compose reads (#183); claims re-verified in its review.
