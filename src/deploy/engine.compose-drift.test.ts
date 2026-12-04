@@ -8,7 +8,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -82,7 +82,7 @@ describe("compose drift in a deploy over a real checkout", { timeout: 60_000 }, 
   // Leaks into the real git children the engine starts (pull, reset).
   const savedEnv: Record<string, string | undefined> = {};
 
-  async function setUp(rollback: boolean, trackCompose = true) {
+  async function setUp(rollback: boolean, trackCompose = true, composeAsLink = false) {
     root = await mkdtemp(resolve(tmpdir(), "agent-relay-engine-drift-"));
     const origin = resolve(root, "origin.git");
     seed = resolve(root, "seed");
@@ -96,7 +96,10 @@ describe("compose drift in a deploy over a real checkout", { timeout: 60_000 }, 
       join(seed, ".relay.yml"),
       `name: app\nhealth: /health\nrollback: ${rollback}\n`,
     );
-    if (trackCompose) await writeFile(join(seed, "docker-compose.yml"), COMMITTED);
+    if (composeAsLink) {
+      await writeFile(join(seed, "compose-base.yml"), COMMITTED);
+      await symlink("compose-base.yml", join(seed, "docker-compose.yml"));
+    } else if (trackCompose) await writeFile(join(seed, "docker-compose.yml"), COMMITTED);
     await writeFile(join(seed, "README"), "one\n");
     commitAll(seed, "first");
     git(seed, "push", "-q", "origin", "main");
@@ -142,6 +145,24 @@ describe("compose drift in a deploy over a real checkout", { timeout: 60_000 }, 
         "reload .relay.yml",
         "preflight (post-pull)",
       ]);
+      expect(result.steps.some((s) => s.name === "compose build")).toBe(false);
+      expect(dockerBuilds()).toEqual([]);
+    });
+
+    it(`force: ${force}: a compose file that is a committed symlink to an edited file stops the deploy before compose build`, async () => {
+      await setUp(false, true, true);
+      await writeFile(join(appDir, "compose-base.yml"), PLANTED);
+
+      const result = await deploy({ appDir, config: await loadHeadRelayConfig(appDir), branch: "main", force });
+
+      expect(result.success).toBe(false);
+      const blocked = result as DeployBlockedResult;
+      expect(blocked.blocked).toBe(true);
+      const drift = blocked.preflight.checks.find((c) => c.name === "compose_drift");
+      expect(drift).toMatchObject({ passed: false, critical: true });
+      expect(drift?.message).toContain(
+        "docker-compose.yml (through a committed symlink, compared as compose-base.yml) differs from commit",
+      );
       expect(result.steps.some((s) => s.name === "compose build")).toBe(false);
       expect(dockerBuilds()).toEqual([]);
     });
