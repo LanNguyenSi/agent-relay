@@ -700,7 +700,7 @@ describe("GET /api/health", () => {
     }
   });
 
-  it("is the only place the build identity is served: exact key set with the bearer", async () => {
+  it("answers status, version, revision and uptime with the bearer", async () => {
     const prev = process.env.RELAY_REVISION;
     process.env.RELAY_REVISION = "89b3f8b920be3ae58617395fddb4d73fe5138f72";
     try {
