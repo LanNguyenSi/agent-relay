@@ -20,7 +20,7 @@ deliberately do not duplicate them.
 
 ## Invariants
 
-- [Deploy preflight phase model](deploy-phase-model.md), which of the 8
+- [Deploy preflight phase model](deploy-phase-model.md), which of the 9
   preflight checks run pre-pull vs post-pull vs both, why `force` cannot
   bypass the two APPS_DIR-congruence checks, and why auto-rollback always
   reruns against the pre-pull (or pre-command) config, never the reloaded

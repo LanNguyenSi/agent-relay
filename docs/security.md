@@ -4,7 +4,7 @@ agent-relay runs as a long-lived daemon on a VPS, with access to the Docker sock
 
 ## API authentication
 
-All `/api` endpoints require `Authorization: Bearer <AUTH_TOKEN>`. The exception is `GET /health`: a public, unauthenticated relay-health probe (status + version, no uptime), suitable for external uptime monitors and load balancer probes.
+All `/api` endpoints require `Authorization: Bearer <AUTH_TOKEN>`. The exception is `GET /health`: a public, unauthenticated relay-health probe (status, version and build revision; no uptime), suitable for external uptime monitors and load balancer probes.
 
 The installer writes the token file `$RELAY_DIR/.env` with mode `600` inside a `700` directory, so other local users cannot read the bearer token.
 
@@ -55,8 +55,8 @@ Command-mode deploys (`.relay.yml` with a `command:` field) run pre-flight *befo
 
 | Endpoint | Auth | Purpose |
 |----------|------|---------|
-| `GET /health` | None | Public liveness probe, no uptime |
-| `GET /api/health` | Bearer | Authenticated health, includes uptime |
+| `GET /health` | None | Public liveness probe: status, version and build revision, no uptime |
+| `GET /api/health` | Bearer | Authenticated health: same fields plus uptime |
 | All other `/api/*` | Bearer | Read or mutate state |
 
 The MCP `/mcp` endpoint sits behind the same `AUTH_TOKEN`.

@@ -13,6 +13,9 @@ health: /api/health
 #   - make db-generate
 # post_update:
 #   - docker compose exec backend npx prisma migrate deploy
+# Auto-rollback does not re-run or reverse these commands, so a migration a
+# post_update step ran stays applied: keep such commands backward compatible
+# or rollback-safe.
 
 # Optional: per-step exec timeout in seconds, 1-7200 (default: 300). Bounds
 # pre_update, git pull, compose build/up, post_update, command, and rollback
@@ -21,5 +24,6 @@ health: /api/health
 
 # Auto-rollback (default: true). Runs when the health check fails, when the
 # re-read .relay.yml after the pull is invalid, or when compose build, compose
-# up or post_update fails.
+# up or post_update fails. It restores the previous code and rebuilds, but runs
+# no pre_update or post_update command and reverses nothing those already did.
 rollback: true
