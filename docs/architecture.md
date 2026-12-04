@@ -134,7 +134,9 @@ The same chain in words:
 | `src/deploy/timeouts.ts` | the 30 s bound for read-only compose and git queries | -- |
 | `src/config/env.ts` | process env parsing (`PORT`, `AUTH_TOKEN`, `APPS_DIR`), fatal on invalid | -- |
 | `src/config/auth.ts` | constant-time bearer comparison, shared by both surfaces | `src/config/env.ts` |
-| `src/config/relay.ts` | `.relay.yml` schema, parse, the working-tree loader and the loaders that read the committed file, and compose-file containment under `APPS_DIR` | `src/config/committed-file.ts` |
+| `src/config/bounded-file.ts` | bounded read of an app-checkout file a deploy or a pre-flight check parses (`.relay.yml`, the compose file): opens with `O_NONBLOCK` and (unless configured to follow links) `O_NOFOLLOW`, then checks on the opened handle that it is a regular file (and, when asked, has a single hard link) and reads at most the cap plus one byte, so a symlink, FIFO, device node, hard link to another file or oversize file is refused with no window between check and use | -- |
+| `src/config/yaml-error.ts` | reduces a js-yaml parse error to only its ` at line N, column M` position, so a `.relay.yml` or compose error shown to an API caller, in a pre-flight report or in a log never repeats the document text around it (those documents can hold secret values) | -- |
+| `src/config/relay.ts` | `.relay.yml` schema, parse, the working-tree loader and the loaders that read the committed file, and compose-file containment under `APPS_DIR` | `src/config/bounded-file.ts`, `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/config/yaml-error.ts` |
 | `src/config/committed-file.ts` | bounded read of a file from a commit object (`git rev-parse`, `git cat-file`), used for the `.relay.yml` a deploy or rollback acts on | `src/config/git-failure.ts`, `src/deploy/exec.ts`, `src/deploy/timeouts.ts` |
 | `src/config/git-failure.ts` | names why a read-only git call failed (kind plus a bounded, escaped excerpt of git's stderr) for error messages | `src/deploy/exec.ts` |
 | `src/config/version.ts` | the version and revision reported by `/health` | -- |
@@ -224,8 +226,8 @@ resolved and rejected when they land outside `APPS_DIR`. Details in
   (the development compose file mounts a key directory read-only), but that is
   git's transport, not a shell the relay drives.
 - It never writes to a git remote: the git commands it runs are `pull`,
-  `reset --hard`, `rev-parse`, `cat-file`, `status` and `ls-remote`. No `push`, `fetch`,
-  `clone` or `commit`.
+  `reset --hard`, `rev-parse`, `cat-file`, `ls-tree`, `status` and `ls-remote`. No
+  `push`, `fetch`, `clone` or `commit`.
 - It resolves no app outside `APPS_DIR`: the name checks plus the path and
   symlink containment in `src/services/apps.ts` and `src/config/relay.ts`
   reject any app directory or `compose_file` that resolves outside it. (The
