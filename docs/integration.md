@@ -46,15 +46,15 @@ All `/api` endpoints require `Authorization: Bearer <AUTH_TOKEN>` unless noted o
 
 ### `GET /health`
 
-Public relay health check. **No authentication required.** Returns status, package version, and running image revision, without server uptime. Useful for external uptime monitors, load balancer probes, and clients (`deploy-panel`) that compare the running build against the newest published image without SSH. `version` is the running relay's `package.json` version, read dynamically at startup; `revision` is the build commit SHA from `RELAY_REVISION` (set by `.github/workflows/publish.yml` via `Dockerfile` build arg) or `"unknown"` on local/development runs where `RELAY_REVISION` is unset or empty.
+Public liveness probe. **No authentication required.** Returns `status` and nothing else, so an external uptime monitor or load balancer can ask "is the relay answering" without learning anything about the deployment.
 
 ```json
-{ "status": "ok", "version": "<version>", "revision": "<commit sha | unknown>" }
+{ "status": "ok" }
 ```
 
 ### `GET /api/health`
 
-Authenticated relay health check. Same as `/health` (`status`, `version`, `revision`) plus server `uptime`.
+Authenticated relay health check: `status`, `version`, `revision` and server `uptime`. `version` is the running relay's `package.json` version, read dynamically at startup; `revision` is the build commit SHA from `RELAY_REVISION` (set by `.github/workflows/publish.yml` via `Dockerfile` build arg) or `"unknown"` on local/development runs where `RELAY_REVISION` is unset or empty. Clients that compare the running build against the newest published image (`deploy-panel`) read `revision` here with the bearer token; the unauthenticated probe above answers `status` alone and never names the build.
 
 ```json
 { "status": "ok", "version": "<version>", "revision": "<commit sha | unknown>", "uptime": 12345.67 }

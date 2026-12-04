@@ -3,7 +3,6 @@ import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { logger } from "hono/logger";
 import { isAuthorized } from "./config/auth.js";
-import { getRelayRevision, RELAY_VERSION } from "./config/version.js";
 import { api } from "./api/routes.js";
 import { reconcileSelfUpdateState } from "./deploy/self-update.js";
 import { createMcpServer } from "./mcp/server.js";
@@ -15,10 +14,10 @@ export function createApp(): Hono {
 
   app.use("*", logger());
 
-  // Public health (no auth)
-  app.get("/health", (c) =>
-    c.json({ status: "ok", version: RELAY_VERSION, revision: getRelayRevision() }),
-  );
+  // Public liveness probe (no auth): status only. The build identity (version
+  // and revision) is reported by the authenticated /api/health, so an
+  // anonymous caller cannot tell which commit this relay runs.
+  app.get("/health", (c) => c.json({ status: "ok" }));
 
   // Authenticated API; its body cap (src/api/body-limit.ts) is registered
   // inside the /api router, after auth, so an unauthenticated request is
