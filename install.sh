@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agent-relay VPS bootstrap installer — v0.2.0 adaptive modes
+# agent-relay VPS bootstrap installer (adaptive modes)
 # Usage (non-root, no env vars; /apps must already be a root-created symlink to APPS_DIR,
 # see the APPS_DIR host/container contract in docs/operations.md):
 #   curl -sSL https://raw.githubusercontent.com/LanNguyenSi/agent-relay/main/install.sh | bash
@@ -1065,7 +1065,7 @@ fi
 # ── Step 6: agent-relay ────────────────────────────────────────────────────
 mkdir -p "$RELAY_DIR" "$APPS_DIR"
 
-# APPS_DIR host/container contract (incident 2026-07-15). The relay's own
+# APPS_DIR host/container contract, guarding the APPS_DIR mismatch failure class. The relay's own
 # compose file (below) bind-mounts the HOST's APPS_DIR at /apps, and the
 # relay's .env (below) pins APPS_DIR=/apps — the in-container view. The
 # relay then runs `docker compose` for DEPLOYED apps from INSIDE that same
@@ -1090,7 +1090,7 @@ The relay runs docker compose for deployed apps INSIDE its own container
 against the HOST filesystem, so the HOST /apps must be the SAME directory
 as APPS_DIR, or every deployed-app file bind-mount is silently
 auto-created by docker as an empty directory while deploys report
-success (2026-07-15 incident class).
+success (the APPS_DIR mismatch failure class).
 
 Fix:
   sudo rm /apps
@@ -1107,7 +1107,7 @@ The relay runs docker compose for deployed apps INSIDE its own container
 against the HOST filesystem, so the HOST /apps must be the SAME directory
 as APPS_DIR, or every deployed-app file bind-mount is silently
 auto-created by docker as an empty directory while deploys report
-success (2026-07-15 incident class).
+success (the APPS_DIR mismatch failure class).
 
 Fix: move whatever is at /apps out of the way (inspect it first — it may
 hold data that running containers still mount), then re-run, or symlink

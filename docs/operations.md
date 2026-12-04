@@ -218,7 +218,7 @@ For the repository's dev `docker-compose.yml` (no `container_name`), run `docker
 | Script | Command | Description |
 |--------|---------|-------------|
 | `dev` | `tsx watch --env-file-if-exists=.env src/index.ts` | Dev server with hot reload |
-| `build` | `tsc` | Compile TypeScript |
+| `build` | `tsc -p tsconfig.build.json` | Compile TypeScript for the published output (`tsconfig.build.json` extends `tsconfig.json` and excludes `src/**/*.test.ts` and `src/**/*.spec.ts`, so `dist/` has no compiled tests) |
 | `start` | `node dist/index.js` | Run production build |
 | `lint` | `eslint src/` | Lint source code |
 | `typecheck` | `tsc --noEmit` | Type check without emitting |
