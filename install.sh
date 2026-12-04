@@ -1157,7 +1157,7 @@ fi
 # agent-relay:latest current on every merge to main that changes more
 # than documentation (v* tags publish semver tags only); if the pull is
 # still denied, the package visibility is likely still set to Private
-# — see CHANGELOG entry 2026-04-24 for the one-time flip.
+# (see the 0.2.0 CHANGELOG entry for the one-time flip).
 if ! docker compose -f "$RELAY_DIR/docker-compose.yml" pull; then
   err "Failed to pull ghcr.io/lannguyensi/agent-relay. If this says 'denied', the package is private — set its visibility to Public at https://github.com/users/LanNguyenSi/packages/container/agent-relay/settings (one-time, after first publish)."
 fi
