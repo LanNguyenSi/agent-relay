@@ -312,6 +312,7 @@ describe("compose_drift against a real checkout", { timeout: TIMEOUT_MS }, () =>
     const calls = mockRunExec.mock.calls.map(([command, args]) => [command, ...args.slice(0, 3)]);
     expect(calls).toEqual([
       ["env", "LC_ALL=C", "git", "rev-parse"],
+      ["env", "LC_ALL=C", "git", "ls-tree"],
       ["env", "LC_ALL=C", "git", "cat-file"],
       ["env", "LC_ALL=C", "git", "cat-file"],
     ]);
@@ -494,6 +495,7 @@ describe("compose_drift and line endings", { timeout: TIMEOUT_MS }, () => {
     const object = `${sha}:./docker-compose.yml`;
     expect(gitCalls()).toEqual([
       ["env", "LC_ALL=C", "git", "rev-parse", "--verify", "-q", "HEAD"],
+      ["env", "LC_ALL=C", "git", "ls-tree", "-z", sha, "--", "./docker-compose.yml"],
       ["env", "LC_ALL=C", "git", "cat-file", "-s", object],
       ["env", "LC_ALL=C", "git", "cat-file", "blob", object],
     ]);
@@ -816,6 +818,7 @@ describe("compose_drift and symlinks on the compose path", { timeout: TIMEOUT_MS
     expect(gitCalls()).toEqual([
       ["env", "LC_ALL=C", "git", "rev-parse", "--verify", "-q", "HEAD"],
       ["env", "LC_ALL=C", "git", "ls-tree", "-z", sha, "--", "./deploy"],
+      ["env", "LC_ALL=C", "git", "ls-tree", "-z", sha, "--", "./deploy/compose.yml"],
       ["env", "LC_ALL=C", "git", "cat-file", "-s", object],
       ["env", "LC_ALL=C", "git", "cat-file", "blob", object],
     ]);
@@ -1151,6 +1154,74 @@ describe("compose_drift and a compose file that is a committed file symlink", { 
       "docker-compose.yml (through a committed symlink, compared as real.yml) differs from commit",
     );
   });
+
+  it("a relative file link in a subdirectory resolves against the link's directory, not the root", async () => {
+    await mkdir(join(repo, "sub"));
+    await writeFile(join(repo, "sub", "t.yml"), COMMITTED);
+    await writeFile(join(repo, "t.yml"), COMMITTED);
+    await symlink("t.yml", join(repo, "sub", "c.yml"));
+    commitAll(repo, "a relative link in a subdirectory");
+    const config = { ...baseConfig, compose_file: "sub/c.yml" };
+    expect((await gate(false, config)).passed).toBe(true);
+    await writeFile(join(repo, "sub", "t.yml"), PLANTED);
+    const { passed, check } = await gate(true, config);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("sub/c.yml (through a committed symlink, compared as sub/t.yml) differs from commit");
+  });
+
+  it("an absolute file link in a subdirectory resolves against the app directory, not the link's directory", async () => {
+    await mkdir(join(repo, "sub"));
+    await writeFile(join(repo, "sub", "t.yml"), COMMITTED);
+    await writeFile(join(repo, "t.yml"), COMMITTED);
+    await symlink(join(repo, "t.yml"), join(repo, "sub", "c.yml"));
+    commitAll(repo, "an absolute link in a subdirectory");
+    const config = { ...baseConfig, compose_file: "sub/c.yml" };
+    expect((await gate(false, config)).passed).toBe(true);
+    await writeFile(join(repo, "t.yml"), PLANTED);
+    const { passed, check } = await gate(true, config);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("sub/c.yml (through a committed symlink, compared as t.yml) differs from commit");
+  });
+
+  it("a relative file link that climbs out of its subdirectory is followed to the parent's file", async () => {
+    await mkdir(join(repo, "sub"));
+    await writeFile(join(repo, "t.yml"), COMMITTED);
+    await symlink("../t.yml", join(repo, "sub", "c.yml"));
+    commitAll(repo, "a link that climbs one directory");
+    const config = { ...baseConfig, compose_file: "sub/c.yml" };
+    expect((await gate(false, config)).passed).toBe(true);
+    await writeFile(join(repo, "t.yml"), PLANTED);
+    const { passed, check } = await gate(true, config);
+    expect(passed).toBe(false);
+    expect(check.message).toContain("sub/c.yml (through a committed symlink, compared as t.yml) differs from commit");
+  });
+
+  for (const force of [false, true]) {
+    it(`a committed file symlink replaced by a regular file holding its link text is refused (force: ${force})`, async () => {
+      await commitFileLink();
+      await rm(join(repo, "docker-compose.yml"));
+      await writeFile(join(repo, "docker-compose.yml"), "target.yml");
+      const { passed, check } = await gate(force);
+      expect(passed).toBe(false);
+      expect(check.critical).toBe(true);
+      expect(check.message).toContain("docker-compose.yml is a symlink at commit");
+      expect(check.message).toContain("but not in the working tree");
+    });
+
+    it(`a middle link of a chain replaced by a regular file is refused (force: ${force})`, async () => {
+      await writeFile(join(repo, "real.yml"), COMMITTED);
+      await symlink("real.yml", join(repo, "mid.yml"));
+      await symlink("mid.yml", join(repo, "docker-compose.yml"));
+      commitAll(repo, "a chain of file links");
+      await rm(join(repo, "mid.yml"));
+      await writeFile(join(repo, "mid.yml"), "real.yml");
+      const { passed, check } = await gate(force);
+      expect(passed).toBe(false);
+      expect(check.critical).toBe(true);
+      expect(check.message).toContain("mid.yml is a symlink at commit");
+      expect(check.message).toContain("but not in the working tree");
+    });
+  }
 
   it("a loop of committed file symlinks is refused after 8 links", async () => {
     await symlink("b.yml", join(repo, "a.yml"));

@@ -322,7 +322,16 @@ async function walkComposePath(
       // here the path is taken as the walk left it.
       return { kind: "path", commitPath: path, throughSymlink: followed > 0 };
     }
-    if (!looked.isSymbolicLink()) return { kind: "path", commitPath: path, throughSymlink: followed > 0 };
+    if (!looked.isSymbolicLink()) {
+      // A committed link that is no link in the working tree (a regular file
+      // holding the link text, say) is drift, as it is for a directory.
+      const was = await committedEntry(appDir, sha, path);
+      if (was.kind === "failed") return cannotAt(path, followed > 0, `git could not look it up: ${was.why}`);
+      if (was.kind === "entry" && was.mode === SYMLINK_MODE) {
+        return notCommitted(`${shown} is a symlink at ${at} but not in the working tree`);
+      }
+      return { kind: "path", commitPath: path, throughSymlink: followed > 0 };
+    }
 
     let link: LinkText;
     try {
