@@ -51,6 +51,15 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run build
+      - name: Published build has no compiled test files
+        run: |
+          test -f dist/index.js
+          compiled_tests="$(find dist -name '*.test.*' -print)"
+          if [ -n "$compiled_tests" ]; then
+            echo "compiled test files in dist (the runtime build must not emit them):"
+            printf '%s\n' "$compiled_tests"
+            exit 1
+          fi
 
   docker:
     runs-on: ubuntu-latest
@@ -60,6 +69,21 @@ jobs:
       # The buildx plugin is load-bearing for Compose builds inside the relay
       # (see Dockerfile); without it Compose falls back to the legacy builder.
       - run: docker run --rm agent-relay docker buildx version
+      # Both shipped compose files are operator-facing (the dev one is also what
+      # `docker compose up --build` uses). Validate the committed copies so a
+      # broken one fails here instead of the first deploy.
+      - name: Validate the dev compose file
+        env:
+          # The dev compose file requires AUTH_TOKEN; a placeholder is enough to
+          # interpolate and validate it.
+          AUTH_TOKEN: ci-placeholder-token
+        run: docker compose -f docker-compose.yml config -q
+      - name: Validate the production example compose file
+        run: |
+          # The example declares `env_file: .env`, so the file must exist for
+          # `config` to read it; an empty one is enough for validation.
+          touch .env
+          APPS_HOST_DIR=/srv/apps docker compose -f docker-compose.prod.example.yml config -q
 
   shellcheck:
     runs-on: ubuntu-latest

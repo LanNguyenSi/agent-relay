@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agent-relay VPS bootstrap installer — v0.2.0 adaptive modes
+# agent-relay VPS bootstrap installer (adaptive modes)
 # Usage (non-root, no env vars; /apps must already be a root-created symlink to APPS_DIR,
 # see the APPS_DIR host/container contract in docs/operations.md):
 #   curl -sSL https://raw.githubusercontent.com/LanNguyenSi/agent-relay/main/install.sh | bash
@@ -1065,7 +1065,7 @@ fi
 # ── Step 6: agent-relay ────────────────────────────────────────────────────
 mkdir -p "$RELAY_DIR" "$APPS_DIR"
 
-# APPS_DIR host/container contract (incident 2026-07-15). The relay's own
+# APPS_DIR host/container contract, guarding the APPS_DIR mismatch failure class. The relay's own
 # compose file (below) bind-mounts the HOST's APPS_DIR at /apps, and the
 # relay's .env (below) pins APPS_DIR=/apps — the in-container view. The
 # relay then runs `docker compose` for DEPLOYED apps from INSIDE that same
@@ -1090,7 +1090,7 @@ The relay runs docker compose for deployed apps INSIDE its own container
 against the HOST filesystem, so the HOST /apps must be the SAME directory
 as APPS_DIR, or every deployed-app file bind-mount is silently
 auto-created by docker as an empty directory while deploys report
-success (2026-07-15 incident class).
+success (the APPS_DIR mismatch failure class).
 
 Fix:
   sudo rm /apps
@@ -1107,7 +1107,7 @@ The relay runs docker compose for deployed apps INSIDE its own container
 against the HOST filesystem, so the HOST /apps must be the SAME directory
 as APPS_DIR, or every deployed-app file bind-mount is silently
 auto-created by docker as an empty directory while deploys report
-success (2026-07-15 incident class).
+success (the APPS_DIR mismatch failure class).
 
 Fix: move whatever is at /apps out of the way (inspect it first — it may
 hold data that running containers still mount), then re-run, or symlink
@@ -1157,7 +1157,7 @@ fi
 # agent-relay:latest current on every merge to main that changes more
 # than documentation (v* tags publish semver tags only); if the pull is
 # still denied, the package visibility is likely still set to Private
-# — see CHANGELOG entry 2026-04-24 for the one-time flip.
+# (see the 0.2.0 CHANGELOG entry for the one-time flip).
 if ! docker compose -f "$RELAY_DIR/docker-compose.yml" pull; then
   err "Failed to pull ghcr.io/lannguyensi/agent-relay. If this says 'denied', the package is private — set its visibility to Public at https://github.com/users/LanNguyenSi/packages/container/agent-relay/settings (one-time, after first publish)."
 fi
