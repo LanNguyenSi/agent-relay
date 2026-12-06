@@ -11,10 +11,11 @@
  * key is not a valid identifier and lines without `=` are all dropped. Teams that rely on commented .env files should keep
  * the comments elsewhere (e.g. `.env.example`). Documented in docs.
  */
-import { constants, lstat, open, readdir, rename, rm, unlink, type FileHandle } from "node:fs/promises";
+import { lstat, open, readdir, rename, rm, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { safeAppDir } from "./apps.js";
+import { readBoundedRegularFile } from "../config/bounded-file.js";
 
 export interface EnvEntry {
   key: string;
@@ -72,48 +73,53 @@ function quoteIfNeeded(value: string): string {
   return '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
+// The read cap for an app `.env`: 1 MiB. An env file the panel can edit fits
+// far under this; a larger file is refused unread rather than buffered.
+const ENV_MAX_BYTES = 1024 * 1024;
+
 // A `.env` that readAppEnv refuses to read: a symlink (O_NOFOLLOW turns the
-// open into ELOOP, dangling targets included) or a non-regular file that
-// still opens (directory, FIFO, device). The message is deliberately generic
-// (no path, no link target, no content) because the route returns it to
-// API callers. Decision: an error mapped to 409, not an empty list: an empty
-// list would make a compromised app look like it has no env vars and let the
-// next PUT rename-replace the link (writeAppEnv writes to a fresh file),
+// open into ELOOP, dangling targets included), a non-regular file that still
+// opens (directory, FIFO, device), a regular file with a second hard link, or
+// one larger than ENV_MAX_BYTES. The message is deliberately generic (no path,
+// no link target, no size, no content) because the route returns it to API
+// callers. Decision: an error mapped to 409, not an empty list: an empty list
+// would make a compromised or broken app look like it has no env vars and let
+// the next PUT rename-replace the link (writeAppEnv writes to a fresh file),
 // silently hiding the plant from the operator.
 export class EnvFileUnusableError extends Error {
   constructor(name: string) {
-    super(`Refusing to read ${name}'s .env: it is a symlink or not a regular file`);
+    super(
+      `Refusing to read ${name}'s .env: it is a symlink, a hard link, larger than 1 MiB or not a regular file`,
+    );
     this.name = "EnvFileUnusableError";
   }
 }
 
-// Read <appDir>/.env without following symlinks: an app checkout that
-// tracks `.env -> /some/host/file` must not let the relay (root in its
-// container) leak any file it can read. O_NOFOLLOW makes the open fail with
-// ELOOP on a symlink instead of resolving it; O_NONBLOCK keeps the open of a
-// FIFO from blocking until a writer appears (a plain O_RDONLY open of a FIFO
-// waits); the fstat on the handle then rejects everything that opened but is
-// not a regular file. A missing .env keeps its long-standing meaning: an
-// empty list. The handle is closed in a `finally`, including on refusal.
+// Read <appDir>/.env as a bounded regular file (see src/config/bounded-file.ts
+// for how the guarantees are built): the open does not follow symlinks
+// (O_NOFOLLOW, so a tracked `.env -> /some/host/file` cannot make the relay,
+// root in its container, leak any file it can read) and does not block on a
+// FIFO (O_NONBLOCK); on the opened handle it is checked to be a regular file,
+// to have a link count of one (O_NOFOLLOW does not see a hard link, so a second
+// name for some other file on the same filesystem opens like any regular file
+// and the link count is the only signal it was not made as a file of its own;
+// writeAppEnv's temp-and-rename always leaves exactly one), and to be at most
+// ENV_MAX_BYTES, and the read itself is bounded to that cap plus one byte so a
+// file that grows after the fstat cannot make the relay buffer more than that.
+// A missing .env keeps its long-standing meaning: an empty list. Every other
+// outcome (symlink, non-regular, hard link, oversize) throws the same
+// EnvFileUnusableError, mapped to 409 by the route.
 export async function readAppEnv(name: string): Promise<EnvEntry[]> {
   const dir = await safeAppDir(name);
   const path = resolve(dir, ".env");
-  let handle: FileHandle;
-  try {
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return [];
-    if (code === "ELOOP") throw new EnvFileUnusableError(name);
-    throw err;
-  }
-  try {
-    const st = await handle.stat();
-    if (!st.isFile()) throw new EnvFileUnusableError(name);
-    return parseEnv(await handle.readFile("utf8"));
-  } finally {
-    await handle.close();
-  }
+  const outcome = await readBoundedRegularFile(path, {
+    maxBytes: ENV_MAX_BYTES,
+    followSymlinks: false,
+    refuseHardlinks: true,
+  });
+  if (outcome.kind === "missing") return [];
+  if (outcome.kind === "content") return parseEnv(outcome.content);
+  throw new EnvFileUnusableError(name);
 }
 
 // Leftovers of a writeAppEnv that died between creating its temp file and

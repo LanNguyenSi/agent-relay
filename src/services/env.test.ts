@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   chmod,
+  link,
   lstat,
   lutimes,
   mkdir,
@@ -476,5 +477,67 @@ describe("readAppEnv / writeAppEnv", () => {
       await write();
       expect((await lstat(fifo)).isFIFO()).toBe(true);
     });
+  });
+});
+
+// The bound and hard-link refusal added to readAppEnv (see
+// src/config/bounded-file.ts): the read is capped at 1 MiB and a `.env` that
+// is a second name for some other file on the same filesystem is refused. All
+// scratch lives under env.APPS_DIR (a tmpdir-backed path seeded by
+// vitest.setup.ts), never in the repository.
+describe("readAppEnv bound and hard-link refusal", () => {
+  const ONE_MIB = 1024 * 1024;
+  const dir = resolve(env.APPS_DIR, "demo");
+
+  beforeEach(async () => {
+    await mkdir(env.APPS_DIR, { recursive: true });
+    await rm(dir, { recursive: true, force: true });
+    await mkdir(dir);
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("refuses a `.env` that has a second hard link and returns no content", async () => {
+    // A hard link is invisible to O_NOFOLLOW: the second name opens like any
+    // regular file, so the link count is the only signal that this `.env` was
+    // not created as a file of its own (a hard-link backup, a dedup tool, or a
+    // link planted by a checkout writer onto a file elsewhere on the volume).
+    const secret = "hunter2-never-returned";
+    await writeFile(resolve(dir, ".env"), `SECRET_TOKEN=${secret}\n`, "utf8");
+    await link(resolve(dir, ".env"), resolve(dir, ".env.hardlink"));
+    expect((await lstat(resolve(dir, ".env"))).nlink).toBeGreaterThan(1);
+    const err = await readAppEnv("demo").catch((e: unknown) => e as Error);
+    expect(err).toBeInstanceOf(EnvFileUnusableError);
+    // The message reaches API callers: no file content, no path of the link.
+    expect((err as Error).message).not.toContain(secret);
+    expect((err as Error).message).not.toContain("hunter2");
+  });
+
+  it("reads a `.env` of exactly 1 MiB", async () => {
+    // The cap is inclusive: a file of exactly maxBytes is read. The body is one
+    // KEY=VALUE line padded with a comment line to exactly 1 MiB, so the parse
+    // still yields the one entry.
+    const head = "MARKER=ok\n";
+    const body = head + "#".repeat(ONE_MIB - head.length);
+    expect(Buffer.byteLength(body, "utf8")).toBe(ONE_MIB);
+    await writeFile(resolve(dir, ".env"), body, "utf8");
+    expect(await readAppEnv("demo")).toEqual([{ key: "MARKER", value: "ok" }]);
+  });
+
+  it("refuses a `.env` of 1 MiB plus one byte", async () => {
+    const head = "MARKER=ok\n";
+    const body = head + "#".repeat(ONE_MIB - head.length + 1);
+    expect(Buffer.byteLength(body, "utf8")).toBe(ONE_MIB + 1);
+    await writeFile(resolve(dir, ".env"), body, "utf8");
+    await expect(readAppEnv("demo")).rejects.toBeInstanceOf(EnvFileUnusableError);
+  });
+
+  it("leaves exactly one hard link after writeAppEnv so readAppEnv accepts the file", async () => {
+    // The temp-and-rename write creates a fresh file and renames it over
+    // `.env`; it never adds a name, so the relay's own writes stay readable.
+    await writeAppEnv("demo", [{ key: "A", value: "1" }]);
+    expect((await lstat(resolve(dir, ".env"))).nlink).toBe(1);
+    expect(await readAppEnv("demo")).toEqual([{ key: "A", value: "1" }]);
   });
 });

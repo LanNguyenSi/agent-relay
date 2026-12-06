@@ -4,7 +4,7 @@
  * covered separately in `src/services/env.test.ts`.
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { api } from "./routes.js";
 import { env } from "../config/env.js";
@@ -147,5 +147,54 @@ describe("/api/apps/:name/env", () => {
       body: JSON.stringify({ entries: [{ key: "A", value: big }] }),
     });
     expect(res.status).toBe(400);
+  });
+});
+
+// Postcondition, read the way the consumer does: GET /api/apps/:name/env is
+// what deploy-panel calls before every deploy and env edit. A hard-linked or
+// over-1 MiB `.env` answers 409 with `{ error }` and no file content in the
+// body; a normal regular file answers 200. Exercises the full Hono app (auth +
+// the route's EnvFileUnusableError -> 409 mapping).
+describe("/api/apps/:name/env read bound (hard link and 1 MiB)", () => {
+  const ONE_MIB = 1024 * 1024;
+  beforeEach(async () => {
+    await mkdir(BASE, { recursive: true });
+    await rm(resolve(BASE, APP), { recursive: true, force: true });
+    await mkdir(resolve(BASE, APP));
+  });
+  afterEach(async () => {
+    await rm(resolve(BASE, APP), { recursive: true, force: true });
+  });
+
+  it("returns 409 with no content for a hard-linked `.env`", async () => {
+    const secret = "hunter2-never-in-body";
+    await writeFile(resolve(BASE, APP, ".env"), `SECRET_TOKEN=${secret}\n`, "utf8");
+    await link(resolve(BASE, APP, ".env"), resolve(BASE, APP, ".env.hardlink"));
+    const res = await request(`/apps/${APP}/env`);
+    expect(res.status).toBe(409);
+    const body = await res.json() as { error?: string };
+    expect(typeof body.error).toBe("string");
+    const text = JSON.stringify(body);
+    expect(text).not.toContain(secret);
+    expect(text).not.toContain("hunter2");
+  });
+
+  it("returns 409 with no content for a `.env` of 1 MiB plus one byte", async () => {
+    const head = "SECRET_TOKEN=hunter2\n";
+    const body = head + "#".repeat(ONE_MIB - head.length + 1);
+    await writeFile(resolve(BASE, APP, ".env"), body, "utf8");
+    const res = await request(`/apps/${APP}/env`);
+    expect(res.status).toBe(409);
+    const parsed = await res.json() as { error?: string };
+    expect(typeof parsed.error).toBe("string");
+    const text = JSON.stringify(parsed);
+    expect(text).not.toContain("hunter2");
+  });
+
+  it("returns 200 for a normal regular `.env`", async () => {
+    await writeFile(resolve(BASE, APP, ".env"), "A=1\n", "utf8");
+    const res = await request(`/apps/${APP}/env`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ entries: [{ key: "A", value: "1" }] });
   });
 });
