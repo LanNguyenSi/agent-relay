@@ -186,3 +186,30 @@ describe("envSchema PORT rejects anything but plain decimal digits with one mess
     }
   });
 });
+
+// process.env only ever holds strings, but envSchema is exported and also
+// accepts a number: the numeric branch keeps the same range and the same
+// message as the string form.
+describe("envSchema PORT numeric input", () => {
+  function parseNumeric(port: unknown) {
+    return envSchema.safeParse({ AUTH_TOKEN: "test-token", PORT: port });
+  }
+
+  it.each([1, 9000, 65535])("accepts the integer %s", (port) => {
+    const result = parseNumeric(port);
+    expect(result.success).toBe(true);
+    expect(result.data?.PORT).toBe(port);
+  });
+
+  it.each([0, -1, 1.5, 65536, Number.NaN, Number.POSITIVE_INFINITY, null, true])(
+    "refuses %s with the one message",
+    (port) => {
+      const result = parseNumeric(port);
+      expect(result.success).toBe(false);
+      const issues = result.error?.issues ?? [];
+      expect(issues).toHaveLength(1);
+      expect(issues[0]?.path).toEqual(["PORT"]);
+      expect(issues[0]?.message).toBe(PORT_ERROR);
+    },
+  );
+});
