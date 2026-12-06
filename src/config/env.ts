@@ -1,27 +1,38 @@
 import { z } from "zod";
 
-// Exported for tests: pins PORT handling. An empty or whitespace-only PORT
-// is preprocessed to undefined BEFORE the zod 4 default short-circuits, so it
+// Exported for tests: pins PORT handling. An empty or whitespace-only PORT is
+// preprocessed to undefined BEFORE the zod 4 default short-circuits, so it
 // counts as unset and yields 8222 (previously "" coerced to 0 = random port).
 // A non-blank PORT must be plain decimal digits without a leading zero
 // (^[1-9][0-9]*$) and an integer in 1..65535, so the raw $PORT text the
-// container healthcheck probes is exactly the port the relay listens on:
-// padded (" 9000 "), hexadecimal ("0x10"), exponent ("1e3"), decimal point
-// ("80.0"), signed ("+80") or leading-zero ("09000") forms are mapped to NaN
-// and rejected at start-up with the same PORT issue path and NaN message as a
-// non-numeric value; "0", "-1", "1.5" and "Infinity" now take that NaN path
-// too, while any other digit string (for example "65536") still lands on the
-// int/min/max checks with a PORT issue. Non-string input is passed through
-// unchanged. Precedence: a non-blank PORT wins over the default; empty,
-// whitespace-only and absent all take the default.
+// container healthcheck probes is exactly the port the relay listens on.
+// Every non-blank value that does not meet that shape is refused with ONE
+// message that names the accepted form (PORT_ERROR): padded (" 9000 "),
+// hexadecimal ("0x10"), exponent ("1e3"), decimal point ("80.0"), signed
+// ("+80"), leading-zero ("09000"), "0", "-1", "1.5", "Infinity", any out of
+// range digit string ("65536") and any non-numeric value all share it, and the
+// issue path is always ["PORT"]. The message never echoes the value: the relay
+// prints it to stderr before exiting, and the value comes from the environment
+// (the rule is one, so nothing raw from the environment reaches the log). A
+// numeric input is accepted only as an integer in 1..65535; anything else is
+// refused with the same message. Precedence: a non-blank PORT wins over the
+// default; empty, whitespace-only and absent all take the default.
+const PORT_ERROR =
+  "PORT must be plain decimal digits from 1 to 65535, with no sign, no leading zero and no surrounding spaces (an empty value uses 8222)";
+
+function isPlainPort(value: unknown): boolean {
+  if (typeof value === "string") return /^[1-9][0-9]*$/.test(value) && Number(value) <= 65535;
+  if (typeof value === "number") return Number.isInteger(value) && value >= 1 && value <= 65535;
+  return false;
+}
+
 export const envSchema = z.object({
   PORT: z.preprocess(
-    (value) => {
-      if (typeof value !== "string") return value;
-      if (value.trim() === "") return undefined;
-      return /^[1-9][0-9]*$/.test(value) ? value : Number.NaN;
-    },
-    z.coerce.number().int().min(1).max(65535).default(8222),
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z
+      .custom<unknown>(isPlainPort, { error: PORT_ERROR })
+      .transform((value) => (typeof value === "string" ? Number(value) : (value as number)))
+      .default(8222),
   ),
   AUTH_TOKEN: z.string().min(1, "AUTH_TOKEN is required"),
   APPS_DIR: z.string().default("/apps"),
