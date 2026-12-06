@@ -383,6 +383,9 @@ _snapshot() {
 }
 
 @test "auto resolving to port-only over a TLS compose: the real installer refuses before Step 6 writes anything" {
+  # A regressed guard would let the installer go on to Step 6 (ln -s into /apps);
+  # as real root that would touch the host, so the test runs only unprivileged.
+  [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
   # The third way to resolve to port-only: RELAY_MODE=auto with :80 owned by a
   # non-Traefik container and RELAY_DOMAIN unset. This runs install.sh itself
   # (id and docker shims only, no daemon) so the refusal comes from the real
@@ -393,7 +396,7 @@ _snapshot() {
   local relay="${RELAY_TEST_DIR}/relay" bin="${RELAY_TEST_DIR}/bin"
   mkdir -p "$relay" "$bin"
   cp "$COMPOSE" "${relay}/docker-compose.yml"
-  printf '#!/usr/bin/env bash\n[ "$1" = "-u" ] && echo 1000 && exit 0\nexec id "$@"\n' > "${bin}/id"
+  printf '#!/usr/bin/env bash\n[ "$1" = "-u" ] && echo 1000 && exit 0\nexec /usr/bin/id "$@"\n' > "${bin}/id"
   cat > "${bin}/docker" <<'DOCKER_SHIM'
 #!/usr/bin/env bash
 case "$1" in

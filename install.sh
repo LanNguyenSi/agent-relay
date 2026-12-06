@@ -59,8 +59,9 @@
 #                          (traefik.http.routers.relay.tls...) although this
 #                          run would write none, or that binds the plain-HTTP port to a specific address (not
 #                          0.0.0.0 or ::) although this run would bind another one. Without it that re-run stops
-#                          before anything is changed. The bind check is greenfield-only (port-only always
-#                          publishes on RELAY_BIND, so a port-only re-run can only lose the TLS route).
+#                          before anything is changed. The bind check is greenfield-only: port-only always
+#                          publishes on this run's RELAY_BIND and does not compare it with the existing bind,
+#                          so repeat the first install's RELAY_BIND on a port-only re-run.
 #   RELAY_FORCE_RECREATE=1 Remove an existing agent-relay container before `docker compose up` (use after a failed or conflicting earlier install)
 
 set -euo pipefail
@@ -295,8 +296,9 @@ agent_relay_relay_bind() {
 #       (agent_relay_relay_bind) differs from that address. A bare PORT:PORT
 #       line and a 0.0.0.0 or :: line already publish on all interfaces, so
 #       nothing narrower can be lost there. The check is greenfield-only because
-#       port-only publishes exactly ${RELAY_BIND}:${RELAY_PORT}:${RELAY_PORT},
-#       so a port-only re-run cannot lose a narrower bind.
+#       port-only publishes exactly ${RELAY_BIND}:${RELAY_PORT}:${RELAY_PORT}
+#       and is deliberately not compared with the existing bind: a port-only
+#       re-run replaces the bind with this run's RELAY_BIND (documented).
 # RELAY_REWRITE=1 lets the rewrite proceed (with a warning naming the loss). No
 # refusal for another mode (existing-traefik keeps the relay's TLS labels and
 # publishes no host port), no file, a file that is not readable or a file
@@ -720,8 +722,9 @@ agent_relay_probe_https_route() {
 # validated by validate_value, whose '[0-9a-fA-F:.]+' pattern rejects the
 # bracketed form, so a bind-qualified IPv6 literal arrives bare as ::1, never as
 # [::1]) or the 0.0.0.0 fallback. Both loopback forms are matched exactly; any
-# other address (0.0.0.0, ::, 10.0.0.5) is not loopback. Always exits 0 (the
-# answer is the return code), so callers use it in an if.
+# other address (0.0.0.0, ::, 10.0.0.5, and equivalent spellings such as
+# 0:0:0:0:0:0:0:1 or 127.0.0.2) is treated as not loopback. Returns 0 for a
+# loopback bind and 1 otherwise; call it in an if (safe under set -e).
 agent_relay_bind_is_loopback() {
   case "$1" in
     127.0.0.1|::1) return 0 ;;
@@ -1104,7 +1107,7 @@ esac
 # existing-traefik and an unresolved auto are never refused. A resolved
 # port-only re-run writes no TLS labels whatever RELAY_DOMAIN says, so it is
 # refused here when the existing file has a TLS router for the relay (its bind
-# always comes from RELAY_BIND, so the bind check has nothing to compare). In
+# always comes from this run's RELAY_BIND and is not checked). In
 # greenfield the guard also sits above the bootstrap, so a refused re-run leaves
 # the Traefik compose file alone as well.
 if [ "$RELAY_MODE" = "greenfield" ] || [ "$RELAY_MODE" = "port-only" ]; then
