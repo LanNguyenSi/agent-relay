@@ -223,14 +223,207 @@ _guard_split() {
   [[ "$output" == *GUARD_OK* ]]
 }
 
-@test "guard: other modes are never refused" {
+# Was "guard: other modes are never refused". The port-only half of that
+# expectation flipped: a resolved port-only re-run regenerates the compose
+# without any TLS labels, so it is now refused over a compose that has a TLS
+# router (see the port-only block below). The modes that cannot lose anything
+# keep the old expectation, auto and the empty mode included.
+@test "guard: existing-traefik, auto and the empty mode are never refused" {
   _first_install relay.example.com "" self-signed
-  _guard "" "" letsencrypt MODE_FOR=port-only
-  [ "$status" -eq 0 ]
-  [[ "$output" == *GUARD_OK* ]]
   _guard "" "" letsencrypt MODE_FOR=existing-traefik
   [ "$status" -eq 0 ]
   [[ "$output" == *GUARD_OK* ]]
+  _guard "" "" letsencrypt MODE_FOR=auto
+  [ "$status" -eq 0 ]
+  [[ "$output" == *GUARD_OK* ]]
+  _guard "" "" letsencrypt MODE_FOR=
+  [ "$status" -eq 0 ]
+  [[ "$output" == *GUARD_OK* ]]
+}
+
+# ─── port-only: a re-run that would drop TLS is refused ─────────────────────
+#
+# port-only is a mode the guard refuses in now, with the TLS check alone: that
+# writer publishes exactly ${RELAY_BIND}:${RELAY_PORT}:${RELAY_PORT} and emits no
+# router labels, so a re-run over a compose with a TLS router turns an HTTPS
+# relay into a plain HTTP one, and no bind of a previous run can be lost (the
+# bind check stays greenfield-only). The three ways the resolved mode can be
+# port-only (explicit RELAY_MODE, SKIP_TRAEFIK=1, the auto fallback) all reach
+# the same guard; the auto fallback is covered by the real-installer run at the
+# end of this file, which also pins that the refusal happens before any write.
+
+@test "guard: explicit port-only over a TLS compose -> refused, names RELAY_REWRITE=1, file byte-identical" {
+  _first_install relay.example.com "" self-signed
+  grep -q 'traefik.http.routers.relay.tls=true' "$COMPOSE"
+  cp "$COMPOSE" "${RELAY_TEST_DIR}/before"
+  _guard "" "" letsencrypt MODE_FOR=port-only
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"would drop the TLS route for the relay"* ]]
+  [[ "$output" == *"this run (RELAY_MODE=port-only, effective bind 127.0.0.1)"* ]]
+  [[ "$output" == *"the RELAY_DOMAIN and TRAEFIK_EMAIL (or TRAEFIK_CA=self-signed) values of the first install and the RELAY_MODE of the first install"* ]]
+  [[ "$output" == *"RELAY_REWRITE=1"* ]]
+  [[ "$output" == *"Nothing was changed."* ]]
+  [[ "$output" != *"the existing bind"* ]]
+  [[ "$output" != *GUARD_OK* ]]
+  cmp "$COMPOSE" "${RELAY_TEST_DIR}/before"
+}
+
+@test "guard: port-only over an ACME TLS compose (certresolver marker) -> refused" {
+  _first_install relay.example.com admin@example.com letsencrypt
+  grep -q 'traefik.http.routers.relay.tls.certresolver=letsencrypt' "$COMPOSE"
+  cp "$COMPOSE" "${RELAY_TEST_DIR}/before"
+  _guard "" "" letsencrypt MODE_FOR=port-only
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"would drop the TLS route for the relay"* ]]
+  cmp "$COMPOSE" "${RELAY_TEST_DIR}/before"
+}
+
+@test "guard: port-only over a TLS compose + RELAY_REWRITE=1 -> proceeds with the warning and rewrites" {
+  _first_install relay.example.com "" self-signed
+  _guard "" "" letsencrypt MODE_FOR=port-only RELAY_REWRITE=1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"RELAY_REWRITE=1: rewriting"* ]]
+  [[ "$output" == *"the TLS route for the relay"* ]]
+  [[ "$output" == *GUARD_OK* ]]
+  grep -q '      - "127.0.0.1:8222:8222"' "$COMPOSE"
+  ! grep -q 'traefik' "$COMPOSE"
+}
+
+@test "guard: port-only + TLS compose + RELAY_REWRITE=true -> refused (only 1 overrides)" {
+  _first_install relay.example.com "" self-signed
+  _guard "" "" letsencrypt MODE_FOR=port-only RELAY_REWRITE=true
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"would drop the TLS route for the relay"* ]]
+}
+
+@test "guard: port-only over a TLS compose with RELAY_DOMAIN and TRAEFIK_EMAIL set -> refused (port-only writes no labels)" {
+  # The greenfield TLS predicate would pass with these variables; the port-only
+  # writer emits no router labels whatever RELAY_DOMAIN says, so the loss stands.
+  _first_install relay.example.com admin@example.com letsencrypt
+  _guard relay.example.com admin@example.com letsencrypt MODE_FOR=port-only
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"would drop the TLS route for the relay"* ]]
+}
+
+@test "guard: port-only over a TLS compose + RELAY_BIND=0.0.0.0 -> refused (the bind cannot save the route)" {
+  _first_install relay.example.com "" self-signed
+  _guard "" "" letsencrypt MODE_FOR=port-only RELAY_BIND=0.0.0.0
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"would drop the TLS route for the relay"* ]]
+  [[ "$output" == *"effective bind 0.0.0.0"* ]]
+}
+
+@test "guard: SKIP_TRAEFIK=1 over a TLS compose -> refused as port-only, file byte-identical" {
+  # No MODE_FOR here: the back-compat alias is resolved by install.sh itself at
+  # source time, so this asserts the resolved mode as well as the refusal.
+  _first_install relay.example.com "" self-signed
+  cp "$COMPOSE" "${RELAY_TEST_DIR}/before"
+  run env -u RELAY_MODE -u RELAY_BIND -u RELAY_REWRITE SKIP_TRAEFIK=1 bash -c "
+    INSTALL_SH_SOURCE_ONLY=1 . '${INSTALL_SH}'
+    echo \"MODE [\${RELAY_MODE}]\"
+    RELAY_DOMAIN=''
+    TRAEFIK_EMAIL=''
+    TRAEFIK_CA=letsencrypt
+    agent_relay_relay_compose_guard '${RELAY_TEST_DIR}'
+    echo GUARD_OK
+  " 2>&1
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"MODE [port-only]"* ]]
+  [[ "$output" == *"would drop the TLS route for the relay"* ]]
+  [[ "$output" == *"RELAY_REWRITE=1"* ]]
+  [[ "$output" != *GUARD_OK* ]]
+  cmp "$COMPOSE" "${RELAY_TEST_DIR}/before"
+}
+
+@test "guard: port-only over a compose without a TLS router -> not refused" {
+  _first_install "" "" letsencrypt
+  ! grep -q 'traefik.http.routers.relay.tls' "$COMPOSE"
+  _guard "" "" letsencrypt MODE_FOR=port-only
+  [ "$status" -eq 0 ]
+  [[ "$output" == *GUARD_OK* ]]
+}
+
+@test "guard: port-only over a marker-free hand-written compose -> not refused" {
+  printf 'services:\n  relay:\n    image: x\n    ports:\n      - "127.0.0.1:8222:8222"\n' > "$COMPOSE"
+  _guard "" "" letsencrypt MODE_FOR=port-only GUARD_ONLY=1
+  [ "$status" -eq 0 ]
+  [[ "$output" == *GUARD_OK* ]]
+}
+
+@test "guard: port-only + specific existing bind, no TLS router + RELAY_BIND=0.0.0.0 -> not refused (bind check is greenfield-only)" {
+  _first_install "" "" letsencrypt RELAY_BIND=127.0.0.1
+  grep -q '"127.0.0.1:8222:8222"' "$COMPOSE"
+  _guard "" "" letsencrypt MODE_FOR=port-only RELAY_BIND=0.0.0.0
+  [ "$status" -eq 0 ]
+  [[ "$output" == *GUARD_OK* ]]
+  [[ "$output" != *"the existing bind"* ]]
+  grep -q '"0.0.0.0:8222:8222"' "$COMPOSE"
+}
+
+@test "guard: the same bind change in greenfield is still refused (the bind check stayed greenfield-only)" {
+  _first_install "" "" letsencrypt RELAY_BIND=127.0.0.1
+  _guard "" "" letsencrypt MODE_FOR=greenfield RELAY_BIND=0.0.0.0
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"the existing bind 127.0.0.1"* ]]
+}
+
+@test "guard: port-only with no existing compose file -> not refused and the file is written" {
+  [ ! -e "$COMPOSE" ]
+  _guard "" "" letsencrypt MODE_FOR=port-only
+  [ "$status" -eq 0 ]
+  [[ "$output" == *GUARD_OK* ]]
+  [ -f "$COMPOSE" ]
+  grep -q '      - "127.0.0.1:8222:8222"' "$COMPOSE"
+}
+
+# State of <dir> as "checksum bytes path" per regular file, sorted. Comparing
+# before and after proves that the refused run wrote nothing anywhere in it.
+_snapshot() {
+  ( cd "$1" && find . ! -type d | sort | while IFS= read -r f; do cksum "$f"; done )
+}
+
+@test "auto resolving to port-only over a TLS compose: the real installer refuses before Step 6 writes anything" {
+  # A regressed guard would let the installer go on to Step 6 (ln -s into /apps);
+  # as real root that would touch the host, so the test runs only unprivileged.
+  [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
+  # The third way to resolve to port-only: RELAY_MODE=auto with :80 owned by a
+  # non-Traefik container and RELAY_DOMAIN unset. This runs install.sh itself
+  # (id and docker shims only, no daemon) so the refusal comes from the real
+  # call site, and pins that the site sits above every write: RELAY_DIR still
+  # holds exactly the compose of the first install, no .env was created and the
+  # Step 6 mkdir of RELAY_DIR/APPS_DIR never ran.
+  _first_install relay.example.com admin@example.com letsencrypt
+  local relay="${RELAY_TEST_DIR}/relay" bin="${RELAY_TEST_DIR}/bin"
+  mkdir -p "$relay" "$bin"
+  cp "$COMPOSE" "${relay}/docker-compose.yml"
+  printf '#!/usr/bin/env bash\n[ "$1" = "-u" ] && echo 1000 && exit 0\nexec /usr/bin/id "$@"\n' > "${bin}/id"
+  cat > "${bin}/docker" <<'DOCKER_SHIM'
+#!/usr/bin/env bash
+case "$1" in
+  --version) echo "Docker version 24.0.0, build abc123"; exit 0 ;;
+  compose)   echo "Docker Compose version v2.20.0"; exit 0 ;;
+  info)      exit 0 ;;
+  # :80 is owned by a non-Traefik container, and its image is not Traefik's.
+  ps)        printf 'nginx\t0.0.0.0:80->80/tcp\n'; exit 0 ;;
+  inspect)   echo "nginx:latest"; exit 0 ;;
+  *)         exit 0 ;;
+esac
+DOCKER_SHIM
+  chmod +x "${bin}/id" "${bin}/docker"
+  _snapshot "$relay" > "${RELAY_TEST_DIR}/state-before"
+  run env -u RELAY_MODE -u RELAY_BIND -u RELAY_REWRITE -u RELAY_DOMAIN \
+    PATH="${bin}:${PATH}" HOME="${RELAY_TEST_DIR}/home" \
+    RELAY_DIR="$relay" APPS_DIR="${RELAY_TEST_DIR}/apps" RELAY_MODE=auto \
+    bash "$INSTALL_SH" 2>&1
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"RELAY_DOMAIN unset → mode=port-only"* ]]
+  [[ "$output" == *"would drop the TLS route for the relay"* ]]
+  [[ "$output" == *"this run (RELAY_MODE=port-only, effective bind 127.0.0.1)"* ]]
+  [[ "$output" == *"RELAY_REWRITE=1"* ]]
+  _snapshot "$relay" > "${RELAY_TEST_DIR}/state-after"
+  cmp "${RELAY_TEST_DIR}/state-before" "${RELAY_TEST_DIR}/state-after"
+  [ ! -e "${relay}/.env" ]
+  [ ! -e "${RELAY_TEST_DIR}/apps" ]
 }
 
 # ─── amended bind rule: any specific address is protected ────────────────────
@@ -588,6 +781,10 @@ _hint() {
 #                                    comment; no blank after the dash (still read, the
 #                                    safe side); no dash at all (not a list item, not
 #                                    read); several port lines in one file
+# published port width               8 (one digit, in rows "F port 8 ..." and
+#                                    "M ... @8"); 80 and 18222 next to the default
+#                                    8222 (a port_re that needs two digits or more
+#                                    dies on the one-digit rows)
 # this run's effective bind          absent (no route: 0.0.0.0; TLS route: 127.0.0.1);
 #                                    empty (counts as absent); explicit same address;
 #                                    explicit different address; explicit :: and
@@ -595,8 +792,9 @@ _hint() {
 #                                    (both directions, via FD00::A/fd00::a and
 #                                    ABCD:EF::1/abcd:ef::1 as existing address)
 # RELAY_REWRITE                      unset; 1; true; empty; 0; yes; 11
-# RELAY_MODE                         greenfield; port-only; existing-traefik; auto;
-#                                    empty
+# RELAY_MODE                         greenfield; port-only (refused on the TLS
+#                                    marker alone, never on a bind); existing-
+#                                    traefik; auto; empty
 # file state                         missing; empty; comment-only; directory;
 #                                    unreadable; hand-written without markers
 #
@@ -897,6 +1095,10 @@ F cmt 0.0.0.0, bind absent|none|0.0.0.0|cmt|-|-|letsencrypt|-|-|greenfield|ok|
 F nosp 127.0.0.1, bind absent|none|127.0.0.1|nosp|-|-|letsencrypt|-|-|greenfield|refuse|+the existing bind 127.0.0.1 of the plain-HTTP port
 F nodash 127.0.0.1, bind absent (not a list item, not read)|none|127.0.0.1|nodash|-|-|letsencrypt|-|-|greenfield|ok
 F port 80 127.0.0.1@80, bind absent|none|127.0.0.1@80|dq|-|-|letsencrypt|-|-|greenfield|refuse|+the existing bind 127.0.0.1 of the plain-HTTP port;;+publish it on 0.0.0.0;;+Re-run with RELAY_BIND=127.0.0.1
+F port 8 127.0.0.1@8, bind absent (one-digit published port)|none|127.0.0.1@8|dq|-|-|letsencrypt|-|-|greenfield|refuse|+the existing bind 127.0.0.1 of the plain-HTTP port;;+publish it on 0.0.0.0;;+Re-run with RELAY_BIND=127.0.0.1
+F port 8 127.0.0.1@8, same bind|none|127.0.0.1@8|dq|-|-|letsencrypt|127.0.0.1|-|greenfield|ok|
+F port 8 10.0.0.5@8, TLS route default bind|none|10.0.0.5@8|dq|relay.example.com|admin@example.com|letsencrypt|-|-|greenfield|refuse|+the existing bind 10.0.0.5;;+publish it on 127.0.0.1
+F port 8 ::1@8, bind absent|none|::1@8|dq|-|-|letsencrypt|-|-|greenfield|refuse|+the existing bind ::1 of the plain-HTTP port
 F port 80 127.0.0.1@80, same bind|none|127.0.0.1@80|dq|-|-|letsencrypt|127.0.0.1|-|greenfield|ok
 F port 18222 127.0.0.1@18222, bind absent|none|127.0.0.1@18222|dq|-|-|letsencrypt|-|-|greenfield|refuse|+the existing bind 127.0.0.1 of the plain-HTTP port;;+publish it on 0.0.0.0;;+Re-run with RELAY_BIND=127.0.0.1
 F port 18222 127.0.0.1@18222, same bind|none|127.0.0.1@18222|dq|-|-|letsencrypt|127.0.0.1|-|greenfield|ok
@@ -938,7 +1140,19 @@ W TLS loss only, RELAY_REWRITE=11|tls|bare|dq|-|-|letsencrypt|-|11|greenfield|re
 W bind loss only, RELAY_REWRITE=11|none|127.0.0.1|dq|-|-|letsencrypt|-|11|greenfield|refuse|+the existing bind 127.0.0.1 of the plain-HTTP port;;+publish it on 0.0.0.0;;+Re-run with RELAY_BIND=127.0.0.1, or with the RELAY_MODE of the first install if it was not greenfield;;-values of the first install;;-the TLS route;;+RELAY_REWRITE=1
 W no loss, RELAY_REWRITE=1 prints no warning|none|bare|dq|-|-|letsencrypt|-|1|greenfield|ok|-rewriting
 W no loss, RELAY_REWRITE=true|none|bare|dq|-|-|letsencrypt|-|true|greenfield|ok|-rewriting
-M mode 'port-only' with both losses|tls|127.0.0.1|dq|-|-|letsencrypt|-|-|port-only|ok|
+M mode 'port-only' with both losses (TLS only: the bind check is greenfield-only)|tls|127.0.0.1|dq|-|-|letsencrypt|-|-|port-only|refuse|+the TLS route for the relay;;-the existing bind;;+values of the first install and the RELAY_MODE of the first install;;-if it was not greenfield;;+this run (RELAY_MODE=port-only, effective bind 127.0.0.1);;+RELAY_REWRITE=1
+M mode 'port-only' certresolver marker|cert|bare|dq|-|-|letsencrypt|-|-|port-only|refuse|+the TLS route for the relay;;-the existing bind;;+values of the first install and the RELAY_MODE of the first install;;+RELAY_REWRITE=1
+M mode 'port-only' TLS loss, domain+email set (the writer emits no labels)|tls|bare|dq|relay.example.com|admin@example.com|letsencrypt|-|-|port-only|refuse|+the TLS route for the relay;;-the existing bind
+M mode 'port-only' TLS loss, explicit bind 0.0.0.0|tls|bare|dq|-|-|letsencrypt|0.0.0.0|-|port-only|refuse|+the TLS route for the relay;;+this run (RELAY_MODE=port-only, effective bind 0.0.0.0)
+M mode 'port-only' TLS loss, RELAY_REWRITE=1|tls|127.0.0.1|dq|-|-|letsencrypt|-|1|port-only|ok|+RELAY_REWRITE=1: rewriting;;+the TLS route for the relay;;-the existing bind
+M mode 'port-only' TLS loss, RELAY_REWRITE=true|tls|bare|dq|-|-|letsencrypt|-|true|port-only|refuse|+the TLS route for the relay;;+RELAY_REWRITE=1
+M mode 'port-only' no marker, bind absent (bind check skipped)|none|127.0.0.1|dq|-|-|letsencrypt|-|-|port-only|ok|
+M mode 'port-only' no marker, existing 127.0.0.1 + RELAY_BIND=0.0.0.0 (bind check skipped)|none|127.0.0.1|dq|-|-|letsencrypt|0.0.0.0|-|port-only|ok|
+M mode 'port-only' no marker, existing 10.0.0.5 + RELAY_BIND=127.0.0.1 (bind check skipped)|none|10.0.0.5|dq|-|-|letsencrypt|127.0.0.1|-|port-only|ok|
+M mode 'port-only' commented-out marker|commented|bare|dq|-|-|letsencrypt|-|-|port-only|ok|
+M mode 'port-only' tls=false|tlsfalse|bare|dq|-|-|letsencrypt|-|-|port-only|ok|
+M mode 'port-only' missing file|none|@missing|dq|-|-|letsencrypt|-|-|port-only|ok|
+M mode 'port-only' unreadable file|none|@unreadable|dq|-|-|letsencrypt|-|-|port-only|ok|-Permission denied
 M mode 'existing-traefik' with both losses|tls|127.0.0.1|dq|-|-|letsencrypt|-|-|existing-traefik|ok|
 M mode 'auto' with both losses|tls|127.0.0.1|dq|-|-|letsencrypt|-|-|auto|ok|
 M mode '' with both losses|tls|127.0.0.1|dq|-|-|letsencrypt|-|-|EMPTY|ok|
@@ -953,7 +1167,10 @@ GUARD_TABLE
 # ─── UFW hint decision table ────────────────────────────────────────────────
 #
 # Dimension: mode (greenfield, port-only, existing-traefik, auto, empty) x bind
-# (127.0.0.1, 0.0.0.0, 10.0.0.5, ::) x missing ports (one, two). Row format:
+# (127.0.0.1, ::1, 0.0.0.0, 10.0.0.5, ::, [::1]) x missing ports (one, two).
+# 127.0.0.1 and ::1 are the two loopback binds (no RELAY_BIND advice), [::1] is
+# not a loopback bind here (validate_value rejects brackets in RELAY_BIND, so
+# the installer never produces it). Row format:
 #   id | mode | bind | port | missing | texts      (texts as above, on stderr)
 # The hint writes only to stderr; stdout stays empty.
 
@@ -999,6 +1216,11 @@ greenfield 0.0.0.0 TLS ports and plain|greenfield|0.0.0.0|8222|80/tcp 443/tcp|$H
 port-only 0.0.0.0|port-only|0.0.0.0|8222|8222/tcp|$HC;;$PLAIN;;+The plain-HTTP port 8222/tcp is published on 0.0.0.0
 port-only 10.0.0.5|port-only|10.0.0.5|9000|9000/tcp|$HC;;$PLAIN;;+is published on 10.0.0.5
 port-only 127.0.0.1|port-only|127.0.0.1|8222|8222/tcp|$HC;;$NOPLAIN
+port-only ::1 IPv6 loopback|port-only|::1|8222|8222/tcp|$HC;;$NOPLAIN
+port-only :: all IPv6 interfaces|port-only|::|8222|8222/tcp|$HC;;$PLAIN;;+The plain-HTTP port 8222/tcp is published on ::
+port-only [::1] bracketed form is not a loopback bind|port-only|[::1]|8222|8222/tcp|$HC;;$PLAIN;;+The plain-HTTP port 8222/tcp is published on [::1]
+greenfield ::1 no route (bind check greenfield, hint loopback)|greenfield|::1|8222|8222/tcp|$HC;;$NOPLAIN
+greenfield ::1 TLS ports|greenfield|::1|8222|80/tcp 443/tcp|$HC;;$NOPLAIN;;+sudo ufw allow 80/tcp; sudo ufw allow 443/tcp;
 existing-traefik 0.0.0.0|existing-traefik|0.0.0.0|8222|80/tcp 443/tcp|$HC;;$NOPLAIN;;+sudo ufw allow 80/tcp; sudo ufw allow 443/tcp;
 existing-traefik 127.0.0.1|existing-traefik|127.0.0.1|8222|80/tcp|$HC;;$NOPLAIN;;+sudo ufw allow 80/tcp;
 auto (unresolved) 0.0.0.0|auto|0.0.0.0|8222|8222/tcp|$HC;;$NOPLAIN
@@ -1027,11 +1249,35 @@ _pin_below_guard() {
   [ "$guard" -lt "$boot" ]
 }
 
+@test "install.sh Step 5 guards port-only as well, and always before the Step 6 write" {
+  # One call site covers both modes whose writer rewrites the relay compose, and
+  # it sits above the first write of the installer body (the Step 6 mkdir), so a
+  # refused port-only re-run cannot have written anything yet.
+  local guard_line mkdir_line
+  _pin_below_guard 'if [ "$RELAY_MODE" = "greenfield" ] || [ "$RELAY_MODE" = "port-only" ]; then'
+  guard_line="$(grep -nxF '  agent_relay_relay_compose_guard "$RELAY_DIR"' "$INSTALL_SH" | head -1 | cut -d: -f1)"
+  mkdir_line="$(grep -nxF 'mkdir -p "$RELAY_DIR" "$APPS_DIR"' "$INSTALL_SH" | head -1 | cut -d: -f1)"
+  [ -n "$guard_line" ]
+  [ -n "$mkdir_line" ]
+  [ "$guard_line" -lt "$mkdir_line" ]
+}
+
 @test "install.sh UFW block calls agent_relay_ufw_hint once, below the guard" {
   _pin_below_guard '      agent_relay_ufw_hint "$RELAY_MODE" "$(agent_relay_relay_bind)" "$RELAY_PORT" "${missing% }"'
 }
 
 @test "install.sh header documents RELAY_REWRITE" {
   run grep -c '^#   RELAY_REWRITE=1 ' "$INSTALL_SH"
+  [ "$output" = "1" ]
+}
+
+@test "install.sh header documents the port-only refusal, the greenfield-only bind check and the IPv6 loopback hint" {
+  run grep -c '^#   port-only  ' "$INSTALL_SH"
+  [ "$output" = "1" ]
+  run grep -c 'refused (it would turn the HTTPS relay into plain HTTP) unless RELAY_REWRITE=1' "$INSTALL_SH"
+  [ "$output" = "1" ]
+  run grep -c 'The bind check is greenfield-only' "$INSTALL_SH"
+  [ "$output" = "1" ]
+  run grep -c 'firewall hint treats 127.0.0.1 and ::1 as loopback' "$INSTALL_SH"
   [ "$output" = "1" ]
 }

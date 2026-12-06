@@ -14,7 +14,9 @@
 #   auto              Detect what's on :80 and pick greenfield / existing-traefik / port-only
 #   greenfield        Create Traefik + traefik-public network, LE for RELAY_DOMAIN (default prior behaviour)
 #   existing-traefik  Do NOT touch Traefik; join relay to an existing Traefik via TRAEFIK_NETWORK + TRAEFIK_CERTRESOLVER
-#   port-only         No Traefik, no TLS; relay publishes to RELAY_BIND:RELAY_PORT directly
+#   port-only         No Traefik, no TLS; relay publishes to RELAY_BIND:RELAY_PORT directly.
+#                     A re-run over a compose file that has a TLS router for the relay is
+#                     refused (it would turn the HTTPS relay into plain HTTP) unless RELAY_REWRITE=1.
 #
 # Env-var surface:
 #   RELAY_DOMAIN           FQDN for TLS routing (required in existing-traefik; optional in greenfield:
@@ -46,15 +48,20 @@
 #                          when set explicitly; unset, the port binds 127.0.0.1 if a TLS route
 #                          exists (RELAY_DOMAIN plus TRAEFIK_EMAIL or TRAEFIK_CA=self-signed) and
 #                          all interfaces otherwise (no other way in). An empty value counts as unset.
+#                          The Step 7 firewall hint treats 127.0.0.1 and ::1 as loopback: a relay bound
+#                          to either gets no firewall port and no RELAY_BIND advice.
 #   SKIP_TRAEFIK=1         Back-compat alias for RELAY_MODE=port-only
 #   TRAEFIK_REWRITE=1      Greenfield re-run: let the installer rewrite an existing /opt/traefik/docker-compose.yml
 #                          that has an ACME resolver even though this run would write none (TRAEFIK_EMAIL empty
 #                          or TRAEFIK_CA=self-signed). Without it that re-run stops before changing the Traefik compose file.
-#   RELAY_REWRITE=1        Greenfield re-run: let the installer rewrite an existing <RELAY_DIR>/docker-compose.yml
-#                          that has a TLS route for the relay (traefik.http.routers.relay.tls...) although this
+#   RELAY_REWRITE=1        Greenfield or port-only re-run: let the installer rewrite an existing
+#                          <RELAY_DIR>/docker-compose.yml that has a TLS route for the relay
+#                          (traefik.http.routers.relay.tls...) although this
 #                          run would write none, or that binds the plain-HTTP port to a specific address (not
 #                          0.0.0.0 or ::) although this run would bind another one. Without it that re-run stops
-#                          before anything is changed.
+#                          before anything is changed. The bind check is greenfield-only: port-only always
+#                          publishes on this run's RELAY_BIND and does not compare it with the existing bind,
+#                          so repeat the first install's RELAY_BIND on a port-only re-run.
 #   RELAY_FORCE_RECREATE=1 Remove an existing agent-relay container before `docker compose up` (use after a failed or conflicting earlier install)
 
 set -euo pipefail
@@ -266,43 +273,54 @@ agent_relay_relay_bind() {
   fi
 }
 
-# Refuse a greenfield re-run that would silently downgrade an existing relay
-# compose file written by an earlier run: <relay_dir>/docker-compose.yml is
-# rewritten unconditionally, and the file is generated from the variables of the
-# run, so a bare re-run (no RELAY_DOMAIN, TRAEFIK_EMAIL, TRAEFIK_CA, RELAY_BIND)
-# drops the TLS labels and can change the bind of the plain-HTTP port, for
-# example from 127.0.0.1 to all interfaces. Two losses are detected, both by
-# line-level matching of the `- key=value` label and `- "addr:port:port"` port
-# forms the installer writes (comment lines are ignored; a hand-edited file in
-# another YAML form, such as a label map or an environment-variable port, is
-# not recognised):
+# Refuse a re-run that would silently downgrade an existing relay compose file
+# written by an earlier run: in greenfield and in port-only the file
+# <relay_dir>/docker-compose.yml is rewritten unconditionally, and the file is
+# generated from the variables of the run, so a bare re-run (no RELAY_DOMAIN,
+# TRAEFIK_EMAIL, TRAEFIK_CA, RELAY_BIND) drops the TLS labels and, in greenfield,
+# can change the bind of the plain-HTTP port, for example from 127.0.0.1 to all
+# interfaces. Two losses are detected, both by line-level matching of the
+# `- key=value` label and `- "addr:port:port"` port forms the installer writes
+# (comment lines are ignored; a hand-edited file in another YAML form, such as a
+# label map or an environment-variable port, is not recognised):
 #   (a) the file has a TLS router for the relay (traefik.http.routers.relay.tls=true
 #       or traefik.http.routers.relay.tls.certresolver=) and this run writes no
-#       TLS route (agent_relay_greenfield_tls_route fails);
-#   (b) the file has a bind-qualified port line (quoted, single-quoted or
-#       unquoted; IPv4, plain or bracketed IPv6) whose address is neither
-#       0.0.0.0 nor :: and the effective bind of this run
+#       TLS route. In greenfield that is agent_relay_greenfield_tls_route failing;
+#       in port-only it is always true, because that writer emits no router
+#       labels whatever RELAY_DOMAIN says (Step 4 only warns about the ignored
+#       domain), so a port-only re-run over a TLS compose would turn an HTTPS
+#       relay into a plain HTTP one.
+#   (b) greenfield only: the file has a bind-qualified port line (quoted,
+#       single-quoted or unquoted; IPv4, plain or bracketed IPv6) whose address
+#       is neither 0.0.0.0 nor :: and the effective bind of this run
 #       (agent_relay_relay_bind) differs from that address. A bare PORT:PORT
 #       line and a 0.0.0.0 or :: line already publish on all interfaces, so
-#       nothing narrower can be lost there.
+#       nothing narrower can be lost there. The check is greenfield-only because
+#       port-only publishes exactly ${RELAY_BIND}:${RELAY_PORT}:${RELAY_PORT}
+#       and is deliberately not compared with the existing bind: a port-only
+#       re-run replaces the bind with this run's RELAY_BIND (documented).
 # RELAY_REWRITE=1 lets the rewrite proceed (with a warning naming the loss). No
-# refusal for another mode, no file, a file that is not readable or a file
+# refusal for another mode (existing-traefik keeps the relay's TLS labels and
+# publishes no host port), no file, a file that is not readable or a file
 # without either marker. Writes nothing; err exits before any file or network
 # is changed. Uses globals: RELAY_MODE, RELAY_DOMAIN, TRAEFIK_EMAIL, TRAEFIK_CA,
 # RELAY_BIND, RELAY_BIND_SET, RELAY_REWRITE.
 agent_relay_relay_compose_guard() {
   local relay_dir="$1"
   local compose_file="${relay_dir}/docker-compose.yml"
-  local content bind line addr addr_lc bind_lc lost="" advice=""
+  local content bind line addr addr_lc bind_lc lost="" advice="" run_desc="" rerun_advice=""
   local port_re='^[[:space:]]*-[[:space:]]*["'"'"']?([][0-9a-fA-F:.]+):[0-9]+:[0-9]+'
 
-  [ "$RELAY_MODE" = "greenfield" ] || return 0
+  case "$RELAY_MODE" in
+    greenfield|port-only) ;;
+    *) return 0 ;;
+  esac
   [ -f "$compose_file" ] && [ -r "$compose_file" ] || return 0
   # Comment lines out first so a commented-out label or port never counts.
   # grep exits 1 for an empty or comment-only file; that is not an error here.
   content="$(grep -v '^[[:space:]]*#' "$compose_file" || true)"
 
-  if ! agent_relay_greenfield_tls_route \
+  if { [ "$RELAY_MODE" = "port-only" ] || ! agent_relay_greenfield_tls_route; } \
     && grep -Eq 'traefik\.http\.routers\.relay\.tls(=true|\.certresolver=)' <<<"$content"; then
     lost="the TLS route for the relay (HTTPS on its domain)"
     advice="the RELAY_DOMAIN and TRAEFIK_EMAIL (or TRAEFIK_CA=self-signed) values of the first install"
@@ -310,18 +328,20 @@ agent_relay_relay_compose_guard() {
   bind="$(agent_relay_relay_bind)"
   bind_lc="$(printf '%s' "$bind" | tr 'A-F' 'a-f')"
   addr=""
-  while IFS= read -r line; do
-    if [[ "$line" =~ $port_re ]]; then
-      addr="${BASH_REMATCH[1]}"
-      addr="${addr#[}"
-      addr="${addr%]}"
-      addr_lc="$(printf '%s' "$addr" | tr 'A-F' 'a-f')"
-      if [ "$addr" != "0.0.0.0" ] && [ "$addr" != "::" ] && [ "$addr_lc" != "$bind_lc" ]; then
-        break
+  if [ "$RELAY_MODE" = "greenfield" ]; then
+    while IFS= read -r line; do
+      if [[ "$line" =~ $port_re ]]; then
+        addr="${BASH_REMATCH[1]}"
+        addr="${addr#[}"
+        addr="${addr%]}"
+        addr_lc="$(printf '%s' "$addr" | tr 'A-F' 'a-f')"
+        if [ "$addr" != "0.0.0.0" ] && [ "$addr" != "::" ] && [ "$addr_lc" != "$bind_lc" ]; then
+          break
+        fi
       fi
-    fi
-    addr=""
-  done <<<"$content"
+      addr=""
+    done <<<"$content"
+  fi
   if [ -n "$addr" ]; then
     lost="${lost:+${lost} and }the existing bind ${addr} of the plain-HTTP port (this run would publish it on ${bind})"
     advice="${advice:+${advice} and }RELAY_BIND=${addr}"
@@ -332,7 +352,14 @@ agent_relay_relay_compose_guard() {
     warn "RELAY_REWRITE=1: rewriting ${compose_file} although this run drops ${lost}."
     return 0
   fi
-  err "${compose_file} exists and this run (RELAY_DOMAIN='${RELAY_DOMAIN}', TRAEFIK_EMAIL='${TRAEFIK_EMAIL}', TRAEFIK_CA='${TRAEFIK_CA}', effective bind ${bind}) would drop ${lost}. Re-run with ${advice}, or with the RELAY_MODE of the first install if it was not greenfield, or set RELAY_REWRITE=1 to rewrite it anyway. Nothing was changed."
+  if [ "$RELAY_MODE" = "greenfield" ]; then
+    run_desc="this run (RELAY_DOMAIN='${RELAY_DOMAIN}', TRAEFIK_EMAIL='${TRAEFIK_EMAIL}', TRAEFIK_CA='${TRAEFIK_CA}', effective bind ${bind})"
+    rerun_advice="Re-run with ${advice}, or with the RELAY_MODE of the first install if it was not greenfield, or set RELAY_REWRITE=1 to rewrite it anyway."
+  else
+    run_desc="this run (RELAY_MODE=port-only, effective bind ${bind})"
+    rerun_advice="Re-run with ${advice} and the RELAY_MODE of the first install, or set RELAY_REWRITE=1 to rewrite it anyway."
+  fi
+  err "${compose_file} exists and ${run_desc} would drop ${lost}. ${rerun_advice} Nothing was changed."
 }
 
 # Bring the greenfield Traefik to the state the installer describes.
@@ -688,6 +715,23 @@ agent_relay_probe_https_route() {
   return 0
 }
 
+# Is <bind> a loopback host bind, i.e. one that only the host itself can reach,
+# so the firewall has nothing to open and no RELAY_BIND advice is needed?
+# Loopback addresses are 127.0.0.1 (IPv4) and ::1 (IPv6). The effective bind
+# reaching here is the value agent_relay_relay_bind returns: RELAY_BIND (already
+# validated by validate_value, whose '[0-9a-fA-F:.]+' pattern rejects the
+# bracketed form, so a bind-qualified IPv6 literal arrives bare as ::1, never as
+# [::1]) or the 0.0.0.0 fallback. Both loopback forms are matched exactly; any
+# other address (0.0.0.0, ::, 10.0.0.5, and equivalent spellings such as
+# 0:0:0:0:0:0:0:1 or 127.0.0.2) is treated as not loopback. Returns 0 for a
+# loopback bind and 1 otherwise; call it in an if (safe under set -e).
+agent_relay_bind_is_loopback() {
+  case "$1" in
+    127.0.0.1|::1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Space-separated list of host firewall ports (ufw form, e.g. "80/tcp 443/tcp")
 # that must be open for the relay to be reachable, given:
 #   $1 mode         greenfield | existing-traefik | port-only
@@ -698,7 +742,7 @@ agent_relay_probe_https_route() {
 #   $4 port         RELAY_PORT
 # Rules: a TLS route (greenfield with route, or existing-traefik, whose existing
 # proxy fronts the relay) needs 80/443; a plain-HTTP bind that is not loopback
-# needs RELAY_PORT; a loopback-only relay (no route, bind 127.0.0.1) needs
+# needs RELAY_PORT; a loopback-only relay (no route, bind 127.0.0.1 or ::1) needs
 # nothing. Empty output means there is nothing to open, so the caller skips the
 # UFW hint. Always exits 0 (callers capture it in a command substitution under
 # set -e). Defined above the source-only guard so tests can exercise it directly.
@@ -708,7 +752,7 @@ agent_relay_ufw_ports() {
     greenfield)
       if [ "$tls_route" = "1" ]; then
         printf '80/tcp 443/tcp'
-      elif [ "$bind" != "127.0.0.1" ]; then
+      elif ! agent_relay_bind_is_loopback "$bind"; then
         printf '%s/tcp' "$port"
       fi
       ;;
@@ -716,7 +760,7 @@ agent_relay_ufw_ports() {
       printf '80/tcp 443/tcp'
       ;;
     port-only)
-      if [ "$bind" != "127.0.0.1" ]; then
+      if ! agent_relay_bind_is_loopback "$bind"; then
         printf '%s/tcp' "$port"
       fi
       ;;
@@ -730,8 +774,9 @@ agent_relay_ufw_ports() {
 # packets are NAT-forwarded in the FORWARD path and never reach UFW's INPUT
 # rules, so a missing `ufw allow` does not close them and `ufw allow` does not
 # open or restrict them. The text therefore leads with that, names the ways to
-# restrict the plain port when it is published on a non-loopback bind (RELAY_BIND
-# and the DOCKER-USER chain), and offers `ufw allow` only for the cases where
+# restrict the plain port when it is published on a non-loopback bind (loopback
+# being 127.0.0.1 or ::1, see agent_relay_bind_is_loopback; the ways are
+# RELAY_BIND and the DOCKER-USER chain), and offers `ufw allow` only for the cases where
 # UFW does gate the ports (Docker iptables integration off, rootless Docker,
 # host networking). Prints to stderr through warn; always exits 0.
 #   $1 mode     resolved RELAY_MODE
@@ -746,7 +791,7 @@ agent_relay_ufw_hint() {
   warn "Docker publishes them through its own iptables rules, which bypass UFW's INPUT rules: with Docker's default settings they are reachable from the network whether or not UFW allows them, and UFW rules do not restrict them."
   case "$mode" in
     greenfield|port-only)
-      if [ "$bind" != "127.0.0.1" ]; then
+      if ! agent_relay_bind_is_loopback "$bind"; then
         warn "The plain-HTTP port ${port}/tcp is published on ${bind}. To restrict it, re-run with RELAY_BIND=127.0.0.1 (use the HTTPS route or a local reverse proxy as the way in), or add rules to Docker's DOCKER-USER iptables chain (they see the container port after NAT; see Docker's packet filtering and firewalls documentation)."
       fi
       ;;
@@ -1055,10 +1100,22 @@ case "$RELAY_MODE" in
     ;;
 esac
 
-# ── Step 5: Traefik bootstrap (greenfield only) ────────────────────────────
-if [ "$RELAY_MODE" = "greenfield" ]; then
+# ── Step 5: pre-write guards, then Traefik bootstrap (greenfield only) ──────
+# Both guards run before Step 6 writes anything, in the modes whose compose
+# writer rewrites <RELAY_DIR>/docker-compose.yml from this run's variables
+# (greenfield and port-only); each guard self-gates on the mode again, so
+# existing-traefik and an unresolved auto are never refused. A resolved
+# port-only re-run writes no TLS labels whatever RELAY_DOMAIN says, so it is
+# refused here when the existing file has a TLS router for the relay (its bind
+# always comes from this run's RELAY_BIND and is not checked). In
+# greenfield the guard also sits above the bootstrap, so a refused re-run leaves
+# the Traefik compose file alone as well.
+if [ "$RELAY_MODE" = "greenfield" ] || [ "$RELAY_MODE" = "port-only" ]; then
   agent_relay_check_greenfield_compat
   agent_relay_relay_compose_guard "$RELAY_DIR"
+fi
+
+if [ "$RELAY_MODE" = "greenfield" ]; then
   agent_relay_bootstrap_traefik "/opt/traefik"
 fi
 
