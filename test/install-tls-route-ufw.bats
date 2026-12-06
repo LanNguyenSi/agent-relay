@@ -279,6 +279,128 @@ _bind_line() {
   [ "$output" = "9000/tcp" ]
 }
 
+# ─── loopback binds: the UFW list treats 127.0.0.1 and ::1 alike ─────────────
+#
+# The IPv6 loopback ::1 is exactly as unreachable from the network as 127.0.0.1,
+# so a relay bound to it gets no firewall port. RELAY_BIND=::1 is a value the
+# installer really produces (validate_value allows the bare IPv6 form), which
+# the first row below grounds in the compose port line before the port list is
+# asserted. Every other address stays non-loopback, [::1] included: the
+# bracketed form cannot reach these functions from the installer (its
+# '[0-9a-fA-F:.]+' pattern for RELAY_BIND rejects brackets), so it is pinned as
+# not loopback rather than given a rule of its own.
+
+@test "bind: port-only RELAY_BIND=::1 -> effective bind ::1, qualified port line (the form the UFW list sees)" {
+  _bind_line port-only "" "" letsencrypt RELAY_BIND=::1
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "BIND ::1" ]
+  [ "${lines[1]}" = 'LINE       - "::1:8222:8222"' ]
+}
+
+@test "ufw: port-only bind ::1 -> empty (IPv6 loopback only, nothing to open)" {
+  _ufw port-only 0 ::1 8222
+  [ "$status" -eq 0 ]
+  [ "$output" = "" ]
+}
+
+@test "ufw: greenfield no route, bind ::1 -> empty (IPv6 loopback only, nothing to open)" {
+  _ufw greenfield 0 ::1 8222
+  [ "$status" -eq 0 ]
+  [ "$output" = "" ]
+}
+
+@test "ufw: port-only bind [::1] -> 8222/tcp (bracketed form is not a loopback bind here)" {
+  _ufw port-only 0 '[::1]' 8222
+  [ "$status" -eq 0 ]
+  [ "$output" = "8222/tcp" ]
+}
+
+@test "ufw: port-only bind :: -> 8222/tcp (:: is all IPv6 interfaces, not loopback)" {
+  _ufw port-only 0 :: 8222
+  [ "$status" -eq 0 ]
+  [ "$output" = "8222/tcp" ]
+}
+
+@test "ufw: greenfield no route, bind :: -> 8222/tcp" {
+  _ufw greenfield 0 :: 8222
+  [ "$status" -eq 0 ]
+  [ "$output" = "8222/tcp" ]
+}
+
+@test "ufw: port-only bind 10.0.0.5 port 9000 -> 9000/tcp (a private address is not loopback)" {
+  _ufw port-only 0 10.0.0.5 9000
+  [ "$status" -eq 0 ]
+  [ "$output" = "9000/tcp" ]
+}
+
+@test "ufw: greenfield with TLS route and bind ::1 -> 80/tcp 443/tcp (the route wins over the bind)" {
+  _ufw greenfield 1 ::1 8222
+  [ "$status" -eq 0 ]
+  [ "$output" = "80/tcp 443/tcp" ]
+}
+
+@test "ufw: existing-traefik with bind ::1 -> 80/tcp 443/tcp (the existing proxy fronts the relay)" {
+  _ufw existing-traefik 0 ::1 8222
+  [ "$status" -eq 0 ]
+  [ "$output" = "80/tcp 443/tcp" ]
+}
+
+# _loopback_answer <bind>: YES / NO from agent_relay_bind_is_loopback.
+_loopback_answer() {
+  run env B="$1" bash -c "
+    INSTALL_SH_SOURCE_ONLY=1 . '${INSTALL_SH}'
+    if agent_relay_bind_is_loopback \"\$B\"; then echo YES; else echo NO; fi
+  " 2>&1
+}
+
+@test "loopback: 127.0.0.1 (the default bind) is loopback" {
+  _loopback_answer 127.0.0.1
+  [ "$status" -eq 0 ]
+  [ "$output" = "YES" ]
+}
+
+@test "loopback: ::1 is loopback" {
+  _loopback_answer ::1
+  [ "$status" -eq 0 ]
+  [ "$output" = "YES" ]
+}
+
+@test "loopback: [::1] is not a loopback bind (the installer cannot receive that form as RELAY_BIND)" {
+  _loopback_answer '[::1]'
+  [ "$status" -eq 0 ]
+  [ "$output" = "NO" ]
+}
+
+@test "loopback: 0.0.0.0 is not loopback" {
+  _loopback_answer 0.0.0.0
+  [ "$status" -eq 0 ]
+  [ "$output" = "NO" ]
+}
+
+@test "loopback: :: is not loopback" {
+  _loopback_answer ::
+  [ "$status" -eq 0 ]
+  [ "$output" = "NO" ]
+}
+
+@test "loopback: a private address is not loopback" {
+  _loopback_answer 10.0.0.5
+  [ "$status" -eq 0 ]
+  [ "$output" = "NO" ]
+}
+
+@test "loopback: another 127/8 address is not treated as loopback (only the exact default bind is)" {
+  _loopback_answer 127.0.0.2
+  [ "$status" -eq 0 ]
+  [ "$output" = "NO" ]
+}
+
+@test "loopback: an empty bind is not loopback" {
+  _loopback_answer ""
+  [ "$status" -eq 0 ]
+  [ "$output" = "NO" ]
+}
+
 # Asserts that the exact line occurs once in install.sh, below the source-only
 # guard (the functions above it are tested by sourcing).
 _pin_below_guard() {
