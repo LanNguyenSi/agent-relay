@@ -29,10 +29,14 @@ EXPOSE 8222
 # Makes a hung relay visible (docker ps, docker inspect, compose up --wait).
 # Docker does not restart an unhealthy container; this does not self-heal.
 # Shell form so ${PORT} expands at run time (the app reads PORT, default 8222).
-# A blank PORT (unset, empty or only spaces/tabs/newlines) probes 8222, exactly
-# what the relay does with it: the blank test strips whitespace from a copy of
-# the value, the probe URL keeps the raw text, which the relay only ever
-# accepts as plain decimal digits.
+# A blank PORT (unset, empty, or only spaces, tabs, CR and LF: exactly the four
+# characters the tr -d below strips) probes 8222, exactly what the relay does
+# with it: the blank test strips those characters from a copy of the value, the
+# probe URL keeps the raw text, which the relay only ever accepts as plain
+# decimal digits. Whitespace outside those four characters (a no-break space,
+# U+2028, a BOM) is not stripped here, so such a PORT would be probed as
+# written; the relay refuses it at start-up instead, so no container runs with
+# a probe target and a listen port that differ.
 # Traefik routes only to healthy containers: --start-interval probes every 2 s
 # during the start period so the HTTPS route returns within seconds after a
 # recreate instead of after the first 30 s interval (Docker 25+; older engines

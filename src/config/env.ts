@@ -1,8 +1,19 @@
 import { z } from "zod";
 
-// Exported for tests: pins PORT handling. An empty or whitespace-only PORT is
-// preprocessed to undefined BEFORE the zod 4 default short-circuits, so it
-// counts as unset and yields 8222 (previously "" coerced to 0 = random port).
+// Exported for tests: pins PORT handling. An absent, empty or ASCII-blank-only
+// PORT (space, tab, CR, LF) is preprocessed to undefined BEFORE the zod 4
+// default short-circuits, so it counts as unset and yields 8222 (previously ""
+// coerced to 0 = random port). The blank test is ASCII-only on purpose: it
+// accepts exactly the four characters the container healthcheck strips from a
+// copy of the value to test blankness (`tr -d ' \t\n\r'`, Dockerfile), so the
+// two readers of PORT agree about what blank means. Every other whitespace code
+// point (a vertical tab U+000B, a no-break space U+00A0, an Ogham space mark
+// U+1680, any of the U+2000..U+200A spaces, the line and paragraph separators
+// U+2028 and U+2029, U+202F, U+205F, an ideographic space U+3000, a BOM
+// U+FEFF) is therefore NOT blank: the healthcheck probes such a value as
+// written, so accepting it (as a general trim() does) would have the relay
+// listen on 8222 while the probe asks for something else. Being non-blank and
+// not plain digits, such a value is refused with PORT_ERROR.
 // A non-blank PORT must be plain decimal digits without a leading zero
 // (^[1-9][0-9]*$) and an integer in 1..65535, so the raw $PORT text the
 // container healthcheck probes is exactly the port the relay listens on.
@@ -10,13 +21,14 @@ import { z } from "zod";
 // message that names the accepted form (PORT_ERROR): padded (" 9000 "),
 // hexadecimal ("0x10"), exponent ("1e3"), decimal point ("80.0"), signed
 // ("+80"), leading-zero ("09000"), "0", "-1", "1.5", "Infinity", any out of
-// range digit string ("65536") and any non-numeric value all share it, and the
-// issue path is always ["PORT"]. The message never echoes the value: the relay
+// range digit string ("65536"), a value of only non-ASCII whitespace (a
+// no-break space) and any other non-numeric value all share it, and the issue
+// path is always ["PORT"]. The message never echoes the value: the relay
 // prints it to stderr before exiting, and the value comes from the environment
 // (the rule is one, so nothing raw from the environment reaches the log). A
 // numeric input is accepted only as an integer in 1..65535; anything else is
 // refused with the same message. Precedence: a non-blank PORT wins over the
-// default; empty, whitespace-only and absent all take the default.
+// default; empty, ASCII-blank-only and absent all take the default.
 const PORT_ERROR =
   "PORT must be plain decimal digits from 1 to 65535, with no sign, no leading zero and no surrounding spaces (an empty value uses 8222)";
 
@@ -28,7 +40,7 @@ function isPlainPort(value: unknown): boolean {
 
 export const envSchema = z.object({
   PORT: z.preprocess(
-    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    (value) => (typeof value === "string" && /^[ \t\n\r]*$/.test(value) ? undefined : value),
     z
       .custom<unknown>(isPlainPort, { error: PORT_ERROR })
       .transform((value) => (typeof value === "string" ? Number(value) : (value as number)))

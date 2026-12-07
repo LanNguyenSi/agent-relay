@@ -6,13 +6,18 @@
  * equals the port the relay listens on:
  *   - absent, "", "   ", a tab, CR/LF-only  -> relay 8222, probe 8222
  *     (blank counts as unset on both sides; the healthcheck tests blankness
- *     on a whitespace-stripped copy and probes the raw text)
+ *     on a whitespace-stripped copy and probes the raw text, and it strips
+ *     exactly space, tab, CR and LF, which is the set the relay treats as blank)
  *   - plain digits ("1", "80", "9000", "65535") -> that number on both sides
  *   - padded (" 9000 ", "9000 "), leading zero ("09000"), hexadecimal
  *     ("0x10"), exponent ("1e3"), decimal point ("80.0"), sign ("+80"),
  *     out of range ("0", "-1", "1.5", "65536") and non-numeric ("abc",
  *     "Infinity") -> the relay stops at start-up, so no container ever runs
  *     with a PORT whose raw text the healthcheck would probe elsewhere.
+ *   - a value of only other whitespace (a no-break space, U+2028, a BOM, ...)
+ *     -> the healthcheck does NOT see it as blank (it strips only ASCII blanks,
+ *     so it probes the raw text, never 8222) and the relay refuses it, so the
+ *     relay wins and no container runs with such a value either.
  * The healthcheck command is read from the Dockerfile and run through `sh -c`
  * with a stub `wget` first on PATH that records the URL it was called with,
  * so this test cannot drift from the image.
@@ -68,7 +73,9 @@ function healthcheckPort(port: string | undefined): string {
   expect(run.status, `healthcheck command exited ${run.status}: ${run.stderr.trim()}`).toBe(0);
   expect(existsSync(urlFile), "the healthcheck command never called wget").toBe(true);
   const url = readFileSync(urlFile, "utf8").trim();
-  const probe = /^http:\/\/127\.0\.0\.1:(.*)\/health$/.exec(url);
+  // `[\s\S]*` and not `.*`: a PORT may itself be U+2028 or U+2029, which `.`
+  // does not match, and the raw text is exactly what this test has to read back.
+  const probe = /^http:\/\/127\.0\.0\.1:([\s\S]*)\/health$/.exec(url);
   if (!probe) throw new Error(`unexpected probe URL ${JSON.stringify(url)}`);
   return probe[1];
 }
@@ -77,8 +84,25 @@ function label(port: string | undefined): string {
   return port === undefined ? "absent" : JSON.stringify(port);
 }
 
+// Whitespace the healthcheck's `tr -d ' \t\n\r'` does NOT strip, one code point
+// per class. Built from escapes so this file carries no raw invisible bytes.
+const nonAsciiBlanks = [
+  ["U+000B (vertical tab)", "\v"],
+  ["U+000C (form feed)", "\f"],
+  ["U+00A0 (no-break space)", "\u00a0"],
+  ["U+1680 (Ogham space mark)", "\u1680"],
+  ["U+2000 (en quad)", "\u2000"],
+  ["U+200A (hair space)", "\u200a"],
+  ["U+2028 (line separator)", "\u2028"],
+  ["U+2029 (paragraph separator)", "\u2029"],
+  ["U+202F (narrow no-break space)", "\u202f"],
+  ["U+205F (medium mathematical space)", "\u205f"],
+  ["U+3000 (ideographic space)", "\u3000"],
+  ["U+FEFF (byte order mark)", "\ufeff"],
+] as const;
+
 describe("PORT: the relay and the container healthcheck agree", () => {
-  describe("blank PORT takes the default 8222 on both sides", () => {
+  describe("ASCII-blank PORT (only space, tab, CR or LF) takes the default 8222 on both sides", () => {
     for (const port of [undefined, "", " ", "   ", "\t", " \t ", "\r\n"]) {
       it(`${label(port)}: relay 8222, healthcheck probes 8222`, () => {
         expect(relayOutcome(port)).toEqual({ accepted: true, port: 8222 });
@@ -115,6 +139,28 @@ describe("PORT: the relay and the container healthcheck agree", () => {
         expect(healthcheckPort(port)).toBe(port);
         expect(relayOutcome(port).accepted).toBe(false);
       });
+    }
+  });
+
+  // The same rule seen from the probe: the healthcheck strips only ASCII blanks
+  // when it tests blankness, so a PORT of only other whitespace is NOT blank
+  // for it and it probes that text, never 8222. The relay could only keep the
+  // two readers in agreement by refusing the value, which it does: the relay
+  // wins, so no container runs with a PORT like this.
+  describe("a PORT of only non-ASCII whitespace is not blank for the healthcheck and is refused by the relay", () => {
+    for (const [name, blank] of nonAsciiBlanks) {
+      const cases: [string, string][] = [
+        ["alone", blank],
+        ["with ASCII blanks", ` \t${blank}`],
+      ];
+      for (const [caseName, port] of cases) {
+        it(`${name} ${caseName}: the healthcheck does NOT treat it as blank (it probes the raw text, never 8222), and the relay refuses it`, () => {
+          const probe = healthcheckPort(port);
+          expect(probe).toBe(port);
+          expect(probe).not.toBe("8222");
+          expect(relayOutcome(port)).toEqual({ accepted: false, path: ["PORT"] });
+        });
+      }
     }
   });
 });

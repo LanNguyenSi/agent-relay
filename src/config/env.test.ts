@@ -1,15 +1,19 @@
 /**
  * Pins the env schema's PORT handling after the empty-PORT hardening and the
- * single-message change. An empty or whitespace-only PORT is preprocessed to
- * undefined before the zod 4 default short-circuits, so it counts as unset
- * (8222); a non-blank value must be plain decimal digits without a leading
- * zero and land as an integer in 1..65535. The cases:
+ * single-message change. An absent, empty or ASCII-blank-only PORT (space, tab,
+ * CR, LF: the same four characters the container healthcheck strips, see
+ * src/config/port-healthcheck.test.ts) is preprocessed to undefined before the
+ * zod 4 default short-circuits, so it counts as unset (8222); a PORT of only
+ * other whitespace (a no-break space, U+2028, a BOM, ...) is NOT blank, and a
+ * non-blank value must be plain decimal digits without a leading zero and land
+ * as an integer in 1..65535. The cases:
  *   - absent PORT / "" / "   "  -> 8222 (from the default, no coercion)
  *   - PORT="9000" or "80"       -> coerced number (a non-empty value wins
  *                                  over the default)
  *   - PORT="0", "-1", "1.5", "65536", "abc", "Infinity", "-Infinity",
- *     " 9000 ", "9000 ", "09000", "0x10", "1e3", "80.0", "+80" and every
- *     other non-plain-digits form
+ *     " 9000 ", "9000 ", "09000", "0x10", "1e3", "80.0", "+80", every value of
+ *     only non-ASCII whitespace (each alone, and each mixed with ASCII blanks)
+ *     and every other non-plain-digits form
  *                               -> rejected with the issue path ["PORT"] and
  *                                  ONE message naming the accepted form
  *                                  (PORT_ERROR below); the message is the
@@ -183,6 +187,75 @@ describe("envSchema PORT rejects anything but plain decimal digits with one mess
     expect(issue?.message).not.toContain(value);
     for (const char of value) {
       expect(issue?.message).not.toContain(char);
+    }
+  });
+});
+
+// Blankness is defined as ASCII blanks only (space, tab, CR, LF), which is
+// exactly the character set the container healthcheck strips when it decides
+// whether $PORT is blank, so the two readers of PORT cannot disagree about it.
+// Every other whitespace code point is therefore a non-blank, non-plain-digits
+// value and shares the one refusal. One case per class, each value alone and
+// each mixed with ASCII blanks; all values are built from escapes so this test
+// source holds no raw invisible bytes. The relay wins: it refuses to start, so
+// no container ever runs with a PORT whose raw text the healthcheck would probe.
+describe("envSchema PORT blankness is ASCII-only", () => {
+  const nonAsciiBlanks = [
+    ["U+000B (vertical tab)", "\v"],
+    ["U+000C (form feed)", "\f"],
+    ["U+00A0 (no-break space)", "\u00a0"],
+    ["U+1680 (Ogham space mark)", "\u1680"],
+    ["U+2000 (en quad)", "\u2000"],
+    ["U+200A (hair space)", "\u200a"],
+    ["U+2028 (line separator)", "\u2028"],
+    ["U+2029 (paragraph separator)", "\u2029"],
+    ["U+202F (narrow no-break space)", "\u202f"],
+    ["U+205F (medium mathematical space)", "\u205f"],
+    ["U+3000 (ideographic space)", "\u3000"],
+    ["U+FEFF (byte order mark)", "\ufeff"],
+  ] as const;
+
+  for (const [name, blank] of nonAsciiBlanks) {
+    it(`refuses a PORT of only ${name} (not blank, not digits) with the accepted-form message`, () => {
+      assertRefused(blank);
+    });
+
+    it(`refuses a PORT of ${name} mixed with ASCII blanks (" \\t" + the value)`, () => {
+      assertRefused(` \t${blank}`);
+    });
+
+    it(`refuses a PORT of ${name} around a plain port (" " + the value + "9000")`, () => {
+      assertRefused(` ${blank}9000`);
+    });
+  }
+
+  // The consumer's reading: loadEnv calls envSchema.safeParse(process.env) and
+  // prints the issue messages, so a PORT that is one invisible non-ASCII blank
+  // must arrive as the fixed PORT_ERROR text and must not carry the value.
+  it("refuses a one-character invisible PORT read straight from process.env without echoing it", () => {
+    const savedPort = process.env.PORT;
+    const savedAuthToken = process.env.AUTH_TOKEN;
+    const value = "\u00a0";
+    process.env.PORT = value;
+    if (!process.env.AUTH_TOKEN) process.env.AUTH_TOKEN = "test-token";
+    try {
+      const result = envSchema.safeParse(process.env);
+      expect(result.success).toBe(false);
+      const issues = result.error?.issues ?? [];
+      const portIssues = issues.filter((issue) => issue.path.join(".") === "PORT");
+      expect(portIssues).toHaveLength(1);
+      expect(portIssues[0]?.message).toBe(PORT_ERROR);
+      for (const issue of issues) {
+        expect(issue.message).not.toContain(value);
+        for (const char of value) {
+          expect(issue.message).not.toContain(char);
+        }
+      }
+    } finally {
+      if (savedPort === undefined) delete process.env.PORT;
+      else process.env.PORT = savedPort;
+      if (savedAuthToken === undefined) delete process.env.AUTH_TOKEN;
+      else process.env.AUTH_TOKEN = savedAuthToken;
     }
   });
 });
