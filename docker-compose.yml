@@ -7,6 +7,7 @@ services:
       - PORT=8222
       - AUTH_TOKEN=${AUTH_TOKEN:?set AUTH_TOKEN before starting the relay (see docs/operations.md)}
       - APPS_DIR=/apps
+      - RELAY_BUILD_CACHE_KEEP=${RELAY_BUILD_CACHE_KEEP:-168h}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${APPS_HOST_DIR:-./apps}:/apps

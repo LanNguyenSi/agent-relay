@@ -141,7 +141,7 @@ Detailed status for a single app: config, containers, recent deploys.
 
 ### `POST /api/apps/:name/deploy`
 
-Trigger a deploy. Runs pre-flight checks, then git pull + compose build + compose up + health check.
+Trigger a deploy. Runs the steps of the [Deploy lifecycle](operations.md#deploy-lifecycle): pre-flight (pre-pull), `pre_update`, git pull, pre-flight (post-pull), compose build, compose up, `post_update`, health check.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -267,7 +267,7 @@ Behaviour:
 
 1. Holds the in-memory operation lock exclusively. If a deploy, rollback, or self-update is already active, returns `409 { "error": "...", "kind": "relay_busy", "activeOperation": { ... } }`. Conversely, starting a deploy or rollback while a self-update holds the lock returns `409`. Deploys and rollbacks of different apps do not block each other.
 2. Inspects the relay container's own `com.docker.compose.project`, `com.docker.compose.project.working_dir`, `com.docker.compose.project.config_files`, and optional `com.docker.compose.service` (default `"relay"`) labels and reads the compose file on the host through the Docker daemon (short-lived `--network none` container of the relay's own image, compose directory bind-mounted read-only). If labels are missing/invalid (paths must be absolute and free of `:` and `,`; project and service must start with a letter or digit), the file cannot be read, the relay was started with an env file other than `<working_dir>/.env` (`com.docker.compose.project.environment_file` label), the relay service is build-based (`build:` present or `image:` missing), or the service's `image:` is not exactly `ghcr.io/lannguyensi/agent-relay:<tag>` (a bare reference counts as `:latest`), refuses with `422 { "error": "...", "kind": "unsupported_compose" }` before pulling.
-3. Pulls `ghcr.io/lannguyensi/agent-relay:<tag>` and inspects the pulled image for its digest and `org.opencontainers.image.revision` label (returns `502` on pull/inspect failure).
+3. Pulls `ghcr.io/lannguyensi/agent-relay:<tag>` and inspects the pulled image for its digest and `org.opencontainers.image.revision` label (returns `502 { "error": "...", "kind": "pull_or_inspect_failed" }` on pull/inspect failure).
 4. Persists `.relay-self-update.json` (`status: "in_progress"`), returns `202 Accepted` with `{ status: "accepted", tag, targetImage, digest, previousRevision, targetRevision, recovery }`, and spawns a detached helper container (`--entrypoint docker`, label `agent-relay.self-update-helper=true`, `/var/run/docker.sock` and `<workingDir>:<workingDir>:ro`; kept after exit; finished helpers are removed at the start of the next self-update) that runs `docker compose -p <project> -f <file> up -d <service>` via discrete `execFile` argv elements after the response is flushed.
 5. `GET /api/self-update` returns `{ revision, state }`, reconciling an `in_progress` `.relay-self-update.json` record: `succeeded` once the running `RELAY_REVISION` matches `targetRevision`; `failed` (with `error` carrying the helper's exit code and log tail, or the revision mismatch) when the helper exited non-zero or exited 0 without the relay moving to the target revision; `unverified` when the helper exited 0 and the target revision is unknown; `failed` after 10 minutes without a helper outcome (a still-running helper keeps the record `in_progress`). If the new container does not become healthy, recover via `deploy-panel`'s SSH `Update Relay Image` flow or `docker compose pull && docker compose up -d` on the host.
 
@@ -279,7 +279,7 @@ Transport: Streamable HTTP in stateless mode (no session id). Every request need
 
 ### `relay_deploy`
 
-Deploy an app: git pull, compose build, compose up, health check. Auto-rollback on failure.
+Deploy an app with the same steps as `POST /api/apps/:name/deploy` (pre-flight, `pre_update`, git pull, pre-flight, compose build, compose up, `post_update`, health check). Auto-rollback on failure.
 
 | Input | Type | Required | Description |
 |-------|------|----------|-------------|
