@@ -141,7 +141,7 @@ Detailed status for a single app: config, containers, recent deploys.
 
 ### `POST /api/apps/:name/deploy`
 
-Trigger a deploy. Runs pre-flight checks, then git pull + compose build + compose up + health check.
+Trigger a deploy. Runs the steps of the [Deploy lifecycle](operations.md#deploy-lifecycle): pre-flight (pre-pull), `pre_update`, git pull, pre-flight (post-pull), compose build, compose up, `post_update`, health check.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -279,7 +279,7 @@ Transport: Streamable HTTP in stateless mode (no session id). Every request need
 
 ### `relay_deploy`
 
-Deploy an app: git pull, compose build, compose up, health check. Auto-rollback on failure.
+Deploy an app with the same steps as `POST /api/apps/:name/deploy` (pre-flight, `pre_update`, git pull, pre-flight, compose build, compose up, `post_update`, health check). Auto-rollback on failure.
 
 | Input | Type | Required | Description |
 |-------|------|----------|-------------|

@@ -508,10 +508,11 @@ health: ""
       ).toThrow("health: health endpoint is required");
     });
 
-    // A health without the leading "/" is a path the in-container probe
-    // would request as http://localhost:<port>api/health (no slash between
-    // port and path): every attempt 404s and the deploy fails at the
-    // health check with no hint that the config is the cause.
+    // A health without the leading "/" is appended to http://localhost:<port>
+    // as is: "api/health" makes an invalid URL and "@x/" points at another
+    // host, so the in-container probe fetch fails on every attempt and the
+    // deploy fails at the health check with no hint that the config is the
+    // cause.
     for (const value of ["api/health", "@x/"]) {
       it(`health without a leading slash is rejected: ${JSON.stringify(value)}`, () => {
         expect(() =>
