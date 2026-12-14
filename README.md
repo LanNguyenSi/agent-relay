@@ -59,7 +59,7 @@ curl -X POST -H "Authorization: Bearer $AUTH_TOKEN" \
   https://relay.example.com/api/apps/my-app/deploy
 ```
 
-That call runs `git pull`, pre-flight checks, `docker compose build`/`up`, and the health check for the app named `my-app`. The MCP tool `relay_deploy` does the same thing over `/mcp`. The full HTTP API, the 5 MCP tools, and the `.relay.yml` each app needs to ship are in [docs/integration.md](docs/integration.md).
+That call runs, in order: pre-flight checks (pre-pull), `pre_update` commands, `git pull`, pre-flight checks (post-pull), `docker compose build`, `docker compose up -d`, `post_update` commands, and the health check, for the app named `my-app`. The MCP tool `relay_deploy` does the same thing over `/mcp`. The full HTTP API, the 5 MCP tools, and the `.relay.yml` each app needs to ship are in [docs/integration.md](docs/integration.md).
 
 ## Documentation
 

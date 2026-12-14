@@ -508,6 +508,29 @@ health: ""
       ).toThrow("health: health endpoint is required");
     });
 
+    // A health without the leading "/" is a path the in-container probe
+    // would request as http://localhost:<port>api/health (no slash between
+    // port and path): every attempt 404s and the deploy fails at the
+    // health check with no hint that the config is the cause.
+    for (const value of ["api/health", "@x/"]) {
+      it(`health without a leading slash is rejected: ${JSON.stringify(value)}`, () => {
+        expect(() =>
+          parseRelayConfig(`
+name: app
+health: ${JSON.stringify(value)}
+`),
+        ).toThrow("health: health must be a path starting with '/'");
+      });
+    }
+
+    it("accepts a health path that is not the conventional /health", () => {
+      const config = parseRelayConfig(`
+name: app
+health: /up
+`);
+      expect(config.health).toBe("/up");
+    });
+
     it("health_port wrong type uses the default wrong-type text", () => {
       expect(() =>
         parseRelayConfig(`
