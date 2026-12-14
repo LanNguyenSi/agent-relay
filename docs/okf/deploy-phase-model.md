@@ -92,6 +92,10 @@ report) and by the `only` assertions in both `apps.test.ts`'s and
 
 Command-mode (`.relay.yml` with a `command:` field) has no natural pre/post-pull split — the command is opaque, so `customCommandDeploy` runs preflight once, pre-command, with no `phase` argument (`engine.ts:328`), which defaults to `"all"`. The same default applies to the two read-only entry points that inspect current disk state without deploying: `runPreflight` in `src/services/apps.ts:505-509` (backing both the standalone `GET /api/apps/:name/preflight` HTTP route and the MCP `relay_preflight` tool) calls `runPreflightChecks({ appDir, config })` with no `phase`, so it always runs the full 9-check battery against whatever is on disk right now.
 
+## The in-flight marker starts where the deploy starts changing things
+
+A deploy leaves a marker file `.relay-deploy-<app>.json` in `APPS_DIR` (`DeployMarker` in `src/deploy/engine.ts`) so that a relay that dies mid-deploy is found at the next start, when `reconcileInterruptedDeploys` turns every marker into an `interrupted` history entry. The marker is written after the preflight that can block the deploy and before the first step that changes anything: in the default flow after the pre-pull preflight passed, with `phase: "pre_update"`; in command mode after its single pre-command preflight passed, with `phase: "command"`. A deploy blocked at that preflight writes no marker. A deploy blocked at the post-pull preflight has already pulled, so it does have one, and like every other exit it removes the marker in the `finally` of `deploy()`. The marker's `phase` is the first mutating phase only and is not updated as the deploy proceeds, so it does not say where the old process died.
+
 ## What this doc does not restate
 
 Why `.relay.yml` is re-read after `git pull` (so a commit that fixes a broken config takes effect the same deploy) is covered in [docs/security.md](../security.md#why-relayyml-is-re-read-after-git-pull) and not duplicated here.
