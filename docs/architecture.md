@@ -150,11 +150,14 @@ exec, and outward from there (the one shortcut: at start-up `src/server.ts`
 calls `src/deploy/self-update.ts` to finish the record of an interrupted
 self-update, and `src/deploy/engine.ts` to record an interrupted deploy; the
 engine in turn calls `src/services/history.ts` for that one record). The surfaces never run a command themselves except the fixed host-metric pipelines in `GET /api/system`; `src/deploy` never
-imports `src/api` or `src/mcp`. One cross-layer import is
+imports `src/api` or `src/mcp`. A cross-layer import is
 `src/deploy/engine.ts` on `src/services/branch-name.ts`, a validator leaf with
 no imports of its own, placed there so the engine can validate an
 auto-detected branch without importing `src/services/apps.ts` and closing an
-import cycle. The other runs from config to exec:
+import cycle. A second is `src/deploy/engine.ts` on `src/services/history.ts`,
+which the start-up reconcile uses (`recordInterrupted`) to record a deploy the
+relay died in; `history.ts` imports nothing from the engine, so no cycle forms.
+The third runs from config to exec:
 `src/config/committed-file.ts` uses `src/deploy/exec.ts` and
 `src/deploy/timeouts.ts` to read `.relay.yml` out of a commit with git.
 

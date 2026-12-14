@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { rmdirSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1889,11 +1890,12 @@ describe("reconcileInterruptedDeploys", () => {
   });
 
   it.each([
-    { what: "is not JSON", good: "after-json", content: "{ not json" },
-    { what: "lacks commitBefore", good: "after-commit", content: JSON.stringify({ app: "bad", startedAt: new Date().toISOString(), phase: "command" }) },
-    { what: "has an unparseable start time", good: "after-time", content: marker({ app: "bad", startedAt: "yesterday" }) },
-    { what: "names an unknown phase", good: "after-phase", content: marker({ app: "bad", phase: "teleport" }) },
+    { what: "is not JSON", good: "zz-after-json", content: "{ not json" },
+    { what: "lacks commitBefore", good: "zz-after-commit", content: JSON.stringify({ app: "bad", startedAt: new Date().toISOString(), phase: "command" }) },
+    { what: "has an unparseable start time", good: "zz-after-time", content: marker({ app: "bad", startedAt: "yesterday" }) },
+    { what: "names an unknown phase", good: "zz-after-phase", content: marker({ app: "bad", phase: "teleport" }) },
   ])("logs and keeps a marker that $what, and still reconciles the others", async ({ content, good }) => {
+    // The good marker's name sorts after the bad one, so a reconcile that gave up at the first bad marker misses it.
     await writeFile(join(appsDir, ".relay-deploy-bad.1.json"), content);
     await writeFile(join(appsDir, `.relay-deploy-${good}.2.json`), marker({ app: good }));
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1911,21 +1913,45 @@ describe("reconcileInterruptedDeploys", () => {
     expect(await getHistory("bad")).toEqual([]);
   });
 
-  it("keeps the marker and logs when the history entry cannot be written", async () => {
+  it("keeps the marker and logs when the history entry cannot be written, and still reconciles the later markers", async () => {
     // A directory where the history file belongs: the atomic rename onto it fails.
-    await mkdir(join(appsDir, ".relay-history.json"));
-    await writeFile(join(appsDir, ".relay-deploy-unsaved.1.json"), marker({ app: "unsaved" }));
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Logging the failure clears it, so the failure is transient and only the first marker hits it.
+    const historyDir = join(appsDir, ".relay-history.json");
+    await mkdir(historyDir);
+    await writeFile(join(appsDir, ".relay-deploy-a-unsaved.1.json"), marker({ app: "a-unsaved" }));
+    await writeFile(join(appsDir, ".relay-deploy-b-saved-later.2.json"), marker({ app: "b-saved-later" }));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {
+      rmdirSync(historyDir);
+    });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      expect(await reconcileInterruptedDeploys()).toBe(0);
+      expect(await reconcileInterruptedDeploys()).toBe(1);
+      expect(error).toHaveBeenCalledTimes(1);
       expect(error).toHaveBeenCalledWith(expect.stringContaining("could not reconcile deploy marker"));
-      expect(warn).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
     } finally {
       error.mockRestore();
       warn.mockRestore();
     }
-    expect(await readdir(appsDir)).toContain(".relay-deploy-unsaved.1.json");
+    expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([".relay-deploy-a-unsaved.1.json"]);
+    expect(await getHistory("b-saved-later")).toHaveLength(1);
+  });
+
+  it("logs and keeps a marker it cannot read, and still reconciles the later ones", async () => {
+    // A directory under the marker's name: readFile fails with EISDIR.
+    await mkdir(join(appsDir, ".relay-deploy-a-unreadable.1.json"));
+    await writeFile(join(appsDir, ".relay-deploy-b-after-unreadable.2.json"), marker({ app: "b-after-unreadable" }));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await reconcileInterruptedDeploys()).toBe(1);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining(".relay-deploy-a-unreadable.1.json"));
+    } finally {
+      error.mockRestore();
+      warn.mockRestore();
+    }
+    expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([".relay-deploy-a-unreadable.1.json"]);
+    expect(await getHistory("b-after-unreadable")).toHaveLength(1);
   });
 });
 
