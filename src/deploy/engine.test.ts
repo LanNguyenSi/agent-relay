@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { RelayConfigError, type RelayConfig } from "../config/relay.js";
+import { env } from "../config/env.js";
 
 // Mock exec module
 vi.mock("./exec.js", () => ({
@@ -47,7 +51,9 @@ import {
   acquireOperationEntry,
   resetOperationLockForTests,
   setHealthCheckRetryDelayMsForTests,
+  reconcileInterruptedDeploys,
 } from "./engine.js";
+import { getHistory } from "../services/history.js";
 import { runShell, runExec } from "./exec.js";
 import { loadRelayConfig, loadHeadRelayConfig } from "../config/relay.js";
 import { runPreflightChecks } from "./preflight.js";
@@ -69,8 +75,16 @@ const baseConfig: RelayConfig = {
   rollback: true,
 };
 
-beforeEach(() => {
+// Every test deploys into its own APPS_DIR: a deploy writes its marker file
+// there, and the default directory is shared by whatever else runs in the
+// worker.
+const originalAppsDir = env.APPS_DIR;
+let appsDir: string;
+
+beforeEach(async () => {
   vi.resetAllMocks();
+  appsDir = await mkdtemp(join(tmpdir(), "agent-relay-engine-"));
+  (env as { APPS_DIR: string }).APPS_DIR = appsDir;
 
   // Default: all runExec calls succeed; git rev-parse returns a commit SHA.
   mockRunExec.mockImplementation(async (command, args) => {
@@ -105,6 +119,11 @@ beforeEach(() => {
   // under NODE_ENV=test with no override) is pinned in
   // engine.health-delay.test.ts, which never calls this setter.
   setHealthCheckRetryDelayMsForTests(0);
+});
+
+afterEach(async () => {
+  (env as { APPS_DIR: string }).APPS_DIR = originalAppsDir;
+  await rm(appsDir, { recursive: true, force: true });
 });
 
 describe("deploy — default flow", () => {
@@ -1653,6 +1672,260 @@ describe("deploy — result structure", () => {
       expect(step).toHaveProperty("output");
       expect(step).toHaveProperty("durationMs");
     }
+  });
+});
+
+// The deploy's on-disk marker: what the next start reads (reconcileInterruptedDeploys,
+// tested in server.test.ts) to record a deploy the relay died in.
+describe("deploy: on-disk marker", () => {
+  const commandConfig: RelayConfig = { ...baseConfig, command: "./deploy.sh" };
+  const hookConfig: RelayConfig = { ...baseConfig, pre_update: ["echo pre"] };
+
+  async function markerNames(): Promise<string[]> {
+    return (await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"));
+  }
+
+  const passed = { passed: true, checks: [{ name: "compose_file_exists", passed: true, message: "ok", critical: true }] };
+  const blocked = { passed: false, checks: [{ name: "compose_file_exists", passed: false, message: "missing", critical: true }] };
+
+  it.each([
+    { flow: "default, no pre_update hook (seen at git pull)", config: baseConfig, phase: "pre_update", trigger: "pull" },
+    { flow: "default, with pre_update hook (seen at the hook)", config: hookConfig, phase: "pre_update", trigger: "shell" },
+    { flow: "custom command (seen at the command)", config: commandConfig, phase: "command", trigger: "shell" },
+  ] as const)("is on disk with app, commit, start time and phase while the deploy runs: $flow", async ({ config, phase, trigger }) => {
+    const seen: string[][] = [];
+    const contents: unknown[] = [];
+    const snapshot = async () => {
+      const names = await markerNames();
+      seen.push(names);
+      for (const n of names) contents.push(JSON.parse(await readFile(join(appsDir, n), "utf-8")));
+    };
+    if (trigger === "shell") mockRunShell.mockImplementation(async () => { await snapshot(); return { stdout: "ok", stderr: "", exitCode: 0 }; });
+    else {
+      const base = mockRunExec.getMockImplementation()!;
+      mockRunExec.mockImplementation(async (command, args, cwd, opts) => {
+        if (command === "git" && args[0] === "pull") await snapshot();
+        return base(command, args, cwd, opts);
+      });
+    }
+    const before = Date.now();
+
+    const result = await deploy({ appDir: "/srv/apps/my.app", config, branch: "main" });
+
+    expect(result.success).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toHaveLength(1);
+    expect(seen[0]![0]).toMatch(/^\.relay-deploy-my\.app\.[0-9a-f-]{36}\.json$/);
+    expect(contents).toEqual([{ app: "my.app", commitBefore: "abc123", startedAt: expect.any(String), phase }]);
+    const startedAt = Date.parse((contents[0] as { startedAt: string }).startedAt);
+    expect(startedAt).toBeGreaterThanOrEqual(before);
+    expect(startedAt).toBeLessThanOrEqual(Date.now());
+  });
+
+  it.each([
+    { flow: "default", config: baseConfig },
+    { flow: "custom command", config: commandConfig },
+  ])("is not written before the pre-flight has passed: $flow", async ({ config }) => {
+    const atPreflight: string[][] = [];
+    mockRunPreflightChecks.mockImplementation(async () => {
+      atPreflight.push(await markerNames());
+      return passed;
+    });
+
+    await deploy({ appDir: "/app", config, branch: "main" });
+
+    // The first preflight call is the pre-pull one (command mode has just one).
+    expect(atPreflight[0]).toEqual([]);
+  });
+
+  it.each([
+    { outcome: "success", config: baseConfig, setup: () => {}, expectation: "resolves", success: true },
+    {
+      outcome: "failed step (git pull)",
+      config: baseConfig,
+      setup: () => {
+        const base = mockRunExec.getMockImplementation()!;
+        mockRunExec.mockImplementation(async (command, args, cwd, opts) =>
+          command === "git" && args[0] === "pull" ? { stdout: "", stderr: "boom", exitCode: 1 } : base(command, args, cwd, opts),
+        );
+      },
+      expectation: "resolves",
+      success: false,
+    },
+    {
+      outcome: "blocked by the pre-pull preflight",
+      config: baseConfig,
+      setup: () => mockRunPreflightChecks.mockResolvedValue(blocked),
+      expectation: "resolves",
+      success: false,
+    },
+    {
+      outcome: "blocked by the post-pull preflight (after the pull)",
+      config: baseConfig,
+      setup: () =>
+        mockRunPreflightChecks.mockImplementation(async (o) => (o.phase === "post-pull" ? blocked : passed)),
+      expectation: "resolves",
+      success: false,
+    },
+    {
+      outcome: "exception thrown by the post-pull preflight",
+      config: baseConfig,
+      setup: () =>
+        mockRunPreflightChecks.mockImplementation(async (o) => {
+          if (o.phase === "post-pull") throw new Error("preflight exploded");
+          return passed;
+        }),
+      expectation: "rejects",
+      success: false,
+    },
+    { outcome: "custom command success", config: commandConfig, setup: () => {}, expectation: "resolves", success: true },
+    {
+      outcome: "custom command failed",
+      config: commandConfig,
+      setup: () => mockRunShell.mockResolvedValue({ stdout: "", stderr: "boom", exitCode: 1 }),
+      expectation: "resolves",
+      success: false,
+    },
+    {
+      outcome: "custom command blocked by the preflight",
+      config: commandConfig,
+      setup: () => mockRunPreflightChecks.mockResolvedValue(blocked),
+      expectation: "resolves",
+      success: false,
+    },
+  ] as const)("leaves no marker or temp file behind: $outcome", async ({ config, setup, expectation, success }) => {
+    setup();
+
+    const run = deploy({ appDir: "/app", config, branch: "main" });
+    if (expectation === "rejects") {
+      await expect(run).rejects.toThrow("preflight exploded");
+    } else {
+      expect((await run).success).toBe(success);
+    }
+
+    expect(await readdir(appsDir)).toEqual([]);
+  });
+
+  it("warns and still deploys when the marker cannot be written", async () => {
+    // APPS_DIR names a regular file, so neither mkdir nor the write can succeed.
+    const notADir = join(appsDir, "a-file");
+    await writeFile(notADir, "x");
+    (env as { APPS_DIR: string }).APPS_DIR = notADir;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await deploy({ appDir: "/app", config: baseConfig, branch: "main" });
+
+      expect(result.success).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/could not write the deploy marker for app/));
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await readdir(appsDir)).toEqual(["a-file"]);
+  });
+});
+
+// Start-up reconcile: every marker still in APPS_DIR belongs to a deploy the
+// previous process never finished. Driven directly because createApp() gives
+// no completion signal for the negative rows (the wiring itself is covered in
+// server.test.ts).
+describe("reconcileInterruptedDeploys", () => {
+  const startedAgo = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const marker = (over: Record<string, unknown> = {}) =>
+    JSON.stringify({ app: "demo", commitBefore: "abc123", startedAt: startedAgo(90_000), phase: "pre_update", ...over });
+
+  it("turns each orphaned marker into an interrupted history entry, deletes it and warns", async () => {
+    const startedAt = startedAgo(90_000);
+    await writeFile(join(appsDir, ".relay-deploy-rec-a.1111.json"), marker({ app: "rec-a", startedAt, commitBefore: "c0ffee" }));
+    await writeFile(join(appsDir, ".relay-deploy-rec-b.2222.json"), marker({ app: "rec-b", phase: "command" }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await reconcileInterruptedDeploys()).toBe(2);
+
+      const [a] = await getHistory("rec-a");
+      expect(a).toMatchObject({ app: "rec-a", status: "interrupted", commitBefore: "c0ffee", commitAfter: "", triggeredBy: "startup-reconcile" });
+      expect(a!.durationMs).toBeGreaterThanOrEqual(90_000);
+      expect(a!.durationMs).toBeLessThan(120_000);
+      expect(await getHistory("rec-b")).toHaveLength(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`deploy of rec-a started at ${startedAt}`));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("deploy of rec-b started at"));
+    } finally {
+      warn.mockRestore();
+    }
+    expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([]);
+    // The record outlives the process: it is in the history file the next start reads.
+    expect(await readFile(join(appsDir, ".relay-history.json"), "utf-8")).toContain('"app": "rec-a"');
+  });
+
+  it.each([
+    { what: "a file with the right prefix but another suffix", name: ".relay-deploy-x.1.json.tmp", content: marker() },
+    { what: "a file with the right suffix but another prefix", name: "relay-deploy-x.1.json", content: marker() },
+    { what: "the history file", name: ".relay-history.json", content: "[]" },
+  ])("ignores $what", async ({ name, content }) => {
+    await writeFile(join(appsDir, name), content);
+    const before = (await getHistory()).length;
+
+    expect(await reconcileInterruptedDeploys()).toBe(0);
+
+    expect(await readFile(join(appsDir, name), "utf-8")).toBe(content);
+    expect((await getHistory()).length).toBe(before);
+  });
+
+  it("does nothing, and logs nothing, when APPS_DIR does not exist", async () => {
+    (env as { APPS_DIR: string }).APPS_DIR = join(appsDir, "missing");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await reconcileInterruptedDeploys()).toBe(0);
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("rejects when APPS_DIR cannot be listed for another reason", async () => {
+    const notADir = join(appsDir, "a-file");
+    await writeFile(notADir, "x");
+    (env as { APPS_DIR: string }).APPS_DIR = notADir;
+    await expect(reconcileInterruptedDeploys()).rejects.toThrow(/ENOTDIR/);
+  });
+
+  it.each([
+    { what: "is not JSON", good: "after-json", content: "{ not json" },
+    { what: "lacks commitBefore", good: "after-commit", content: JSON.stringify({ app: "bad", startedAt: new Date().toISOString(), phase: "command" }) },
+    { what: "has an unparseable start time", good: "after-time", content: marker({ app: "bad", startedAt: "yesterday" }) },
+    { what: "names an unknown phase", good: "after-phase", content: marker({ app: "bad", phase: "teleport" }) },
+  ])("logs and keeps a marker that $what, and still reconciles the others", async ({ content, good }) => {
+    await writeFile(join(appsDir, ".relay-deploy-bad.1.json"), content);
+    await writeFile(join(appsDir, `.relay-deploy-${good}.2.json`), marker({ app: good }));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await reconcileInterruptedDeploys()).toBe(1);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining(".relay-deploy-bad.1.json"));
+    } finally {
+      error.mockRestore();
+      warn.mockRestore();
+    }
+
+    expect(await readFile(join(appsDir, ".relay-deploy-bad.1.json"), "utf-8")).toBe(content);
+    expect(await getHistory(good)).toHaveLength(1);
+    expect(await getHistory("bad")).toEqual([]);
+  });
+
+  it("keeps the marker and logs when the history entry cannot be written", async () => {
+    // A directory where the history file belongs: the atomic rename onto it fails.
+    await mkdir(join(appsDir, ".relay-history.json"));
+    await writeFile(join(appsDir, ".relay-deploy-unsaved.1.json"), marker({ app: "unsaved" }));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await reconcileInterruptedDeploys()).toBe(0);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("could not reconcile deploy marker"));
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+      warn.mockRestore();
+    }
+    expect(await readdir(appsDir)).toContain(".relay-deploy-unsaved.1.json");
   });
 });
 

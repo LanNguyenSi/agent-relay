@@ -324,3 +324,52 @@ describe("save: atomic write", () => {
     expect(await getHistory()).toHaveLength(2);
   });
 });
+
+// ── recordInterrupted ────────────────────────────────────────────────────────
+
+describe("recordInterrupted", () => {
+  it("stores an interrupted record with the marker's commit and duration, and persists it", async () => {
+    const { recordInterrupted, getHistory } = await freshHistory();
+    const before = Date.now();
+    const record = await recordInterrupted("myapp", { commitBefore: "abc123", durationMs: 4200 }, "startup-reconcile");
+
+    expect(record).toMatchObject({
+      id: "d-1",
+      app: "myapp",
+      status: "interrupted",
+      commitBefore: "abc123",
+      commitAfter: "",
+      durationMs: 4200,
+      triggeredBy: "startup-reconcile",
+    });
+    expect(Date.parse(record.createdAt)).toBeGreaterThanOrEqual(before);
+    expect(await getHistory("myapp")).toEqual([record]);
+    expect(JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8"))).toEqual([record]);
+  });
+
+  it("shares the id counter and the 100-record cap with recordDeploy", async () => {
+    // 100 records, newest first (d-100 ... d-1), so the next record is d-101 and d-1 falls off.
+    const existing = Array.from({ length: 100 }, (_, i) => ({
+      id: `d-${100 - i}`,
+      app: "myapp",
+      status: "success",
+      commitBefore: "a",
+      commitAfter: "b",
+      durationMs: 1,
+      triggeredBy: "ci",
+      createdAt: new Date().toISOString(),
+    }));
+    await writeFile(join(tmpDir, ".relay-history.json"), JSON.stringify(existing));
+
+    const { recordInterrupted, recordDeploy, getHistory } = await freshHistory();
+    const interrupted = await recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile");
+    const deployed = await recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "ci");
+
+    expect(interrupted.id).toBe("d-101");
+    expect(deployed.id).toBe("d-102");
+    const list = await getHistory();
+    expect(list).toHaveLength(100);
+    expect(list.slice(0, 2).map((r) => r.id)).toEqual(["d-102", "d-101"]);
+    expect(list.find((r) => r.id === "d-1" || r.id === "d-2")).toBeUndefined();
+  });
+});
