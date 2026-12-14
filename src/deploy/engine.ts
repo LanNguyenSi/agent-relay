@@ -3,6 +3,11 @@ import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } fr
 import { runExec, runShell, type ExecOptions, type ExecResult } from "./exec.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "./timeouts.js";
 import { validateBranch } from "../services/branch-name.js";
+import { recordInterrupted } from "../services/history.js";
+import { env } from "../config/env.js";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { basename, join } from "node:path";
 /**
  * Builds the ExecOptions for a long-running deploy step (git pull, compose
  * build/up, pre_update/post_update/command hooks) from the operator's
@@ -86,6 +91,145 @@ export interface DeployOptions {
   heldOperation?: ActiveOperation;
 }
 
+/**
+ * What a running deploy leaves on disk. The operation lock lives in memory
+ * only, so a relay that dies mid-deploy would otherwise leave no trace at all:
+ * no history entry, nothing for the next start to find. The marker is a small
+ * file in APPS_DIR (never a directory, so listApps does not show it as an
+ * app) written once the pre-pull preflight has passed and before the first
+ * step that changes anything, and removed when `deploy()` exits by any path.
+ * A marker found at startup therefore belongs to a deploy the previous
+ * process never finished (see reconcileInterruptedDeploys).
+ */
+export interface DeployMarker {
+  app: string;
+  commitBefore: string;
+  /** ISO timestamp of the deploy's start. */
+  startedAt: string;
+  /**
+   * The first mutating phase the deploy entered: `pre_update` (default flow,
+   * where the pre_update hooks and then the pull come next) or `command`
+   * (custom command flow). Not updated as the deploy proceeds.
+   */
+  phase: "pre_update" | "command";
+}
+
+const DEPLOY_MARKER_PREFIX = ".relay-deploy-";
+const DEPLOY_MARKER_SUFFIX = ".json";
+
+interface DeployMarkerHandle {
+  /** Writes the marker atomically; a failure is a warning, never an error. */
+  write(commitBefore: string, phase: DeployMarker["phase"], startMs: number): Promise<void>;
+  /** Removes the marker; never throws. */
+  remove(): Promise<void>;
+}
+
+function createDeployMarker(appDir: string): DeployMarkerHandle {
+  const app = basename(appDir);
+  const path = join(env.APPS_DIR, `${DEPLOY_MARKER_PREFIX}${app}.${randomUUID()}${DEPLOY_MARKER_SUFFIX}`);
+  return {
+    async write(commitBefore, phase, startMs) {
+      const marker: DeployMarker = { app, commitBefore, startedAt: new Date(startMs).toISOString(), phase };
+      // Same atomic idiom as services/history.ts: a uniquely named temp file
+      // in the target's own directory, renamed over the target, so a crash
+      // mid-write never leaves a truncated marker for the next start to trip on.
+      const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        await mkdir(env.APPS_DIR, { recursive: true });
+        await writeFile(tmp, JSON.stringify(marker, null, 2), "utf-8");
+        await rename(tmp, path);
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => {});
+        console.warn(
+          `[relay] could not write the deploy marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
+            "the deploy continues, but a relay crash during it will not be recorded",
+        );
+      }
+    },
+    async remove() {
+      try {
+        await rm(path, { force: true });
+      } catch (err) {
+        console.warn(
+          `[relay] could not remove the deploy marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
+            "the next start will record this deploy as interrupted",
+        );
+      }
+    },
+  };
+}
+
+function parseDeployMarker(raw: string): DeployMarker | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof data !== "object" || data === null) return null;
+  const m = data as Record<string, unknown>;
+  if (
+    typeof m.app !== "string" ||
+    m.app === "" ||
+    typeof m.commitBefore !== "string" ||
+    typeof m.startedAt !== "string" ||
+    Number.isNaN(Date.parse(m.startedAt)) ||
+    (m.phase !== "pre_update" && m.phase !== "command")
+  ) {
+    return null;
+  }
+  return { app: m.app, commitBefore: m.commitBefore, startedAt: m.startedAt, phase: m.phase };
+}
+
+/**
+ * Start-up reconcile for deploys the previous relay process never finished.
+ * Every deploy marker found in APPS_DIR is an orphan (this process has run
+ * nothing yet): each becomes a history entry with status `interrupted` and
+ * triggeredBy `startup-reconcile`, then the marker is deleted and a warning
+ * names the app, the phase and the start time. Its duration is the time from
+ * the deploy's start until this reconcile, an upper bound: the moment the old
+ * process died is not recorded. A marker that cannot be read, parsed or
+ * recorded is logged and left in place (retried at the next start), never
+ * dropped silently. Returns the number of markers reconciled; rejects when
+ * APPS_DIR cannot be listed (an absent APPS_DIR just means no markers).
+ */
+export async function reconcileInterruptedDeploys(): Promise<number> {
+  let names: string[];
+  try {
+    names = await readdir(env.APPS_DIR);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw err;
+  }
+  let reconciled = 0;
+  for (const name of names.filter((n) => n.startsWith(DEPLOY_MARKER_PREFIX) && n.endsWith(DEPLOY_MARKER_SUFFIX)).sort()) {
+    const path = join(env.APPS_DIR, name);
+    try {
+      const marker = parseDeployMarker(await readFile(path, "utf-8"));
+      if (marker === null) {
+        console.error(`[relay] ignoring unreadable deploy marker ${path}: not a valid marker file; remove it by hand`);
+        continue;
+      }
+      await recordInterrupted(
+        marker.app,
+        { commitBefore: marker.commitBefore, durationMs: Math.max(0, Date.now() - Date.parse(marker.startedAt)) },
+        "startup-reconcile",
+      );
+      await rm(path, { force: true });
+      console.warn(
+        `[relay] deploy of ${marker.app} started at ${marker.startedAt} (phase ${marker.phase}) never finished: ` +
+          "the relay stopped during it; recorded as interrupted, check the app and its working tree",
+      );
+      reconciled++;
+    } catch (err) {
+      console.error(
+        `[relay] could not reconcile deploy marker ${path}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  return reconciled;
+}
+
 export async function deploy(
   options: DeployOptions,
 ): Promise<DeployResult | DeployBlockedResult> {
@@ -95,6 +239,7 @@ export async function deploy(
   // deploy holds a second entry of its own from the route; it arrives as
   // options.heldOperation and is treated as this deploy's own too.
   const current = acquireOperation("deploy", options.appDir);
+  const marker = createDeployMarker(options.appDir);
   try {
     const { appDir, config } = options;
     let branch = options.branch;
@@ -107,8 +252,8 @@ export async function deploy(
 
     const commitBefore = await getCurrentCommit(appDir);
     const flowResult = config.command
-      ? await customCommandDeploy(options, commitBefore, steps, start)
-      : await defaultFlowDeploy(options, branch, commitBefore, steps, start);
+      ? await customCommandDeploy(options, commitBefore, steps, start, marker)
+      : await defaultFlowDeploy(options, branch, commitBefore, steps, start, marker);
     // Post-deploy maintenance hook: runs here, after the flow returned
     // success, rather than at the end of defaultFlowDeploy, so command-mode
     // apps (customCommandDeploy) are covered too. A blocked deploy, a
@@ -121,7 +266,11 @@ export async function deploy(
       options.onStep?.(pruneStep);
     }
     return flowResult;
-  } finally { activeOperations.delete(current); }
+  } finally {
+    // remove() never throws, so the lock is always released after it.
+    await marker.remove();
+    activeOperations.delete(current);
+  }
 }
 
 async function defaultFlowDeploy(
@@ -130,6 +279,7 @@ async function defaultFlowDeploy(
   commitBefore: string,
   steps: DeployStep[],
   start: number,
+  marker: DeployMarkerHandle,
 ): Promise<DeployResult | DeployBlockedResult> {
   const { appDir, config: prePullConfig, onStep } = options;
 
@@ -184,6 +334,11 @@ async function defaultFlowDeploy(
       steps,
     };
   }
+
+  // The deploy is about to change things: leave a marker on disk first, so a
+  // relay that dies from here on is found at the next start. Not before the
+  // preflight above: a blocked deploy changed nothing and leaves nothing.
+  await marker.write(commitBefore, "pre_update", start);
 
   // Pre-update commands run against the PRE-pull working tree, so the
   // pre-pull config is the right source of truth for them. That config is the
@@ -313,6 +468,7 @@ async function customCommandDeploy(
   commitBefore: string,
   steps: DeployStep[],
   start: number,
+  marker: DeployMarkerHandle,
 ): Promise<DeployResult | DeployBlockedResult> {
   const { appDir, config: preCommandConfig, onStep } = options;
 
@@ -347,6 +503,10 @@ async function customCommandDeploy(
       steps,
     };
   }
+
+  // The command is about to change things: leave a marker on disk first (see
+  // defaultFlowDeploy); a blocked deploy above changed nothing and leaves none.
+  await marker.write(commitBefore, "command", start);
 
   // runShell: command is an operator-supplied shell command in .relay.yml
   // (trust boundary — see runShell JSDoc in exec.ts).

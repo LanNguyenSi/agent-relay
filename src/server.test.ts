@@ -5,7 +5,10 @@
  * other suite calls api.fetch() directly and would not notice an adapter
  * regression.
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 
@@ -32,7 +35,8 @@ vi.mock("./services/apps.js", async () => {
 import { deployAppStreaming } from "./services/apps.js";
 import { env } from "./config/env.js";
 import { RELAY_VERSION } from "./config/version.js";
-import { createRelayServer } from "./server.js";
+import { createApp, createRelayServer } from "./server.js";
+import { getHistory } from "./services/history.js";
 
 const AUTH = `Bearer ${env.AUTH_TOKEN}`;
 
@@ -305,5 +309,61 @@ describe("relay server over a real socket: SSE streaming", () => {
     expect(deployEnded).toBe(true);
     const end = await withDeadline(readFrame(reader, state), "stream end");
     expect(end).toBeNull();
+  });
+});
+
+describe("createApp: start-up reconcile of an interrupted deploy", () => {
+  const originalAppsDir = env.APPS_DIR;
+  let appsDir: string;
+
+  beforeEach(async () => {
+    appsDir = await mkdtemp(join(tmpdir(), "agent-relay-server-"));
+    (env as { APPS_DIR: string }).APPS_DIR = appsDir;
+  });
+
+  afterEach(async () => {
+    (env as { APPS_DIR: string }).APPS_DIR = originalAppsDir;
+    await rm(appsDir, { recursive: true, force: true });
+  });
+
+  it("records the deploy a marker in APPS_DIR stands for as interrupted and removes the marker", async () => {
+    const startedAt = new Date(Date.now() - 30_000).toISOString();
+    await writeFile(
+      join(appsDir, ".relay-deploy-booted.7c1f.json"),
+      JSON.stringify({ app: "booted", commitBefore: "abc123", startedAt, phase: "pre_update" }),
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      createApp();
+      await vi.waitFor(async () => {
+        expect(await getHistory("booted")).toEqual([
+          expect.objectContaining({ status: "interrupted", commitBefore: "abc123", triggeredBy: "startup-reconcile" }),
+        ]);
+      });
+      // The entry shows up before the reconcile is done: the marker goes and the warning comes last.
+      await vi.waitFor(async () => {
+        expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([]);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("deploy of booted started at"));
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("logs, and still builds the app, when the reconcile itself fails", async () => {
+    // APPS_DIR names a regular file, so listing it fails with ENOTDIR.
+    const notADir = join(appsDir, "a-file");
+    await writeFile(notADir, "x");
+    (env as { APPS_DIR: string }).APPS_DIR = notADir;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const app = createApp();
+      await vi.waitFor(() => {
+        expect(error).toHaveBeenCalledWith(expect.stringContaining("deploy reconcile at startup failed"));
+      });
+      expect((await app.request("/health")).status).toBe(200);
+    } finally {
+      error.mockRestore();
+    }
   });
 });

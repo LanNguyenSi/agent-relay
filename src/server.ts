@@ -5,6 +5,7 @@ import { logger } from "hono/logger";
 import { isAuthorized } from "./config/auth.js";
 import { api } from "./api/routes.js";
 import { reconcileSelfUpdateState } from "./deploy/self-update.js";
+import { reconcileInterruptedDeploys } from "./deploy/engine.js";
 import { createMcpServer } from "./mcp/server.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
@@ -25,6 +26,10 @@ export function createApp(): Hono {
   app.route("/api", api);
   // Marks a pending self-update record succeeded once this process runs the target revision.
   void reconcileSelfUpdateState().catch(() => {});
+  // Records a deploy the previous process never finished (its marker is still in APPS_DIR) as interrupted.
+  void reconcileInterruptedDeploys().catch((err) => {
+    console.error(`[relay] deploy reconcile at startup failed: ${err instanceof Error ? err.message : String(err)}`);
+  });
   return app;
 }
 

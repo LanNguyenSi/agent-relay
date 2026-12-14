@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -227,6 +227,13 @@ describe("listApps upstream", () => {
     const apps = await listApps();
     expect(apps).toHaveLength(12);
     expect(apps[0]).toMatchObject({ configured: true, commit: "abc1234", upstream: { state: "current" } });
+  });
+
+  it("does not list a running deploy's marker file as an app", async () => {
+    stubGit();
+    await writeFile(resolve(root, ".relay-deploy-app0.5b0c1d2e.json"), "{}");
+    const names = (await listApps()).map((a) => a.name).sort();
+    expect(names).toEqual(Array.from({ length: 12 }, (_, i) => `app${i}`).sort());
   });
 
   it("stays within the list budget when git ls-remote is slow", async () => {

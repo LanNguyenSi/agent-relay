@@ -78,21 +78,24 @@ async function save(): Promise<void> {
   }
 }
 
-export async function recordDeploy(
-  app: string,
-  result: DeployOutcome, triggeredBy: string,
+/**
+ * A deploy that never finished: the relay died while it ran, so there is no
+ * outcome, only what its on-disk marker (deploy/engine.ts) remembered.
+ */
+interface InterruptedOutcome {
+  commitBefore: string;
+  durationMs: number;
+}
+
+async function append(
+  fields: Pick<DeployRecord, "app" | "status" | "commitBefore" | "commitAfter" | "durationMs" | "triggeredBy">,
   deployId?: string,
 ): Promise<DeployRecord> {
   const list = await load();
 
   const record: DeployRecord = {
     id: `d-${++counter}`,
-    app,
-    status: result.success ? "success" : "failed",
-    commitBefore: result.commitBefore ?? "",
-    commitAfter: result.commitAfter ?? "",
-    durationMs: result.durationMs ?? 0,
-    triggeredBy,
+    ...fields,
     createdAt: new Date().toISOString(),
     ...(deployId !== undefined ? { deployId } : {}),
   };
@@ -102,6 +105,45 @@ export async function recordDeploy(
 
   await save();
   return record;
+}
+
+export async function recordDeploy(
+  app: string,
+  result: DeployOutcome, triggeredBy: string,
+  deployId?: string,
+): Promise<DeployRecord> {
+  return append(
+    {
+      app,
+      status: result.success ? "success" : "failed",
+      commitBefore: result.commitBefore ?? "",
+      commitAfter: result.commitAfter ?? "",
+      durationMs: result.durationMs ?? 0,
+      triggeredBy,
+    },
+    deployId,
+  );
+}
+
+/**
+ * Records a deploy that was cut short by a relay crash or restart (status
+ * `interrupted`). The outcome is unknown, so commitAfter stays empty: the
+ * working tree and the containers may be at the old state, the new one, or in
+ * between.
+ */
+export async function recordInterrupted(
+  app: string,
+  outcome: InterruptedOutcome,
+  triggeredBy: string,
+): Promise<DeployRecord> {
+  return append({
+    app,
+    status: "interrupted",
+    commitBefore: outcome.commitBefore,
+    commitAfter: "",
+    durationMs: outcome.durationMs,
+    triggeredBy,
+  });
 }
 
 export async function getHistory(app?: string): Promise<DeployRecord[]> {
