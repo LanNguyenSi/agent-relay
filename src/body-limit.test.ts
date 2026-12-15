@@ -40,6 +40,11 @@ import * as apps from "./services/apps.js";
 import * as historyMod from "./services/history.js";
 import { env } from "./config/env.js";
 
+// The env PUT tests drive a request body at the full ~94 MiB cap, which is by
+// far this file's slow step and scales with CPU contention, so give every test
+// in this file more than the 5 s default to survive a loaded CI runner.
+vi.setConfig({ testTimeout: 20_000 });
+
 const mockDeployApp = vi.mocked(apps.deployApp);
 const mockWriteAppEnv = vi.mocked(appEnv.writeAppEnv);
 const mockRecordDeploy = vi.mocked(historyMod.recordDeploy);
