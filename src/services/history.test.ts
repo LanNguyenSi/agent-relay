@@ -339,9 +339,9 @@ describe("save: writes are queued one after another", () => {
     const firstRenameReleased = new Promise<void>((resolve) => {
       releaseFirstRename = resolve;
     });
-    let onSecondRenameRequested: () => void = () => {};
-    const secondRenameRequested = new Promise<void>((resolve) => {
-      onSecondRenameRequested = resolve;
+    let onSecondRenameDone: () => void = () => {};
+    const secondRenameDone = new Promise<void>((resolve) => {
+      onSecondRenameDone = resolve;
     });
     let renameCalls = 0;
     const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
@@ -352,10 +352,9 @@ describe("save: writes are queued one after another", () => {
         if (renameCalls === 1) {
           onFirstRenameReached();
           await firstRenameReleased;
-        } else {
-          onSecondRenameRequested();
         }
         await actual.rename(from, to);
+        if (renameCalls > 1) onSecondRenameDone();
       }),
     }));
     try {
@@ -369,10 +368,11 @@ describe("save: writes are queued one after another", () => {
         kind: "rollback",
         markerId: "m-second",
       });
-      // Give an unqueued second write the chance to reach its own rename:
-      // with concurrent writes it does, immediately. Queued, it cannot even
-      // start (its write waits for the held rename), so the timer fires.
-      await Promise.race([secondRenameRequested, new Promise((resolve) => setTimeout(resolve, 150))]);
+      // Give an unqueued second write the chance to land completely, so that the
+      // held first write, released afterwards, overwrites it with its older
+      // list. Queued, the second write cannot start while the first rename is
+      // held, so the timer fires.
+      await Promise.race([secondRenameDone, new Promise((resolve) => setTimeout(resolve, 150))]);
       releaseFirstRename();
       await Promise.all([first, second]);
     } finally {
