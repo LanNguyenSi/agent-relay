@@ -325,6 +325,97 @@ describe("save: atomic write", () => {
   });
 });
 
+// save() queues its writes: each write starts after the previous has settled
+// and serialises the list as it is then. Without the queue two overlapping
+// saves race, and the older snapshot renamed last silently drops the newer
+// entries from the file.
+describe("save: writes are queued one after another", () => {
+  it("keeps both entries when a second write is requested while the first write's rename is in flight", async () => {
+    let onFirstRenameReached: () => void = () => {};
+    const firstRenameReached = new Promise<void>((resolve) => {
+      onFirstRenameReached = resolve;
+    });
+    let releaseFirstRename: () => void = () => {};
+    const firstRenameReleased = new Promise<void>((resolve) => {
+      releaseFirstRename = resolve;
+    });
+    let onSecondRenameRequested: () => void = () => {};
+    const secondRenameRequested = new Promise<void>((resolve) => {
+      onSecondRenameRequested = resolve;
+    });
+    let renameCalls = 0;
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.doMock("node:fs/promises", () => ({
+      ...actual,
+      rename: vi.fn(async (from: string, to: string) => {
+        renameCalls += 1;
+        if (renameCalls === 1) {
+          onFirstRenameReached();
+          await firstRenameReleased;
+        } else {
+          onSecondRenameRequested();
+        }
+        await actual.rename(from, to);
+      }),
+    }));
+    try {
+      const { recordInterrupted } = await freshHistory();
+      const first = recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", {
+        kind: "deploy",
+        markerId: "m-first",
+      });
+      await firstRenameReached;
+      const second = recordInterrupted("myapp", { commitBefore: "b", durationMs: 1 }, "startup-reconcile", {
+        kind: "rollback",
+        markerId: "m-second",
+      });
+      // Give an unqueued second write the chance to reach its own rename:
+      // with concurrent writes it does, immediately. Queued, it cannot even
+      // start (its write waits for the held rename), so the timer fires.
+      await Promise.race([secondRenameRequested, new Promise((resolve) => setTimeout(resolve, 150))]);
+      releaseFirstRename();
+      await Promise.all([first, second]);
+    } finally {
+      vi.doUnmock("node:fs/promises");
+    }
+
+    // Whichever write lands last must hold both entries: the file may never
+    // regress to the older snapshot, and the marker of the second markerId
+    // is deleted only after its entry is durable.
+    const disk = JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as Array<{ markerId?: string }>;
+    expect(disk.map((r) => r.markerId)).toEqual(["m-second", "m-first"]);
+  });
+
+  it("still runs the next write after a failed one, which rejects only its own caller", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const rename = vi.fn(async (from: string, to: string) => {
+      if (rename.mock.calls.length === 1) {
+        throw Object.assign(new Error("EACCES: permission denied, rename"), { code: "EACCES" });
+      }
+      await actual.rename(from, to);
+    });
+    vi.doMock("node:fs/promises", () => ({ ...actual, rename }));
+    try {
+      const { recordInterrupted } = await freshHistory();
+      const first = recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", {
+        kind: "deploy",
+        markerId: "m-failing",
+      });
+      const second = recordInterrupted("myapp", { commitBefore: "b", durationMs: 1 }, "startup-reconcile", {
+        kind: "rollback",
+        markerId: "m-after-failure",
+      });
+      await expect(first).rejects.toThrow("EACCES: permission denied, rename");
+      const secondRecord = await second;
+      expect(secondRecord.markerId).toBe("m-after-failure");
+    } finally {
+      vi.doUnmock("node:fs/promises");
+    }
+    const disk = JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as Array<{ markerId?: string }>;
+    expect(disk.filter((r) => r.markerId === "m-after-failure")).toHaveLength(1);
+  });
+});
+
 // ── recordInterrupted ────────────────────────────────────────────────────────
 
 describe("recordInterrupted", () => {
@@ -405,7 +496,7 @@ describe("recordInterrupted — kind and markerId", () => {
     expect(record.kind).toBe("deploy");
   });
 
-  // AC2: an operation that ran to an outcome is unchanged: a deploy/rollback
+  // An operation that ran to an outcome is unchanged: a deploy/rollback
   // record carries neither kind nor markerId, only interrupted entries do.
   it("recordDeploy entries carry no kind and no markerId", async () => {
     const { recordDeploy, getHistory } = await freshHistory();
@@ -438,7 +529,7 @@ describe("recordInterrupted — kind and markerId", () => {
     expect(disk).toHaveLength(1);
   });
 
-  // AC6: the previous start wrote the entry and died before deleting the
+  // A previous start wrote the entry and died before deleting the
   // marker. A freshly loaded module reads that entry from disk and records the
   // same marker id no second time.
   it("adds no second entry for a marker id already on disk (fresh module, previous start left it)", async () => {
@@ -472,7 +563,7 @@ describe("recordInterrupted — kind and markerId", () => {
     expect(disk.filter((r) => r.markerId === "m-prior")).toHaveLength(1);
   });
 
-  // AC7: a record whose write failed left nothing on disk, so a later attempt
+  // A record whose write failed left nothing on disk, so a later attempt
   // with the same marker id records it exactly once.
   it("records a marker id exactly once when an earlier write of it failed", async () => {
     const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
@@ -545,7 +636,7 @@ describe("recordInterrupted — kind and markerId", () => {
     expect(await getHistory("myapp")).toHaveLength(2);
   });
 
-  // AC8: a history read started together with the first recordInterrupted must
+  // A history read started together with the first recordInterrupted must
   // not lose the entry: without a shared first load each caller reads the file
   // and replaces the list, so the appended entry can be dropped.
   it("does not lose an entry written at start-up when a history read races the first load", async () => {

@@ -107,10 +107,10 @@ export interface DeployMarker {
   /** ISO timestamp of the operation's start. */
   startedAt: string;
   /**
-   * The first mutating phase the deploy entered: `pre_update` (default flow,
-   * where the pre_update hooks and then the pull come next) or `command`
-   * (custom command flow). Not updated as the deploy proceeds. A rollback
-   * marker carries `pre_update` (its only mutating phase is the reset).
+   * The first mutating phase: `pre_update` (default flow: hooks then pull)
+   * or `command` (custom command flow). Not updated as it proceeds. A
+   * rollback marker says `pre_update` (its first changing step is the
+   * reset; build/up follow; older relays only read the two known values).
    */
   phase: "pre_update" | "command";
   /**
@@ -226,16 +226,16 @@ function markerIdFor(name: string, marker: DeployMarker): string {
 }
 
 /**
- * Start-up reconcile for deploys the previous relay process never finished.
- * Every deploy marker found in APPS_DIR is an orphan (this process has run
- * nothing yet): each becomes a history entry with status `interrupted` and
- * triggeredBy `startup-reconcile`, then the marker is deleted and a warning
- * names the app, the phase and the start time. Its duration is the time from
- * the deploy's start until this reconcile, an upper bound: the moment the old
- * process died is not recorded. A marker that cannot be read, parsed or
- * recorded is logged and left in place (retried at the next start), never
- * dropped silently. Returns the number of markers reconciled; rejects when
- * APPS_DIR cannot be listed (an absent APPS_DIR just means no markers).
+ * Start-up reconcile for deploys or rollbacks the previous relay process
+ * never finished. Every marker found in APPS_DIR is an orphan (this process
+ * has run nothing yet): each becomes a history entry with status
+ * `interrupted` and triggeredBy `startup-reconcile`, then the marker is
+ * deleted and a warning names the operation kind, the app, the phase and
+ * the start time. Its duration is the time from the operation's start until
+ * this reconcile, an upper bound: the moment the old process died is not
+ * recorded. A marker that cannot be read, parsed or recorded is logged and
+ * left in place (retried at the next start), never dropped silently.
+ * Returns the count reconciled; rejects only when listing APPS_DIR fails.
  */
 export async function reconcileInterruptedDeploys(): Promise<number> {
   let names: string[];

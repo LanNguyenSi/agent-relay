@@ -3,12 +3,13 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     setupFiles: ["./vitest.setup.ts"],
-    // The same module doubles as global setup: its teardown removes the
-    // per-worker `agent-relay-test-apps-default-*` directories from the temp
-    // directory after the run (a leftover one holds a `.relay-history.json` the
-    // next run reads). The teardown runs in the main process, which exits
-    // cleanly; a per-worker teardown is not reliable (workers are killed).
-    globalSetup: ["./vitest.setup.ts"],
+    // The global setup creates one `agent-relay-test-apps-default-*` directory
+    // for the run with mkdtemp and its teardown removes exactly that directory
+    // (a leftover one holds a `.relay-history.json` the next run reads);
+    // vitest.setup.ts gives each worker a per-pool subdirectory of it. The
+    // teardown runs in the main process, which exits cleanly; a per-worker
+    // teardown is not reliable (workers are killed).
+    globalSetup: ["./vitest.global-setup.ts"],
     // Restrict discovery to source tests. The build (tsc -p
     // tsconfig.build.json) excludes `src/**/*.test.ts`, so a current build
     // emits no tests; what this filter guards against is a `dist/` left over

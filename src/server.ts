@@ -26,7 +26,7 @@ export function createApp(): Hono {
   app.route("/api", api);
   // Marks a pending self-update record succeeded once this process runs the target revision.
   void reconcileSelfUpdateState().catch(() => {});
-  // Records a deploy the previous process never finished (its marker is still in APPS_DIR) as interrupted.
+  // Records a deploy or rollback the previous process never finished (its marker is still in APPS_DIR) as interrupted.
   void reconcileInterruptedDeploys().catch((err) => {
     console.error(`[relay] deploy reconcile at startup failed: ${err instanceof Error ? err.message : String(err)}`);
   });

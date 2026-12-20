@@ -91,7 +91,24 @@ async function load(): Promise<DeployRecord[]> {
   return loading;
 }
 
-async function save(): Promise<void> {
+// Writes are queued: each write starts only after the previous one has
+// settled, and serialises `records` as it is at THAT moment (writeNow reads
+// `records` when it begins, not when save() was called). Two overlapping
+// saves would race with a snapshot of each: the older snapshot's rename
+// landing last drops from the file every entry only the newer snapshot has,
+// among them an `interrupted` entry whose marker the reconcile has just
+// deleted, defeating the marker-means-durable-entry invariant the reconcile
+// exists to keep. A failed write still rejects its own caller; the queue
+// continues past it (the catch below), so one failure never blocks the next.
+let writeQueue: Promise<unknown> = Promise.resolve();
+
+function save(): Promise<void> {
+  const write = writeQueue.then(writeNow);
+  writeQueue = write.catch(() => {});
+  return write;
+}
+
+async function writeNow(): Promise<void> {
   if (!records) return;
   const path = historyPath();
   await mkdir(dirname(path), { recursive: true });

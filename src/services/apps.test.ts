@@ -851,7 +851,7 @@ describe("rollbackApp — preflight gate", () => {
   });
 });
 
-// AC3/AC4/AC5: the standalone rollback leaves a marker on disk while it runs,
+// The standalone rollback leaves a marker on disk while it runs,
 // from before `git reset --hard` until it ends (removed on every exit path), and
 // leaves none when it fails before the reset. Mirrors the deploy marker tests
 // in src/deploy/engine.test.ts (the marker file is written through real fs into
@@ -903,12 +903,23 @@ describe("rollbackApp — on-disk marker", () => {
       return { stdout: "abc123\n", stderr: "", exitCode: 0 };
     });
 
+    const before = Date.now();
     const result = await rollbackApp("myapp", "HEAD~1");
     expect(result.success).toBe(true);
 
     expect(seenDuringReset).toHaveLength(1);
     expect(seenDuringReset[0]).toMatch(/^\.relay-deploy-myapp\.[0-9a-f-]{36}\.json$/);
-    expect(contentDuringReset).toMatchObject({ app: "myapp", commitBefore: "abc123", kind: "rollback" });
+    expect(contentDuringReset).toMatchObject({
+      app: "myapp",
+      commitBefore: "abc123",
+      kind: "rollback",
+      phase: "pre_update",
+    });
+    // The marker was stamped when the rollback began, as the deploy marker is:
+    // startedAt sits between the start of this test and now.
+    const startedAt = Date.parse((contentDuringReset as { startedAt: string }).startedAt);
+    expect(startedAt).toBeGreaterThanOrEqual(before);
+    expect(startedAt).toBeLessThanOrEqual(Date.now());
   });
 
   it.each([
@@ -947,25 +958,49 @@ describe("rollbackApp — on-disk marker", () => {
     expect(leftover.filter((n) => n.endsWith(".tmp"))).toEqual([]);
   });
 
-  it.each([
+  interface NoMarkerRow {
+    why: string;
+    setup: () => void;
+    run: () => Promise<unknown>;
+    after?: () => void;
+  }
+
+  // The unknown-commit row also lists the marker files from inside the mocked
+  // `git rev-parse --verify` call: a marker written before the verify and
+  // removed again on the abort would be invisible to a check that only looks
+  // after rollbackApp has returned.
+  const unknownCommitRow = (): NoMarkerRow => {
+    const seenAtVerify: string[][] = [];
+    return {
+      why: "an unknown commit (git rev-parse --verify fails)",
+      setup: () =>
+        mockRunExec.mockImplementation(async (cmd, args) => {
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--verify") {
+            seenAtVerify.push(await markerFiles());
+            return { stdout: "", stderr: "bad revision", exitCode: 128 };
+          }
+          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        }),
+      run: () => rollbackApp("myapp", "abc1234"),
+      after: () => expect(seenAtVerify).toEqual([[]]),
+    };
+  };
+
+  const noMarkerRows: NoMarkerRow[] = [
     { why: "an unknown app", setup: () => {}, run: () => rollbackApp("../escape") },
     {
       why: "an invalid commit reference (rejected before any git call)",
       setup: () => {},
       run: () => rollbackApp("myapp", "main"),
     },
-    {
-      why: "an unknown commit (git rev-parse --verify fails)",
-      setup: () =>
-        mockRunExec.mockImplementation(async (cmd, args) =>
-          cmd === "git" && args[0] === "rev-parse" && args[1] === "--verify" ? { stdout: "", stderr: "bad revision", exitCode: 128 } : { stdout: "abc123\n", stderr: "", exitCode: 0 },
-        ),
-      run: () => rollbackApp("myapp", "abc1234"),
-    },
-  ])("writes no marker when the rollback fails before the reset because of $why", async ({ setup, run }) => {
+    unknownCommitRow(),
+  ];
+
+  it.each(noMarkerRows)("writes no marker when the rollback fails before the reset because of $why", async ({ setup, run, after }) => {
     setup();
     await expect(run()).rejects.toThrow();
     expect(await markerFiles()).toEqual([]);
+    after?.();
   });
 
   it("writes no marker when a self-update holds the lock (conflict before the reset)", async () => {

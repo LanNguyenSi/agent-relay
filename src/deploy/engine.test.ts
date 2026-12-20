@@ -1718,7 +1718,7 @@ describe("deploy: on-disk marker", () => {
     expect(seen[0]).toHaveLength(1);
     expect(seen[0]![0]).toMatch(/^\.relay-deploy-my\.app\.[0-9a-f-]{36}\.json$/);
     // A deploy marker carries kind "deploy" and an id equal to the uuid in its
-    // name (the id the reconcile records the entry against; AC2/AC9).
+    // name (the id the reconcile records the entry against).
     expect(contents).toEqual([
       { app: "my.app", commitBefore: "abc123", startedAt: expect.any(String), phase, kind: "deploy", id: expect.stringMatching(/^[0-9a-f-]{36}$/) },
     ]);
@@ -1960,7 +1960,7 @@ describe("reconcileInterruptedDeploys", () => {
     expect(await getHistory("b-after-unreadable")).toHaveLength(1);
   });
 
-  // AC1: a marker written by a rollback is recorded as an interrupted rollback,
+  // A marker written by a rollback is recorded as an interrupted rollback,
   // carrying the commit from before the rollback, and the start-up log names a
   // rollback (not a deploy).
   it("records an orphaned rollback marker as an interrupted rollback and names the rollback in the log", async () => {
@@ -1988,14 +1988,14 @@ describe("reconcileInterruptedDeploys", () => {
     }
   });
 
-  // AC2/AC9 + the exactly-once invariant: a marker from the current release (no
-  // kind, no id) is recorded once as a deploy; recording the same marker again
-  // (a crash between the entry write and the marker delete) adds no second
-  // entry and still deletes the marker.
-  it("records a current-release marker (no kind, no id) once as a deploy and not twice on a re-run", async () => {
+  // The exactly-once invariant: a marker without kind and id, from before these
+  // fields existed, is recorded once as a deploy; recording the same marker
+  // again (a crash between the entry write and the marker delete) adds no
+  // second entry and still deletes the marker.
+  it("records a marker without kind and id (from before these fields existed) once as a deploy and not twice on a re-run", async () => {
     const id = "12345678-1234-1234-1234-1234567890ab";
     const file = `.relay-deploy-leg.${id}.json`;
-    // Legacy shape: no kind, no id field.
+    // The shape from before the fields existed: no kind, no id.
     const legacy = JSON.stringify({ app: "leg", commitBefore: "abc123", startedAt: startedAgo(90_000), phase: "command" });
     await writeFile(join(appsDir, file), legacy);
 
@@ -2012,7 +2012,7 @@ describe("reconcileInterruptedDeploys", () => {
     expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([]);
   });
 
-  // AC6 reproduced as the brief asks: the entry is already on disk and the
+  // The relay died between the two steps: the entry is already on disk and the
   // marker survived, in a freshly loaded module (fresh process). Reconcile adds
   // no second entry and deletes the marker.
   it("adds no second entry when the entry is already on disk but the marker survived (fresh module)", async () => {
