@@ -350,6 +350,34 @@ describe("createApp: start-up reconcile of an interrupted deploy", () => {
     }
   });
 
+  it("records an interrupted rollback marker as a rollback and names the rollback in the log", async () => {
+    const id = "b0000000-0000-4000-8000-000000000000";
+    const startedAt = new Date(Date.now() - 30_000).toISOString();
+    await writeFile(
+      join(appsDir, `.relay-deploy-booted-rb.${id}.json`),
+      JSON.stringify({ app: "booted-rb", commitBefore: "c0ffee", startedAt, phase: "pre_update", kind: "rollback", id }),
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      createApp();
+      await vi.waitFor(async () => {
+        expect(await getHistory("booted-rb")).toEqual([
+          expect.objectContaining({
+            status: "interrupted",
+            commitBefore: "c0ffee",
+            triggeredBy: "startup-reconcile",
+            kind: "rollback",
+            markerId: id,
+          }),
+        ]);
+        expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([]);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("rollback of booted-rb started at"));
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("logs, and still builds the app, when the reconcile itself fails", async () => {
     // APPS_DIR names a regular file, so listing it fails with ENOTDIR.
     const notADir = join(appsDir, "a-file");

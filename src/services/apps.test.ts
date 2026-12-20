@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtemp, mkdir, symlink, rm, realpath, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, symlink, rm, realpath, writeFile, readdir, readFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { safeAppDir, validateBranch, validateServiceName, fetchLogs, clampLogLines, rollbackApp, rollbackPhaseOf, deployApp, deployAppStreaming, getAppDetail, FETCH_LOGS_TIMEOUT_MS } from "./apps.js";
+import { safeAppDir, validateBranch, validateServiceName, fetchLogs, clampLogLines, rollbackApp, rollbackPhaseOf, deployApp, deployAppStreaming, getAppDetail, FETCH_LOGS_TIMEOUT_MS, acquireOperationLock } from "./apps.js";
 import { env } from "../config/env.js";
 import { STEP_OUTPUT_MAX_CHARS } from "../deploy/engine.js";
 import type { RelayConfig } from "../config/relay.js";
@@ -848,6 +848,185 @@ describe("rollbackApp — preflight gate", () => {
     const loadOrder = mockLoadHeadRelayConfig.mock.invocationCallOrder[0]!;
 
     expect(loadOrder).toBeGreaterThan(resetOrder);
+  });
+});
+
+// The standalone rollback leaves a marker on disk while it runs,
+// from before `git reset --hard` until it ends (removed on every exit path), and
+// leaves none when it fails before the reset. Mirrors the deploy marker tests
+// in src/deploy/engine.test.ts (the marker file is written through real fs into
+// env.APPS_DIR, which engine.ts is NOT mocked over in this file).
+describe("rollbackApp — on-disk marker", () => {
+  let tmpRoot: string;
+  let appsDir: string;
+  let originalAppsDir: string;
+
+  const fakeConfig: RelayConfig = {
+    name: "myapp",
+    health: "/health",
+    compose_file: "docker-compose.yml",
+    pre_update: [],
+    post_update: [],
+    rollback: true,
+  };
+  const passedPreflight = { passed: true, checks: [] };
+
+  const markerFiles = async () => (await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"));
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    tmpRoot = await mkdtemp(resolve(tmpdir(), "agent-relay-rollbackmarker-"));
+    appsDir = resolve(tmpRoot, "apps");
+    await mkdir(resolve(appsDir, "myapp"), { recursive: true });
+    originalAppsDir = env.APPS_DIR;
+    env.APPS_DIR = appsDir;
+    mockLoadHeadRelayConfig.mockResolvedValue(fakeConfig);
+    mockLoadRelayConfig.mockRejectedValue(new Error("rollbackApp read the working-tree .relay.yml"));
+    mockRunExec.mockResolvedValue({ stdout: "abc123\n", stderr: "", exitCode: 0 });
+    mockRunPreflightChecks.mockResolvedValue(passedPreflight);
+  });
+
+  afterEach(async () => {
+    env.APPS_DIR = originalAppsDir;
+    await chmod(appsDir, 0o755).catch(() => {});
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("is on disk, a rollback marker for the app, when git reset --hard runs", async () => {
+    let seenDuringReset: string[] = [];
+    let contentDuringReset: unknown = null;
+    mockRunExec.mockImplementation(async (cmd, args) => {
+      if (cmd === "git" && args[0] === "reset") {
+        seenDuringReset = await markerFiles();
+        contentDuringReset = JSON.parse(await readFile(resolve(appsDir, seenDuringReset[0]!), "utf-8"));
+      }
+      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+    });
+
+    const before = Date.now();
+    const result = await rollbackApp("myapp", "HEAD~1");
+    expect(result.success).toBe(true);
+
+    expect(seenDuringReset).toHaveLength(1);
+    expect(seenDuringReset[0]).toMatch(/^\.relay-deploy-myapp\.[0-9a-f-]{36}\.json$/);
+    expect(contentDuringReset).toMatchObject({
+      app: "myapp",
+      commitBefore: "abc123",
+      kind: "rollback",
+      phase: "pre_update",
+    });
+    // The marker was stamped when the rollback began, as the deploy marker is:
+    // startedAt sits between the start of this test and now.
+    const startedAt = Date.parse((contentDuringReset as { startedAt: string }).startedAt);
+    expect(startedAt).toBeGreaterThanOrEqual(before);
+    expect(startedAt).toBeLessThanOrEqual(Date.now());
+  });
+
+  it.each([
+    {
+      outcome: "success",
+      setup: () => {},
+      run: () => rollbackApp("myapp", "HEAD~1"),
+    },
+    {
+      outcome: "a blocked preflight (after the reset)",
+      setup: () => mockRunPreflightChecks.mockResolvedValue({ passed: false, checks: [] }),
+      run: () => rollbackApp("myapp", "HEAD~1"),
+    },
+    {
+      outcome: "a thrown reset failure",
+      setup: () =>
+        mockRunExec.mockImplementation(async (cmd, args) =>
+          cmd === "git" && args[0] === "reset" ? { stdout: "", stderr: "unable to unlink", exitCode: 128 } : { stdout: "abc123\n", stderr: "", exitCode: 0 },
+        ),
+      run: () => rollbackApp("myapp", "abc1234").catch((e: unknown) => e),
+    },
+    {
+      outcome: "a thrown compose build failure",
+      setup: () =>
+        mockRunExec.mockImplementation(async (cmd, args) =>
+          cmd === "docker" && Array.isArray(args) && args.includes("build") ? { stdout: "", stderr: "boom", exitCode: 1 } : { stdout: "abc123\n", stderr: "", exitCode: 0 },
+        ),
+      run: () => rollbackApp("myapp").catch((e: unknown) => e),
+    },
+  ])("leaves no marker and no temp file behind after $outcome", async ({ setup, run }) => {
+    setup();
+    await run();
+
+    const leftover = await readdir(appsDir);
+    expect(leftover.filter((n) => n.startsWith(".relay-deploy-"))).toEqual([]);
+    expect(leftover.filter((n) => n.endsWith(".tmp"))).toEqual([]);
+  });
+
+  interface NoMarkerRow {
+    why: string;
+    setup: () => void;
+    run: () => Promise<unknown>;
+    after?: () => void;
+  }
+
+  // The unknown-commit row also lists the marker files from inside the mocked
+  // `git rev-parse --verify` call: a marker written before the verify and
+  // removed again on the abort would be invisible to a check that only looks
+  // after rollbackApp has returned.
+  const unknownCommitRow = (): NoMarkerRow => {
+    const seenAtVerify: string[][] = [];
+    return {
+      why: "an unknown commit (git rev-parse --verify fails)",
+      setup: () =>
+        mockRunExec.mockImplementation(async (cmd, args) => {
+          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--verify") {
+            seenAtVerify.push(await markerFiles());
+            return { stdout: "", stderr: "bad revision", exitCode: 128 };
+          }
+          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        }),
+      run: () => rollbackApp("myapp", "abc1234"),
+      after: () => expect(seenAtVerify).toEqual([[]]),
+    };
+  };
+
+  const noMarkerRows: NoMarkerRow[] = [
+    { why: "an unknown app", setup: () => {}, run: () => rollbackApp("../escape") },
+    {
+      why: "an invalid commit reference (rejected before any git call)",
+      setup: () => {},
+      run: () => rollbackApp("myapp", "main"),
+    },
+    unknownCommitRow(),
+  ];
+
+  it.each(noMarkerRows)("writes no marker when the rollback fails before the reset because of $why", async ({ setup, run, after }) => {
+    setup();
+    await expect(run()).rejects.toThrow();
+    expect(await markerFiles()).toEqual([]);
+    after?.();
+  });
+
+  it("writes no marker when a self-update holds the lock (conflict before the reset)", async () => {
+    const release = acquireOperationLock("self-update", "relay");
+    try {
+      await expect(rollbackApp("myapp", "HEAD~1")).rejects.toThrow();
+    } finally {
+      release();
+    }
+    expect(await markerFiles()).toEqual([]);
+  });
+
+  it("runs the rollback and warns when the marker cannot be written, leaving no marker", async () => {
+    // Make the marker write fail (unwritable APPS_DIR) while the rollback's own
+    // reads still succeed, then restore so afterEach can clean up.
+    await chmod(appsDir, 0o500);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await rollbackApp("myapp", "HEAD~1");
+      expect(result.success).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/could not write the rollback marker for myapp/));
+    } finally {
+      warn.mockRestore();
+      await chmod(appsDir, 0o755);
+    }
+    expect(await markerFiles()).toEqual([]);
   });
 });
 

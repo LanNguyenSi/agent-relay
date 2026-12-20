@@ -92,44 +92,64 @@ export interface DeployOptions {
 }
 
 /**
- * What a running deploy leaves on disk. The operation lock lives in memory
- * only, so a relay that dies mid-deploy would otherwise leave no trace at all:
- * no history entry, nothing for the next start to find. The marker is a small
- * file in APPS_DIR (never a directory, so listApps does not show it as an
- * app) written once the pre-pull preflight has passed and before the first
- * step that changes anything, and removed when `deploy()` exits by any path.
- * A marker found at startup therefore belongs to a deploy the previous
- * process never finished (see reconcileInterruptedDeploys).
+ * What a running deploy or rollback leaves on disk. The operation lock lives in
+ * memory only, so a relay that dies mid-operation would otherwise leave no
+ * trace at all: no history entry, nothing for the next start to find. The
+ * marker is a small file in APPS_DIR (never a directory, so listApps does not
+ * show it as an app) written once the operation is about to change the working
+ * tree and removed when it exits by any path. A marker found at startup
+ * therefore belongs to an operation the previous process never finished (see
+ * reconcileInterruptedDeploys).
  */
 export interface DeployMarker {
   app: string;
   commitBefore: string;
-  /** ISO timestamp of the deploy's start. */
+  /** ISO timestamp of the operation's start. */
   startedAt: string;
   /**
-   * The first mutating phase the deploy entered: `pre_update` (default flow,
-   * where the pre_update hooks and then the pull come next) or `command`
-   * (custom command flow). Not updated as the deploy proceeds.
+   * The first mutating phase: `pre_update` (default flow: hooks then pull)
+   * or `command` (custom command flow). Not updated as it proceeds. A
+   * rollback marker says `pre_update` (its first changing step is the
+   * reset; build/up follow; older relays only read the two known values).
    */
   phase: "pre_update" | "command";
+  /**
+   * Which operation the marker stands for, so the start-up reconcile can record
+   * a rollback distinctly from a deploy. Markers written by a relay that
+   * predates this field have no `kind`; the reconcile reads those as deploys.
+   */
+  kind: DeployMarkerKind;
+  /**
+   * Stable id for this operation, equal to the uuid in the marker's file name.
+   * The start-up reconcile records it on the `interrupted` history entry and
+   * keeps at most one entry per id, so a crash between the entry write and the
+   * marker delete is not recorded twice at the next start. Markers written by a
+   * relay that predates this field have no `id`; the reconcile falls back to the
+   * uuid in the file name, which is equally stable.
+   */
+  id: string;
 }
+
+export type DeployMarkerKind = "deploy" | "rollback";
 
 const DEPLOY_MARKER_PREFIX = ".relay-deploy-";
 const DEPLOY_MARKER_SUFFIX = ".json";
+const MARKER_UUID_IN_NAME = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-interface DeployMarkerHandle {
+export interface DeployMarkerHandle {
   /** Writes the marker atomically; a failure is a warning, never an error. */
   write(commitBefore: string, phase: DeployMarker["phase"], startMs: number): Promise<void>;
   /** Removes the marker; never throws. */
   remove(): Promise<void>;
 }
 
-function createDeployMarker(appDir: string): DeployMarkerHandle {
+export function createDeployMarker(appDir: string, kind: DeployMarkerKind): DeployMarkerHandle {
   const app = basename(appDir);
-  const path = join(env.APPS_DIR, `${DEPLOY_MARKER_PREFIX}${app}.${randomUUID()}${DEPLOY_MARKER_SUFFIX}`);
+  const id = randomUUID();
+  const path = join(env.APPS_DIR, `${DEPLOY_MARKER_PREFIX}${app}.${id}${DEPLOY_MARKER_SUFFIX}`);
   return {
     async write(commitBefore, phase, startMs) {
-      const marker: DeployMarker = { app, commitBefore, startedAt: new Date(startMs).toISOString(), phase };
+      const marker: DeployMarker = { app, commitBefore, startedAt: new Date(startMs).toISOString(), phase, kind, id };
       // Same atomic idiom as services/history.ts: a uniquely named temp file
       // in the target's own directory, renamed over the target, so a crash
       // mid-write never leaves a truncated marker for the next start to trip on.
@@ -141,8 +161,8 @@ function createDeployMarker(appDir: string): DeployMarkerHandle {
       } catch (err) {
         await rm(tmp, { force: true }).catch(() => {});
         console.warn(
-          `[relay] could not write the deploy marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
-            "the deploy continues, but a relay crash during it will not be recorded",
+          `[relay] could not write the ${kind} marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
+            `the ${kind} continues, but a relay crash during it will not be recorded`,
         );
       }
     },
@@ -151,8 +171,8 @@ function createDeployMarker(appDir: string): DeployMarkerHandle {
         await rm(path, { force: true });
       } catch (err) {
         console.warn(
-          `[relay] could not remove the deploy marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
-            "the next start will record this deploy as interrupted",
+          `[relay] could not remove the ${kind} marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
+            `the next start will record this ${kind} as interrupted`,
         );
       }
     },
@@ -178,20 +198,44 @@ function parseDeployMarker(raw: string): DeployMarker | null {
   ) {
     return null;
   }
-  return { app: m.app, commitBefore: m.commitBefore, startedAt: m.startedAt, phase: m.phase };
+  return {
+    app: m.app,
+    commitBefore: m.commitBefore,
+    startedAt: m.startedAt,
+    phase: m.phase,
+    // Absent (a marker from before the field) or any value other than
+    // "rollback" is a deploy: only an explicit "rollback" marks a rollback.
+    kind: m.kind === "rollback" ? "rollback" : "deploy",
+    // Absent on a marker from before the field; reconcile falls back to the
+    // file name, so an empty string here is enough to signal "no id".
+    id: typeof m.id === "string" ? m.id : "",
+  };
 }
 
 /**
- * Start-up reconcile for deploys the previous relay process never finished.
- * Every deploy marker found in APPS_DIR is an orphan (this process has run
- * nothing yet): each becomes a history entry with status `interrupted` and
- * triggeredBy `startup-reconcile`, then the marker is deleted and a warning
- * names the app, the phase and the start time. Its duration is the time from
- * the deploy's start until this reconcile, an upper bound: the moment the old
- * process died is not recorded. A marker that cannot be read, parsed or
- * recorded is logged and left in place (retried at the next start), never
- * dropped silently. Returns the number of markers reconciled; rejects when
- * APPS_DIR cannot be listed (an absent APPS_DIR just means no markers).
+ * The stable id of a marker file: its `id` content field when it carries one,
+ * otherwise the uuid trailing its name (which a marker written by an older
+ * relay always has, and which is as stable across restarts).
+ */
+function markerIdFor(name: string, marker: DeployMarker): string {
+  if (marker.id !== "") return marker.id;
+  const core = name.startsWith(DEPLOY_MARKER_PREFIX) ? name.slice(DEPLOY_MARKER_PREFIX.length) : name;
+  const trimmed = core.endsWith(DEPLOY_MARKER_SUFFIX) ? core.slice(0, -DEPLOY_MARKER_SUFFIX.length) : core;
+  const match = MARKER_UUID_IN_NAME.exec(trimmed);
+  return match !== null ? match[0] : trimmed;
+}
+
+/**
+ * Start-up reconcile for deploys or rollbacks the previous relay process
+ * never finished. Every marker found in APPS_DIR is an orphan (this process
+ * has run nothing yet): each becomes a history entry with status
+ * `interrupted` and triggeredBy `startup-reconcile`, then the marker is
+ * deleted and a warning names the operation kind, the app, the phase and
+ * the start time. Its duration is the time from the operation's start until
+ * this reconcile, an upper bound: the moment the old process died is not
+ * recorded. A marker that cannot be read, parsed or recorded is logged and
+ * left in place (retried at the next start), never dropped silently.
+ * Returns the count reconciled; rejects only when listing APPS_DIR fails.
  */
 export async function reconcileInterruptedDeploys(): Promise<number> {
   let names: string[];
@@ -214,10 +258,16 @@ export async function reconcileInterruptedDeploys(): Promise<number> {
         marker.app,
         { commitBefore: marker.commitBefore, durationMs: Math.max(0, Date.now() - Date.parse(marker.startedAt)) },
         "startup-reconcile",
+        { kind: marker.kind, markerId: markerIdFor(name, marker) },
       );
+      // The entry carrying this marker's id is now on disk (recordInterrupted
+      // rejects if its write failed, so reaching here means it is durable): only
+      // now is the marker safe to delete. A marker whose entry could not be
+      // written stays for the next start, and an entry whose id is already in
+      // the history is not recorded a second time (see history.ts append).
       await rm(path, { force: true });
       console.warn(
-        `[relay] deploy of ${marker.app} started at ${marker.startedAt} (phase ${marker.phase}) never finished: ` +
+        `[relay] ${marker.kind} of ${marker.app} started at ${marker.startedAt} (phase ${marker.phase}) never finished: ` +
           "the relay stopped during it; recorded as interrupted, check the app and its working tree",
       );
       reconciled++;
@@ -239,7 +289,7 @@ export async function deploy(
   // deploy holds a second entry of its own from the route; it arrives as
   // options.heldOperation and is treated as this deploy's own too.
   const current = acquireOperation("deploy", options.appDir);
-  const marker = createDeployMarker(options.appDir);
+  const marker = createDeployMarker(options.appDir, "deploy");
   try {
     const { appDir, config } = options;
     let branch = options.branch;

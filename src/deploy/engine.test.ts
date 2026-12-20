@@ -1717,7 +1717,12 @@ describe("deploy: on-disk marker", () => {
     expect(seen).toHaveLength(1);
     expect(seen[0]).toHaveLength(1);
     expect(seen[0]![0]).toMatch(/^\.relay-deploy-my\.app\.[0-9a-f-]{36}\.json$/);
-    expect(contents).toEqual([{ app: "my.app", commitBefore: "abc123", startedAt: expect.any(String), phase }]);
+    // A deploy marker carries kind "deploy" and an id equal to the uuid in its
+    // name (the id the reconcile records the entry against).
+    expect(contents).toEqual([
+      { app: "my.app", commitBefore: "abc123", startedAt: expect.any(String), phase, kind: "deploy", id: expect.stringMatching(/^[0-9a-f-]{36}$/) },
+    ]);
+    expect((contents[0] as { id: string }).id).toBe(seen[0]![0]!.slice(".relay-deploy-my.app.".length, -".json".length));
     const startedAt = Date.parse((contents[0] as { startedAt: string }).startedAt);
     expect(startedAt).toBeGreaterThanOrEqual(before);
     expect(startedAt).toBeLessThanOrEqual(Date.now());
@@ -1843,7 +1848,8 @@ describe("reconcileInterruptedDeploys", () => {
       expect(await reconcileInterruptedDeploys()).toBe(2);
 
       const [a] = await getHistory("rec-a");
-      expect(a).toMatchObject({ app: "rec-a", status: "interrupted", commitBefore: "c0ffee", commitAfter: "", triggeredBy: "startup-reconcile" });
+      expect(a).toMatchObject({ app: "rec-a", status: "interrupted", commitBefore: "c0ffee", commitAfter: "", triggeredBy: "startup-reconcile", kind: "deploy" });
+      expect(a!.markerId).toBe("rec-a.1111"); // no id field: derived from the marker's file name (the trailing segment)
       expect(a!.durationMs).toBeGreaterThanOrEqual(90_000);
       expect(a!.durationMs).toBeLessThan(120_000);
       expect(await getHistory("rec-b")).toHaveLength(1);
@@ -1952,6 +1958,98 @@ describe("reconcileInterruptedDeploys", () => {
     }
     expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([".relay-deploy-a-unreadable.1.json"]);
     expect(await getHistory("b-after-unreadable")).toHaveLength(1);
+  });
+
+  // A marker written by a rollback is recorded as an interrupted rollback,
+  // carrying the commit from before the rollback, and the start-up log names a
+  // rollback (not a deploy).
+  it("records an orphaned rollback marker as an interrupted rollback and names the rollback in the log", async () => {
+    const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    await writeFile(join(appsDir, `.relay-deploy-rb.${id}.json`), marker({ app: "rb", commitBefore: "c0ffee", kind: "rollback", id }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await reconcileInterruptedDeploys()).toBe(1);
+
+      const [rec] = await getHistory("rb");
+      expect(rec).toMatchObject({
+        app: "rb",
+        status: "interrupted",
+        commitBefore: "c0ffee",
+        commitAfter: "",
+        triggeredBy: "startup-reconcile",
+        kind: "rollback",
+      });
+      expect(rec!.markerId).toBe(id);
+      // The start-up log line names a rollback, not a deploy.
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("rollback of rb started at"));
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("deploy of rb"));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // The exactly-once invariant: a marker without kind and id, from before these
+  // fields existed, is recorded once as a deploy; recording the same marker
+  // again (a crash between the entry write and the marker delete) adds no
+  // second entry and still deletes the marker.
+  it("records a marker without kind and id (from before these fields existed) once as a deploy and not twice on a re-run", async () => {
+    const id = "12345678-1234-1234-1234-1234567890ab";
+    const file = `.relay-deploy-leg.${id}.json`;
+    // The shape from before the fields existed: no kind, no id.
+    const legacy = JSON.stringify({ app: "leg", commitBefore: "abc123", startedAt: startedAgo(90_000), phase: "command" });
+    await writeFile(join(appsDir, file), legacy);
+
+    expect(await reconcileInterruptedDeploys()).toBe(1);
+    const [rec] = await getHistory("leg");
+    expect(rec).toMatchObject({ app: "leg", status: "interrupted", kind: "deploy", markerId: id });
+
+    // Simulate the previous start dying between the entry write and the marker
+    // delete: the entry is recorded, the marker is still there. Reconciling
+    // again must not add a second entry and must still delete the marker.
+    await writeFile(join(appsDir, file), legacy);
+    expect(await reconcileInterruptedDeploys()).toBe(1);
+    expect(await getHistory("leg")).toHaveLength(1);
+    expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([]);
+  });
+
+  // The relay died between the two steps: the entry is already on disk and the
+  // marker survived, in a freshly loaded module (fresh process). Reconcile adds
+  // no second entry and deletes the marker.
+  it("adds no second entry when the entry is already on disk but the marker survived (fresh module)", async () => {
+    const id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+    await writeFile(
+      join(appsDir, ".relay-history.json"),
+      JSON.stringify([
+        {
+          id: "d-1",
+          app: "rb2",
+          status: "interrupted",
+          commitBefore: "c0ffee",
+          commitAfter: "",
+          durationMs: 3,
+          triggeredBy: "startup-reconcile",
+          createdAt: new Date().toISOString(),
+          kind: "rollback",
+          markerId: id,
+        },
+      ]),
+    );
+    await writeFile(join(appsDir, `.relay-deploy-rb2.${id}.json`), marker({ app: "rb2", commitBefore: "c0ffee", kind: "rollback", id }));
+
+    const previousAppsDir = process.env.APPS_DIR;
+    process.env.APPS_DIR = appsDir;
+    vi.resetModules();
+    try {
+      const { reconcileInterruptedDeploys: freshReconcile } = await import("./engine.js");
+      expect(await freshReconcile()).toBe(1);
+
+      const disk = JSON.parse(await readFile(join(appsDir, ".relay-history.json"), "utf-8")) as Array<{ app: string; markerId?: string }>;
+      expect(disk.filter((r) => r.app === "rb2")).toHaveLength(1);
+      expect(disk.filter((r) => r.markerId === id)).toHaveLength(1);
+      expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([]);
+    } finally {
+      process.env.APPS_DIR = previousAppsDir;
+    }
   });
 });
 

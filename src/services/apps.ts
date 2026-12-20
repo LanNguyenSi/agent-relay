@@ -2,7 +2,7 @@ import { resolve, sep, dirname, basename, isAbsolute } from "node:path";
 import { readdir, stat, lstat, readlink, realpath } from "node:fs/promises";
 import { env } from "../config/env.js";
 import { loadRelayConfig, loadHeadRelayConfig, RelayConfigError } from "../config/relay.js";
-import { deploy, stepExecOptions, capStepOutput, DeployConflictError, acquireOperationLock, acquireOperationEntry, assertOperationAllowed, isOperationLocked, type ActiveOperation } from "../deploy/engine.js";
+import { deploy, stepExecOptions, capStepOutput, DeployConflictError, acquireOperationLock, acquireOperationEntry, assertOperationAllowed, isOperationLocked, createDeployMarker, type ActiveOperation } from "../deploy/engine.js";
 import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } from "../deploy/preflight.js";
 import { runExec } from "../deploy/exec.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "../deploy/timeouts.js";
@@ -415,65 +415,83 @@ async function rollbackAppInner(
   const commitBefore = (await runExec("git", ["rev-parse", "HEAD"], dir)).stdout.trim();
 
   // Verify the target resolves to a commit BEFORE touching the tree, so an
-  // unknown ref fails as before_reset with nothing modified.
+  // unknown ref fails as before_reset with nothing modified. This also comes
+  // before the marker is written: a rollback that cannot name its target never
+  // starts to change anything and so leaves no marker.
   const verify = await runExec("git", ["rev-parse", "--verify", `${target}^{commit}`], dir);
   if (verify.exitCode !== 0) {
     throw new Error(`Rollback failed: unknown commit '${target}': ` + capStepOutput(verify.stderr));
   }
 
-  // Mark the phase BEFORE the reset runs: a `git reset --hard` that exits
-  // non-zero (or is killed by the step timeout) can already have rewritten
-  // part of the working tree, so any failure from here on is after_reset.
-  markReset();
-  const checkout = await runExec("git", ["reset", "--hard", target], dir);
-  if (checkout.exitCode !== 0) throw new Error("Rollback failed: " + capStepOutput(checkout.stderr));
+  // The rollback is about to change the working tree: leave a marker before the
+  // first reset (see the deploy marker in deploy/engine.ts), so a relay that
+  // dies from here on is found at the next start and recorded as an
+  // `interrupted` rollback. It is removed on every exit path — success, a
+  // blocked preflight return and a thrown error — so it only ever stands on
+  // disk while the rollback runs or after the relay died during one. If the
+  // marker cannot be written the rollback still runs (the write logs a
+  // warning), just as a deploy continues without its marker.
+  const marker = createDeployMarker(dir, "rollback");
+  try {
+    await marker.write(commitBefore, "pre_update", Date.now());
 
-  // Reload .relay.yml against the tree `git reset --hard` just moved to —
-  // same rationale as deploy/engine.ts's "reload .relay.yml" step: the
-  // commit being rolled back TO may carry its own compose_file/health/
-  // rollback values, and the preflight + build/up below must validate and
-  // run against THAT config, not whatever was loaded from the pre-reset
-  // tree. (If the rolled-back commit's .relay.yml is itself invalid,
-  // the loader throws RelayConfigError here, same as every other
-  // safeAppDir()-then-load call site in this module.)
-  // It is read from the commit the reset just checked out, not from the
-  // working tree, for the same reason as in deployApp: `compose_file` and the
-  // timeouts below must come from what was pushed.
-  const config = await loadHeadRelayConfig(dir);
+    // Mark the phase BEFORE the reset runs: a `git reset --hard` that exits
+    // non-zero (or is killed by the step timeout) can already have rewritten
+    // part of the working tree, so any failure from here on is after_reset.
+    markReset();
+    const checkout = await runExec("git", ["reset", "--hard", target], dir);
+    if (checkout.exitCode !== 0) throw new Error("Rollback failed: " + capStepOutput(checkout.stderr));
 
-  // Same gate, same rationale, as deploy/engine.ts's rollbackIfEnabled: the
-  // 2026-07-15 incident class (docker silently auto-creating an empty
-  // bind-mount directory over a deployed app's config) applies just as much
-  // to this standalone rollback path as it does to auto-rollback or a
-  // forward deploy. `only: ROLLBACK_CRITICAL_CHECKS` restricts the battery
-  // to exactly the three in ROLLBACK_CRITICAL_CHECKS (the mount congruence,
-  // the bind-mount sources and `compose_drift`) — the other checks
-  // (`git_clean`/`git_remote_reachable` protect a `git pull`, which this
-  // function never runs; the rest are non-critical signal) are never even
-  // started, so this emergency-restore path isn't waiting on runExec calls
-  // (300s timeout each) that buy it nothing. `phase: "all"` stays explicit
-  // so every phase bucket (pre-pull and post-pull) is visited —
-  // `only` then narrows within that to just those three.
-  const preflight = await runPreflightChecks({
-    appDir: dir,
-    config,
-    phase: "all",
-    force: true,
-    only: ROLLBACK_CRITICAL_CHECKS,
-  });
-  if (!preflight.passed) {
+    // Reload .relay.yml against the tree `git reset --hard` just moved to —
+    // same rationale as deploy/engine.ts's "reload .relay.yml" step: the
+    // commit being rolled back TO may carry its own compose_file/health/
+    // rollback values, and the preflight + build/up below must validate and
+    // run against THAT config, not whatever was loaded from the pre-reset
+    // tree. (If the rolled-back commit's .relay.yml is itself invalid,
+    // the loader throws RelayConfigError here, same as every other
+    // safeAppDir()-then-load call site in this module.)
+    // It is read from the commit the reset just checked out, not from the
+    // working tree, for the same reason as in deployApp: `compose_file` and the
+    // timeouts below must come from what was pushed.
+    const config = await loadHeadRelayConfig(dir);
+
+    // Same gate, same rationale, as deploy/engine.ts's rollbackIfEnabled: the
+    // 2026-07-15 incident class (docker silently auto-creating an empty
+    // bind-mount directory over a deployed app's config) applies just as much
+    // to this standalone rollback path as it does to auto-rollback or a
+    // forward deploy. `only: ROLLBACK_CRITICAL_CHECKS` restricts the battery
+    // to exactly the three in ROLLBACK_CRITICAL_CHECKS (the mount congruence,
+    // the bind-mount sources and `compose_drift`) — the other checks
+    // (`git_clean`/`git_remote_reachable` protect a `git pull`, which this
+    // function never runs; the rest are non-critical signal) are never even
+    // started, so this emergency-restore path isn't waiting on runExec calls
+    // (300s timeout each) that buy it nothing. `phase: "all"` stays explicit
+    // so every phase bucket (pre-pull and post-pull) is visited —
+    // `only` then narrows within that to just those three.
+    const preflight = await runPreflightChecks({
+      appDir: dir,
+      config,
+      phase: "all",
+      force: true,
+      only: ROLLBACK_CRITICAL_CHECKS,
+    });
+    if (!preflight.passed) {
+      const commitAfter = (await runExec("git", ["rev-parse", "HEAD"], dir)).stdout.trim();
+      return { success: false, blocked: true, preflight, commitBefore, commitAfter };
+    }
+
+    const build = await runExec("docker", ["compose", "-f", config.compose_file, "build"], dir, stepExecOptions(config));
+    if (build.exitCode !== 0) throw new Error("Rebuild failed: " + capStepOutput(build.stderr));
+
+    const up = await runExec("docker", ["compose", "-f", config.compose_file, "up", "-d"], dir, stepExecOptions(config));
+    if (up.exitCode !== 0) throw new Error("Restart failed: " + capStepOutput(up.stderr));
+
     const commitAfter = (await runExec("git", ["rev-parse", "HEAD"], dir)).stdout.trim();
-    return { success: false, blocked: true, preflight, commitBefore, commitAfter };
+    return { success: true, commitBefore, commitAfter };
+  } finally {
+    // remove() never throws, so it cannot mask the result or the error above.
+    await marker.remove();
   }
-
-  const build = await runExec("docker", ["compose", "-f", config.compose_file, "build"], dir, stepExecOptions(config));
-  if (build.exitCode !== 0) throw new Error("Rebuild failed: " + capStepOutput(build.stderr));
-
-  const up = await runExec("docker", ["compose", "-f", config.compose_file, "up", "-d"], dir, stepExecOptions(config));
-  if (up.exitCode !== 0) throw new Error("Restart failed: " + capStepOutput(up.stderr));
-
-  const commitAfter = (await runExec("git", ["rev-parse", "HEAD"], dir)).stdout.trim();
-  return { success: true, commitBefore, commitAfter };
 }
 
 // Alias of the shared COMPOSE_QUERY_TIMEOUT_MS (deploy/timeouts.ts) for the

@@ -52,7 +52,7 @@ flowchart TD
         APPSDIR[("one directory per app<br/>checkout, compose file, .relay.yml")]
         HIST[(".relay-history.json")]
         SELFST[(".relay-self-update.json")]
-        DEPMARK[(".relay-deploy-*.json<br/>only while a deploy runs")]
+        DEPMARK[(".relay-deploy-*.json<br/>only while a deploy or rollback runs")]
         APPENV[("per-app .env")]
     end
 
@@ -112,25 +112,25 @@ The same chain in words:
   app's checkout, `src/services/history.ts` writes `.relay-history.json`,
   `src/deploy/self-update.ts` writes `.relay-self-update.json`,
   `src/deploy/engine.ts` writes a `.relay-deploy-<app>.<uuid>.json` marker for
-  as long as a deploy runs, and `src/services/env.ts` rewrites each app's
-  `.env`. All five sit under `APPS_DIR`.
+  as long as a deploy or rollback runs, and `src/services/env.ts` rewrites each
+  app's `.env`. All five sit under `APPS_DIR`.
 
 ## Modules
 
 | Module | Owns | Calls |
 |--------|------|-------|
 | `src/index.ts` | process entry: reads env, builds the server, binds `PORT` | `src/server.ts` |
-| `src/server.ts` | the single HTTP server, `/mcp` routing and its auth check, `GET /health`, the start-up reconcile of an interrupted self-update and of interrupted deploys | `src/api`, `src/mcp`, `src/config/auth.ts`, `src/deploy/self-update.ts`, `src/deploy/engine.ts` |
+| `src/server.ts` | the single HTTP server, `/mcp` routing and its auth check, `GET /health`, the start-up reconcile of an interrupted self-update and of interrupted deploys and rollbacks | `src/api`, `src/mcp`, `src/config/auth.ts`, `src/deploy/self-update.ts`, `src/deploy/engine.ts` |
 | `src/api/routes.ts` | every HTTP route, the `/api` auth middleware, SSE deploy streaming, deploy-id and branch pre-validation | `src/services`, `src/config`, `src/deploy/exec.ts`, `src/deploy/self-update.ts` |
 | `src/api/body-limit.ts` | the request body caps: 1 MiB, plus the computed cap for the env PUT | -- |
 | `src/mcp/server.ts` | the 5 `relay_*` tools and their zod input schemas | `src/services`, `src/config/version.ts` |
 | `src/services/apps.ts` | app-name and path containment (`safeAppDir`), app listing and detail, deploy and rollback entrypoints, log fetch | `src/deploy/engine.ts`, `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config` |
-| `src/services/history.ts` | the deploy history file, newest 100 records, atomic writes; also the `interrupted` record for a deploy the relay died in | `src/config/env.ts` |
+| `src/services/history.ts` | the deploy history file, newest 100 records, atomic writes; also the `interrupted` record (with its `kind` and marker id) for a deploy or rollback the relay died in | `src/config/env.ts` |
 | `src/services/env.ts` | read and write of each app's `.env` (flat `KEY=VALUE`) | `src/services/apps.ts` for containment |
 | `src/services/upstream.ts` | read-only upstream state per app (`git ls-remote`, cached) | `src/deploy/exec.ts` |
 | `src/services/cpu.ts` | host CPU usage from `/proc/stat` | -- |
 | `src/services/branch-name.ts`, `src/services/deploy-id.ts` | leaf validators shared across layers | -- |
-| `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the on-disk deploy marker and its start-up reconcile, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config/relay.ts`, `src/services/history.ts` |
+| `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the on-disk deploy and rollback marker and its start-up reconcile, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config/relay.ts`, `src/services/history.ts` |
 | `src/deploy/preflight.ts` | the 9 pre-flight checks and which phases and `force` levels they gate | `src/deploy/compose-drift.ts`, `src/deploy/exec.ts`, `src/config` |
 | `src/deploy/compose-drift.ts` | the `compose_drift` check: the working-tree compose file against the blob at the checked-out commit, critical, not overridable by `force` | `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/deploy/exec.ts` |
 | `src/deploy/exec.ts` | `runExec` (`execFile` argv) and `runShell` (`/bin/sh -c`), step timeout and output buffer budgets | -- |
@@ -148,7 +148,8 @@ The same chain in words:
 The call direction is one way: interface to surface to services to engine to
 exec, and outward from there (the one shortcut: at start-up `src/server.ts`
 calls `src/deploy/self-update.ts` to finish the record of an interrupted
-self-update, and `src/deploy/engine.ts` to record an interrupted deploy; the
+self-update, and `src/deploy/engine.ts` to record an interrupted deploy or
+rollback; the
 engine in turn calls `src/services/history.ts` for that one record). The surfaces never run a command themselves except the fixed host-metric pipelines in `GET /api/system`; `src/deploy` never
 imports `src/api` or `src/mcp`. A cross-layer import is
 `src/deploy/engine.ts` on `src/services/branch-name.ts`, a validator leaf with
@@ -177,20 +178,26 @@ the host apps directory). There is no database and no queue.
   that fixes a broken config is not gated on the stale copy.
 - `.relay-history.json`: the last 100 deploy and rollback records across all
   apps, with commit before and after, status (`success`, `failed`, or
-  `interrupted` for a deploy the relay died in), duration, trigger source (`api`
-  or `mcp`, or `startup-reconcile` for an interrupted deploy) and an optional
-  caller-supplied deploy id. Written atomically, read
+  `interrupted` for a deploy or rollback the relay died in), duration, trigger source (`api`
+  or `mcp`, or `startup-reconcile` for an interrupted operation) and an optional
+  caller-supplied deploy id. An `interrupted` entry additionally carries `kind`
+  (`deploy` or `rollback`) and an internal `markerId`; neither field is present
+  on an entry for an operation that ran to an outcome. Written atomically, read
   once into memory at first use.
 - `.relay-self-update.json`: the current or last relay image-update attempt and
   its outcome, reconciled at start-up.
-- `.relay-deploy-<app>.<uuid>.json`: one small marker per running deploy (app,
-  commit before, start time, first mutating phase). Written atomically after the
-  pre-pull preflight has passed and before the first step that changes
-  anything, removed when the deploy ends by any path (success, failure, blocked
-  after the pull, exception). A marker found at start-up belongs to a deploy the
-  previous process never finished: `createApp()` records it as an `interrupted`
-  history entry (`triggeredBy: startup-reconcile`) and deletes it. It is a file,
-  not a directory, so the app list does not show it.
+- `.relay-deploy-<app>.<uuid>.json`: one small marker per running deploy or
+  rollback (app, commit before, start time, first mutating phase, `kind`, `id`).
+  Written atomically before the operation's first change to the working tree (a
+  deploy: after the pre-pull preflight has passed; a rollback: before `git reset
+  --hard`, and not at all if the rollback fails before the reset), removed when
+  the operation ends by any path (success, failure, blocked, exception). A marker
+  found at start-up belongs to an operation the previous process never finished:
+  `createApp()` records it as an `interrupted` history entry (`triggeredBy:
+  startup-reconcile`, `kind: "deploy"` or `"rollback"`), deletes it only once the
+  entry is on disk, and records a marker's `id` at most once, so a crash between
+  the entry write and the delete is not recorded twice. It is a file, not a
+  directory, so the app list does not show it.
 - Each app's `.env`: read and rewritten through the API as a flat key and value
   list.
 - In memory only: the operation lock that keeps a self-update from overlapping a
