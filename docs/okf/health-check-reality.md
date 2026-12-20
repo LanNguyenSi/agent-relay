@@ -11,7 +11,7 @@ description: >-
   in docs/operations.md's Deploy lifecycle section; README.md keeps only a
   pointer to it.
 tags: [health-check, dead-code, docs-drift, deploy]
-timestamp: 2026-12-14T06:34:26Z
+timestamp: 2026-12-20T10:48:24Z
 sources:
   - src/deploy/engine.ts
   - docs/operations.md
@@ -43,10 +43,10 @@ is the only health check that runs during a deploy:
   exhausting every service/port combination `maxRetries` times, it reports
   failure.
 - **Per-attempt timeouts**: the in-container fetch aborts after 5 s
-  (`AbortSignal.timeout(5000)` in the snippet, `engine.ts:635#"const jsSnippet = "`) and the
+  (`AbortSignal.timeout(5000)` in the snippet, `engine.ts:685#"const jsSnippet = "`) and the
   `docker compose exec` running it is capped at 15 s
-  (`PROBE_EXEC_TIMEOUT_MS`, `engine.ts:574#"export const PROBE_EXEC_TIMEOUT_MS"`, passed to the exec at
-  `engine.ts:640#"{ timeoutMs: PROBE_EXEC_TIMEOUT_MS }"`), so a wedged probe counts as one failed attempt instead
+  (`PROBE_EXEC_TIMEOUT_MS`, `engine.ts:624#"export const PROBE_EXEC_TIMEOUT_MS"`, passed to the exec at
+  `engine.ts:690#"{ timeoutMs: PROBE_EXEC_TIMEOUT_MS }"`), so a wedged probe counts as one failed attempt instead
   of inheriting the 300 s step default.
 
 `docs/operations.md`'s Deploy lifecycle section describes exactly this behavior.
