@@ -373,3 +373,206 @@ describe("recordInterrupted", () => {
     expect(list.find((r) => r.id === "d-1" || r.id === "d-2")).toBeUndefined();
   });
 });
+
+// ── the interrupted entry's kind and marker id (reconcile correlation) ────────
+
+describe("recordInterrupted — kind and markerId", () => {
+  it("carries kind and markerId on an interrupted entry and persists them", async () => {
+    const { recordInterrupted, getHistory } = await freshHistory();
+    const record = await recordInterrupted(
+      "myapp",
+      { commitBefore: "abc123", durationMs: 4200 },
+      "startup-reconcile",
+      { kind: "rollback", markerId: "m-uuid-1" },
+    );
+
+    expect(record).toMatchObject({ status: "interrupted", kind: "rollback", markerId: "m-uuid-1" });
+    expect((await getHistory("myapp"))[0]).toMatchObject({ kind: "rollback", markerId: "m-uuid-1" });
+    expect(JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8"))[0]).toMatchObject({
+      kind: "rollback",
+      markerId: "m-uuid-1",
+    });
+  });
+
+  it("records an interrupted deploy with kind deploy", async () => {
+    const { recordInterrupted } = await freshHistory();
+    const record = await recordInterrupted(
+      "myapp",
+      { commitBefore: "abc", durationMs: 1 },
+      "startup-reconcile",
+      { kind: "deploy", markerId: "m-deploy-1" },
+    );
+    expect(record.kind).toBe("deploy");
+  });
+
+  // AC2: an operation that ran to an outcome is unchanged: a deploy/rollback
+  // record carries neither kind nor markerId, only interrupted entries do.
+  it("recordDeploy entries carry no kind and no markerId", async () => {
+    const { recordDeploy, getHistory } = await freshHistory();
+    const record = await recordDeploy(
+      "myapp",
+      { success: true, commitBefore: "a", commitAfter: "b", durationMs: 5 },
+      "api",
+    );
+    expect("kind" in record).toBe(false);
+    expect("markerId" in record).toBe(false);
+    const stored = (await getHistory("myapp"))[0]!;
+    expect("kind" in stored).toBe(false);
+    expect("markerId" in stored).toBe(false);
+  });
+
+  it("keeps at most one entry per marker id when the same marker is recorded twice", async () => {
+    const { recordInterrupted, getHistory } = await freshHistory();
+    const first = await recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", {
+      kind: "deploy",
+      markerId: "m-once",
+    });
+    const second = await recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", {
+      kind: "deploy",
+      markerId: "m-once",
+    });
+
+    expect(second.id).toBe(first.id);
+    expect(await getHistory("myapp")).toHaveLength(1);
+    const disk = JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as unknown[];
+    expect(disk).toHaveLength(1);
+  });
+
+  // AC6: the previous start wrote the entry and died before deleting the
+  // marker. A freshly loaded module reads that entry from disk and records the
+  // same marker id no second time.
+  it("adds no second entry for a marker id already on disk (fresh module, previous start left it)", async () => {
+    const prior = [
+      {
+        id: "d-5",
+        app: "myapp",
+        status: "interrupted",
+        commitBefore: "abc",
+        commitAfter: "",
+        durationMs: 7,
+        triggeredBy: "startup-reconcile",
+        createdAt: new Date().toISOString(),
+        kind: "rollback",
+        markerId: "m-prior",
+      },
+    ];
+    await writeFile(join(tmpDir, ".relay-history.json"), JSON.stringify(prior));
+
+    const { recordInterrupted, getHistory } = await freshHistory();
+    const again = await recordInterrupted("myapp", { commitBefore: "abc", durationMs: 90 }, "startup-reconcile", {
+      kind: "rollback",
+      markerId: "m-prior",
+    });
+
+    expect(again.id).toBe("d-5");
+    const list = await getHistory("myapp");
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ durationMs: 7 }); // the original entry, not a new one
+    const disk = JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as Array<{ markerId?: string }>;
+    expect(disk.filter((r) => r.markerId === "m-prior")).toHaveLength(1);
+  });
+
+  // AC7: a record whose write failed left nothing on disk, so a later attempt
+  // with the same marker id records it exactly once.
+  it("records a marker id exactly once when an earlier write of it failed", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.doMock("node:fs/promises", () => ({
+      ...actual,
+      rename: vi.fn(async () => {
+        throw Object.assign(new Error("EACCES: permission denied, rename"), { code: "EACCES" });
+      }),
+    }));
+    try {
+      const { recordInterrupted } = await freshHistory();
+      await expect(
+        recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", {
+          kind: "deploy",
+          markerId: "m-failed",
+        }),
+      ).rejects.toThrow("EACCES");
+    } finally {
+      vi.doUnmock("node:fs/promises");
+    }
+    // The failed write left no entry on disk.
+    expect((await readdir(tmpDir)).filter((n) => n === ".relay-history.json")).toEqual([]);
+
+    // The next attempt, on a fresh module with the real fs, records it once.
+    vi.resetModules();
+    process.env.APPS_DIR = tmpDir;
+    const { recordInterrupted, getHistory } = await import("./history.js");
+    const rec = await recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", {
+      kind: "deploy",
+      markerId: "m-failed",
+    });
+    expect(rec).toMatchObject({ markerId: "m-failed" });
+    expect(await getHistory("myapp")).toHaveLength(1);
+    const disk = JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as Array<{ markerId?: string }>;
+    expect(disk.filter((r) => r.markerId === "m-failed")).toHaveLength(1);
+  });
+
+  it("writes the entry to disk on the second attempt when the first write in the same process failed", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const rename = vi
+      .fn(actual.rename)
+      .mockRejectedValueOnce(Object.assign(new Error("EACCES: permission denied, rename"), { code: "EACCES" }));
+    vi.doMock("node:fs/promises", () => ({ ...actual, rename }));
+    try {
+      const { recordInterrupted } = await freshHistory();
+      const record = () =>
+        recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", {
+          kind: "rollback",
+          markerId: "m-retry",
+        });
+      await expect(record()).rejects.toThrow("EACCES");
+      await record();
+    } finally {
+      vi.doUnmock("node:fs/promises");
+    }
+    const disk = JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as Array<{ markerId?: string }>;
+    expect(disk.map((r) => r.markerId)).toEqual(["m-retry"]);
+  });
+
+  it("still records two distinct marker ids as two entries", async () => {
+    const { recordInterrupted, getHistory } = await freshHistory();
+    await recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", {
+      kind: "deploy",
+      markerId: "m-a",
+    });
+    await recordInterrupted("myapp", { commitBefore: "b", durationMs: 1 }, "startup-reconcile", {
+      kind: "rollback",
+      markerId: "m-b",
+    });
+    expect(await getHistory("myapp")).toHaveLength(2);
+  });
+
+  // AC8: a history read started together with the first recordInterrupted must
+  // not lose the entry: without a shared first load each caller reads the file
+  // and replaces the list, so the appended entry can be dropped.
+  it("does not lose an entry written at start-up when a history read races the first load", async () => {
+    const seed = Array.from({ length: 100 }, (_, i) => ({
+      id: `d-${i + 1}`,
+      app: "other",
+      status: "success",
+      commitBefore: "a",
+      commitAfter: "b",
+      durationMs: 1,
+      triggeredBy: "ci",
+      createdAt: new Date().toISOString(),
+    }));
+    await writeFile(join(tmpDir, ".relay-history.json"), JSON.stringify(seed));
+
+    const { recordInterrupted, getHistory } = await freshHistory();
+    // Neither is awaited before the other is started, so both reach the
+    // first load in the same tick.
+    const [entry] = await Promise.all([
+      recordInterrupted("race", { commitBefore: "x", durationMs: 1 }, "startup-reconcile"),
+      getHistory(),
+    ]);
+
+    const after = await getHistory();
+    expect(after.some((r) => r.id === entry.id)).toBe(true);
+    expect(after.filter((r) => r.app === "race")).toHaveLength(1);
+    const disk = JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as Array<{ app: string }>;
+    expect(disk.filter((r) => r.app === "race")).toHaveLength(1);
+  });
+});

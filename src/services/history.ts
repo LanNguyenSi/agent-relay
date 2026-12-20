@@ -33,10 +33,34 @@ export interface DeployRecord {
    * history files written before the field existed.
    */
   deployId?: string;
+  /**
+   * Present only on an `interrupted` record written by the start-up reconcile:
+   * the kind of operation the orphaned marker stood for, so a deploy the relay
+   * died in can be told from a rollback. Absent on every record that ran to an
+   * outcome (a `success`/`failed` deploy or rollback) and on `interrupted`
+   * records written by a relay that predates the field.
+   */
+  kind?: "deploy" | "rollback";
+  /**
+   * Present only on an `interrupted` record written by the start-up reconcile:
+   * the id of the marker file the record stands for (the uuid in its name).
+   * The reconcile keeps at most one entry per marker id and deletes a marker
+   * only once the entry carrying that id is durable on disk, so a marker that
+   * outlived both its operation and the crash between the write and the delete
+   * is not recorded a second time at the next start. Absent on every other
+   * record.
+   */
+  markerId?: string;
 }
 
 const MAX_RECORDS = 100;
 let records: DeployRecord[] | null = null;
+// The in-flight first read, shared between concurrent first callers (see
+// load). Without it two simultaneous history reads each parse the file and
+// replace the module-level `records`, so an entry a concurrent
+// recordInterrupted appended into one of those lists is silently dropped when
+// the other caller replaces the list.
+let loading: Promise<DeployRecord[]> | null = null;
 let counter = 0;
 
 function historyPath(): string {
@@ -45,19 +69,26 @@ function historyPath(): string {
 
 async function load(): Promise<DeployRecord[]> {
   if (records) return records;
+  // Share one read between concurrent first callers: whoever arrives second
+  // awaits the same promise rather than starting a second readFile that would
+  // later replace the list the first caller's append already grew.
+  if (loading) return loading;
 
-  try {
-    const data = await readFile(historyPath(), "utf-8");
-    records = JSON.parse(data) as DeployRecord[];
-    counter = records.reduce((max, r) => {
-      const n = parseInt(r.id.replace("d-", ""), 10);
-      return isNaN(n) ? max : Math.max(max, n);
-    }, 0);
-  } catch {
-    records = [];
-  }
+  loading = (async () => {
+    try {
+      const data = await readFile(historyPath(), "utf-8");
+      records = JSON.parse(data) as DeployRecord[];
+      counter = records.reduce((max, r) => {
+        const n = parseInt(r.id.replace("d-", ""), 10);
+        return isNaN(n) ? max : Math.max(max, n);
+      }, 0);
+    } catch {
+      records = [];
+    }
+    return records;
+  })();
 
-  return records;
+  return loading;
 }
 
 async function save(): Promise<void> {
@@ -79,19 +110,37 @@ async function save(): Promise<void> {
 }
 
 /**
- * A deploy that never finished: the relay died while it ran, so there is no
- * outcome, only what its on-disk marker (deploy/engine.ts) remembered.
+ * A deploy or rollback that never finished: the relay died while it ran, so
+ * there is no outcome, only what its on-disk marker (deploy/engine.ts)
+ * remembered.
  */
 interface InterruptedOutcome {
   commitBefore: string;
   durationMs: number;
 }
 
-async function append(
-  fields: Pick<DeployRecord, "app" | "status" | "commitBefore" | "commitAfter" | "durationMs" | "triggeredBy">,
-  deployId?: string,
-): Promise<DeployRecord> {
+type AppendFields = Pick<
+  DeployRecord,
+  "app" | "status" | "commitBefore" | "commitAfter" | "durationMs" | "triggeredBy" | "kind" | "markerId"
+>;
+
+async function append(fields: AppendFields, deployId?: string): Promise<DeployRecord> {
   const list = await load();
+
+  if (fields.markerId !== undefined) {
+    const existing = list.find((r) => r.markerId === fields.markerId);
+    if (existing !== undefined) {
+      // At most one entry per marker id. The entry may have been loaded from
+      // disk at a later start (the previous process recorded it and died before
+      // deleting the marker) or left in the in-memory list by an earlier append
+      // whose write then failed. Either way, do not add a second; but still
+      // save, so an entry that is only in memory becomes durable before the
+      // caller deletes the marker it stands for (a marker is deleted only once
+      // its entry is on disk).
+      await save();
+      return existing;
+    }
+  }
 
   const record: DeployRecord = {
     id: `d-${++counter}`,
@@ -126,15 +175,18 @@ export async function recordDeploy(
 }
 
 /**
- * Records a deploy that was cut short by a relay crash or restart (status
- * `interrupted`). The outcome is unknown, so commitAfter stays empty: the
- * working tree and the containers may be at the old state, the new one, or in
- * between.
+ * Records a deploy or rollback that was cut short by a relay crash or restart
+ * (status `interrupted`). The outcome is unknown, so commitAfter stays empty:
+ * the working tree and the containers may be at the old state, the new one, or
+ * in between. `kind` says which operation the marker stood for; `markerId`
+ * is that marker's id, which lets the start-up reconcile record each marker
+ * exactly once (see append).
  */
 export async function recordInterrupted(
   app: string,
   outcome: InterruptedOutcome,
   triggeredBy: string,
+  opts?: { kind: "deploy" | "rollback"; markerId: string },
 ): Promise<DeployRecord> {
   return append({
     app,
@@ -143,6 +195,7 @@ export async function recordInterrupted(
     commitAfter: "",
     durationMs: outcome.durationMs,
     triggeredBy,
+    ...(opts !== undefined ? { kind: opts.kind, markerId: opts.markerId } : {}),
   });
 }
 
