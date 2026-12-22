@@ -21,6 +21,21 @@ const instructions = (stage: string, keyword: string) =>
     line.trim().replace(/^(\S+)\s+/, (_m, k: string) => `${k.toUpperCase()} `),
   );
 
+describe("container base image", () => {
+  // A tag can move between two builds; a digest cannot. The value itself is not
+  // pinned here, so a dependency update that changes it stays green.
+  it("names every base image by tag and full digest, the same one in all stages", () => {
+    const froms = read("Dockerfile")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => /^from\s/i.test(line));
+    const pinned =
+      /^[Ff][Rr][Oo][Mm]\s+[^\s@]+:[^\s@]+@(sha256:[0-9a-f]{64})(\s+[Aa][Ss]\s+\S+)?$/;
+    expect(froms.filter((line) => !pinned.test(line))).toEqual([]);
+    expect(new Set(froms.map((line) => pinned.exec(line)?.[1])).size).toBe(1);
+  });
+});
+
 describe("container init (zombie reaping)", () => {
   it("installs tini in the runtime image", () => {
     expect(runtimeStage()).toMatch(/^RUN [^\n]*apk add[^\n]*\btini\b/im);
