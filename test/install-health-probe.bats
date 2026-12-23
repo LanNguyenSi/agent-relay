@@ -80,12 +80,9 @@ _wait_for_health() {
 }
 
 # A Docker client that exits 0 after sending INT to the shell that waits for it,
-# as Ctrl-C does: on attempt <n> only, the other attempts are refused.
+# as Ctrl-C does.
 _docker_interrupts() {
-  _shim "${HOST_BIN}/docker" "echo \"\$*\" >> '${LOG}/docker'
-n=0
-while read -r _; do n=\$((n + 1)); done < '${LOG}/docker'
-[ \$n -ne $1 ] || kill -INT \"\$(< '${LOG}/shell')\"
+  _shim "${HOST_BIN}/docker" "kill -INT \"\$(< '${LOG}/shell')\"
 exit 0"
 }
 
@@ -149,10 +146,9 @@ exec sleep 20"
 }
 
 @test "wait: Ctrl-C during an attempt exits 130 without a success line, with and without timeout on the host" {
-  _docker_interrupts 1
+  _docker_interrupts
   for host in present absent; do
     _host_timeout "$host"
-    : > "${LOG}/docker"
     run "$TIMEOUT_BIN" -k 2 40 "$BASH" -c "
       INSTALL_SH_SOURCE_ONLY=1 . '${INSTALL_SH}'
       PATH='${HOST_BIN}'
