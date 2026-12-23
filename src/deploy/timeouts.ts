@@ -1,10 +1,12 @@
 /**
  * Timeout for read-only queries: a `docker compose` ps/logs read (including
- * the health check's `ps --services --status running`), a `git ls-remote`
- * remote read, or a `git rev-parse`. None has a side effect, so what matters
- * is that none can hold the deploy lock (deploy engine) or the operation lock
- * (services) while it waits on a wedged daemon or a remote that accepts the
- * connection but never answers. Unbounded they inherit
+ * the preflight's `ps` and the health check's `ps --services --status
+ * running`), the preflight's `git status`, a `git ls-remote` remote read, or a
+ * `git rev-parse`. None changes the app (`git status` may refresh the index's
+ * cached file data), so what matters is that none can hold the deploy lock
+ * (deploy engine) or the operation lock (services) while it waits on a wedged
+ * daemon or a remote that accepts the connection but never answers. Unbounded
+ * they inherit
  * `DEFAULT_STEP_TIMEOUT_MS` from deploy/exec.ts (300 s), which is a step budget
  * for builds and pulls, not for a status read. 30 s is generous for these
  * commands.

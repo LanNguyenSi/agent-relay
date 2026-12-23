@@ -2585,7 +2585,10 @@ describe("health probe bounds", () => {
   // 30 s on the list; that attempt is spent without probing anything (a
   // cut-off service name must never be probed) and the loop waits and
   // retries. A later attempt that gets a real list can still pass.
-  it("treats a timed-out service list as one failed attempt and lets a later list pass", async () => {
+  it.each([
+    { killReason: "timeout" as const, exitCode: 130 },
+    { killReason: "maxbuffer" as const, exitCode: 1 },
+  ])("treats a service list cut off ($killReason) as one failed attempt and lets a later list pass", async ({ killReason, exitCode }) => {
     let listCalls = 0;
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("--abbrev-ref")) return { stdout: "main\n", stderr: "", exitCode: 0 };
@@ -2593,9 +2596,9 @@ describe("health probe bounds", () => {
       if (command === "docker" && args.includes("--status")) {
         listCalls++;
         if (listCalls === 1) {
-          // Answered too late; the partial, cut-off "tru" must not be probed.
-          // 130 is what docker compose exits with when the limit ends it.
-          return { stdout: "app\ntru", stderr: "", exitCode: 130, killReason: "timeout" as const };
+          // Cut off; the partial "tru" must not be probed.
+          // 130 is what docker compose exits with when the time limit ends it.
+          return { stdout: "app\ntru", stderr: "", exitCode, killReason };
         }
         return { stdout: "app\n", stderr: "", exitCode: 0 };
       }
@@ -2616,14 +2619,17 @@ describe("health probe bounds", () => {
     expect(healthStep?.output).toContain("(attempt 2)");
   });
 
-  it("names the time limit as the cause when every service list timed out, probing nothing", async () => {
+  it.each([
+    { killReason: "timeout" as const, exitCode: 130, shows: "listing the running services timed out after 30000 ms" },
+    { killReason: "maxbuffer" as const, exitCode: 1, shows: "listing the running services exceeded the output limit" },
+  ])("names the limit as the cause when every service list was cut off ($killReason), probing nothing", async ({ killReason, exitCode, shows }) => {
     let probeCount = 0;
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("--abbrev-ref")) return { stdout: "main\n", stderr: "", exitCode: 0 };
       if (command === "git" && args.includes("rev-parse")) return { stdout: "abc123\n", stderr: "", exitCode: 0 };
       if (command === "docker" && args.includes("--status")) {
         // Every list hits the limit; its partial "app" output must be ignored.
-        return { stdout: "app\n", stderr: "", exitCode: 130, killReason: "timeout" as const };
+        return { stdout: "app\n", stderr: "", exitCode, killReason };
       }
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
         probeCount++;
@@ -2637,9 +2643,7 @@ describe("health probe bounds", () => {
     expect(result.success).toBe(false);
     const healthStep = result.steps.find((s) => s.name === "health check");
     expect(healthStep?.status).toBe("failure");
-    expect(healthStep?.output).toContain(
-      "listing the running services timed out after 30000 ms", // COMPOSE_QUERY_TIMEOUT_MS
-    );
+    expect(healthStep?.output).toContain(shows);
     expect(healthStep?.output).not.toContain("no running service was reachable to probe");
     // Nothing was probed: the timed-out lists' output was never used.
     expect(probeCount).toBe(0);
@@ -2652,26 +2656,42 @@ describe("health probe bounds", () => {
   it.each([
     {
       name: "names the time limit, not an earlier attempt's probe result, when the last list timed out",
+      killReason: "timeout" as const,
       timesOut: (call: number) => call > 1,
       shows: "listing the running services timed out after 30000 ms", // COMPOSE_QUERY_TIMEOUT_MS
       hides: "503",
     },
     {
       name: "reports the last probe, not a timeout, when only an earlier list timed out",
+      killReason: "timeout" as const,
       timesOut: (call: number) => call === 1,
       shows: "last probe (app:8080/health): HTTP_STATUS=503",
       hides: "timed out",
     },
-  ])("$name", async ({ timesOut, shows, hides }) => {
+    {
+      name: "names the output limit, not an earlier attempt's probe result, when the last list was too long",
+      killReason: "maxbuffer" as const,
+      timesOut: (call: number) => call > 1,
+      shows: "listing the running services exceeded the output limit",
+      hides: "503",
+    },
+    {
+      name: "reports the last probe, not the output limit, when only an earlier list was too long",
+      killReason: "maxbuffer" as const,
+      timesOut: (call: number) => call === 1,
+      shows: "last probe (app:8080/health): HTTP_STATUS=503",
+      hides: "output limit",
+    },
+  ])("$name", async ({ killReason, timesOut, shows, hides }) => {
     let listCalls = 0;
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("--abbrev-ref")) return { stdout: "main\n", stderr: "", exitCode: 0 };
       if (command === "git" && args.includes("rev-parse")) return { stdout: "abc123\n", stderr: "", exitCode: 0 };
       if (command === "docker" && args.includes("--status")) {
         listCalls++;
-        // A timed-out list carries a name that must not reach the log tail.
+        // A cut-off list carries a name that must not reach the log tail.
         return timesOut(listCalls)
-          ? { stdout: "app\ntru", stderr: "", exitCode: 130, killReason: "timeout" as const }
+          ? { stdout: "app\ntru", stderr: "", exitCode: 130, killReason }
           : { stdout: "app\n", stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
@@ -2732,6 +2752,78 @@ describe("deploy - branch validation of the auto-detected branch", () => {
       expect(result.steps.find((s) => s.name === "compose build")).toBeUndefined();
     });
   }
+
+  // What a failed read printed looks like a branch and must not be pulled.
+  it.each([
+    { read: "cut off by the time limit", exitCode: 130, killReason: "timeout" as const, shows: "git rev-parse timed out after 30000 ms" },
+    { read: "that exited non-zero", exitCode: 128, killReason: undefined, shows: "Invalid branch name" },
+  ])("does not pull the text printed by a branch read $read", async ({ exitCode, killReason, shows }) => {
+    mockRunExec.mockImplementation(async (command, args) => {
+      if (command === "git" && args.includes("--abbrev-ref")) {
+        return { stdout: "mai", stderr: "", exitCode, ...(killReason ? { killReason } : {}) };
+      }
+      if (command === "git" && args.includes("rev-parse")) return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return { stdout: "ok", stderr: "", exitCode: 0 };
+    });
+
+    const result = await deploy({ appDir: "/app", config: baseConfig });
+
+    expect(result.success).toBe(false);
+    const pullStep = result.steps.find((s) => s.name === "git pull");
+    expect(pullStep?.status).toBe("failure");
+    expect(pullStep?.output).toContain(shows);
+    expect(gitPullCalls()).toHaveLength(0);
+    const read = mockRunExec.mock.calls.find(([c, a]) => c === "git" && a.includes("--abbrev-ref"));
+    expect(read?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
+  });
+
+  // A commit read cut off at a limit stops the deploy before the first change,
+  // in both flows. A failure git itself answered with does not.
+  const cutOff = { stdout: "abc1", exitCode: 130, killReason: "timeout" as const, stops: "git rev-parse timed out after 30000 ms" };
+  const tooLong = { stdout: "abc1", exitCode: 1, killReason: "maxbuffer" as const, stops: "git rev-parse exceeded the output limit" };
+  // `git rev-parse HEAD` in a repository without a commit.
+  const refused = { stdout: "HEAD\n", exitCode: 128, killReason: undefined, stops: undefined };
+
+  it.each([
+    { flow: "default", command: undefined, rollback: true, read: "cut off by the time limit", ...cutOff },
+    { flow: "command", command: "./deploy.sh", rollback: true, read: "cut off by the time limit", ...cutOff },
+    { flow: "default", command: undefined, rollback: false, read: "cut off by the output limit", ...tooLong },
+    { flow: "command", command: "./deploy.sh", rollback: false, read: "cut off by the output limit", ...tooLong },
+    { flow: "default", command: undefined, rollback: true, read: "that exited non-zero", ...refused },
+    { flow: "command", command: "./deploy.sh", rollback: true, read: "that exited non-zero", ...refused },
+  ])("$flow flow, rollback $rollback: a commit read $read", async ({ command, rollback, stdout, exitCode, killReason, stops }) => {
+    const config: RelayConfig = { ...baseConfig, pre_update: ["./hook.sh"], rollback, ...(command ? { command } : {}) };
+    mockLoadRelayConfig.mockResolvedValue(config);
+    mockRunExec.mockImplementation(async (cmd, args) => {
+      if (cmd === "git" && args.includes("--abbrev-ref")) return { stdout: "main\n", stderr: "", exitCode: 0 };
+      if (cmd === "git" && args.includes("rev-parse")) {
+        return { stdout, stderr: "", exitCode, ...(killReason ? { killReason } : {}) };
+      }
+      if (cmd === "docker" && args.includes("--status")) return { stdout: "app\n", stderr: "", exitCode: 0 };
+      return { stdout: "ok", stderr: "", exitCode: 0 };
+    });
+    const streamed: string[] = [];
+
+    const result = await deploy({ appDir: "/app", config, onStep: (s) => streamed.push(s.name) });
+
+    expect({ before: result.commitBefore, after: result.commitAfter }).toEqual({ before: "unknown", after: "unknown" });
+    const read = mockRunExec.mock.calls.find(([c, a]) => c === "git" && a.includes("rev-parse") && !a.includes("--abbrev-ref"));
+    expect(read?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
+    const shell = mockRunShell.mock.calls.map(([c]) => c);
+    if (stops) {
+      expect(result.success).toBe(false);
+      expect(result.steps).toEqual([expect.objectContaining({ name: "read commit", status: "failure" })]);
+      expect(result.steps[0]!.output).toContain(stops);
+      expect(streamed).toEqual(["read commit"]);
+      expect(shell).toEqual([]);
+      expect(gitPullCalls()).toHaveLength(0);
+      expect(mockRunExec.mock.calls.filter(([, a]) => a[0] === "reset" || a.includes("up"))).toHaveLength(0);
+    } else {
+      expect(result.success).toBe(true);
+      expect(shell).toContain(command ?? "./hook.sh");
+      expect(gitPullCalls()).toHaveLength(command ? 0 : 1);
+    }
+  });
 
   it("defence in depth: an engine caller-supplied invalid branch is rejected too", async () => {
     // The HTTP/MCP entrypoints validate first (services/apps.ts); this pins
