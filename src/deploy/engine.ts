@@ -655,6 +655,11 @@ async function runHealthCheck(
   let lastProbeService = "";
   let lastProbeDetail = "";
   let lastKnownServices: string[] = [];
+  // True when the LAST attempt was spent waiting on a service list that never
+  // answered: the daemon accepted the connection but never replied within the
+  // read-query limit, so nothing was probed that attempt. The failure text
+  // names the time limit rather than the (stale) result of an earlier probe.
+  let lastAttemptTimedOut = false;
 
   // Try each running service with node fetch, with retries for startup time
   const healthStep = await runStep(stepName, async () => {
@@ -668,7 +673,19 @@ async function runHealthCheck(
         "docker",
         ["compose", "-f", config.compose_file, "ps", "--services", "--status", "running"],
         appDir,
+        // Read-only: bounded by the shared 30 s so a daemon that accepts the
+        // connection but never answers costs one 30 s attempt, not the 300 s
+        // step default, and the retry loop can still try again.
+        { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS },
       );
+      if (services.killReason === "timeout") {
+        // The list hit the limit: its partial output is untrusted (a cut-off
+        // service name must never be probed), so this attempt is spent
+        // without probing anything; wait the normal pause and try again.
+        lastAttemptTimedOut = true;
+        continue;
+      }
+      lastAttemptTimedOut = false;
       const serviceList = services.stdout.trim().split("\n").filter(Boolean);
       if (serviceList.length > 0) lastKnownServices = serviceList;
 
@@ -703,14 +720,19 @@ async function runHealthCheck(
       }
     }
 
-    const probeDetail = lastProbeDetail
-      ? ` — last probe (${lastProbeService}): ${lastProbeDetail}`
-      : " — no running service was reachable to probe";
+    const failure = lastAttemptTimedOut
+      ? // The last attempt never got a service list at all, so an earlier
+        // attempt's probe result is not the last thing we saw: name the time
+        // limit as the cause instead of the stale probe detail or "no running
+        // service was reachable to probe".
+        `${failurePrefix}Health check failed: listing the running services timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`
+      : `${failurePrefix}Health check failed: no service responded on ${healthPath} after ${maxRetries} attempts` +
+        (lastProbeDetail
+          ? ` — last probe (${lastProbeService}): ${lastProbeDetail}`
+          : " — no running service was reachable to probe");
     const containerLogs = await captureContainerLogsTail(appDir, config.compose_file, lastKnownServices);
     return {
-      stdout:
-        `${failurePrefix}Health check failed: no service responded on ${healthPath} after ${maxRetries} attempts${probeDetail}\n\n` +
-        containerLogs,
+      stdout: `${failure}\n\n${containerLogs}`,
       stderr: "",
       exitCode: 1,
     };

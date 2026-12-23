@@ -13,7 +13,7 @@ sources:
 
 # Deploy preflight phase model — which checks run when, and rollback's config source
 
-`runPreflightChecks` (`src/deploy/preflight.ts:81-107`) does not always run all 9 checks. A `phase` option (`PreflightPhase = "pre-pull" | "post-pull" | "all"`, default `"all"`) selects a subset, because half the checks only have signal against one side of `git pull`.
+`runPreflightChecks` (`src/deploy/preflight.ts:82-108`) does not always run all 9 checks. A `phase` option (`PreflightPhase = "pre-pull" | "post-pull" | "all"`, default `"all"`) selects a subset, because half the checks only have signal against one side of `git pull`.
 
 ## The 9 checks, by phase
 
@@ -29,14 +29,14 @@ Post-pull (`phase === "post-pull" || "all"`), against the freshly-pulled tree an
 - `containers_running` — non-critical.
 - `traefik_labels` — non-critical.
 - `health_defined` — critical.
-- `compose_bind_mount_sources_exist` — **critical**. Post-pull placement means a `.relay.yml`/compose fix that lands in the same commit as a new bind-mount path is checked against the tree that actually has it (`preflight.ts:407-420`).
+- `compose_bind_mount_sources_exist` — **critical**. Post-pull placement means a `.relay.yml`/compose fix that lands in the same commit as a new bind-mount path is checked against the tree that actually has it (`preflight.ts:424-437`).
 - `compose_drift`: **critical**. Compares the compose file in the working tree with the file at the checked-out commit, just before `compose build` (`src/deploy/compose-drift.ts`; what it does and does not cover is in [docs/security.md](../security.md#relayyml-shell-exec-trust-boundary)). A tracked file that differs, or a git failure, refuses the build even with `force`; an untracked file or one outside the app checkout passes with a `WARNING:` message, and so does a difference in line endings alone (CRLF against LF, decided in-process on the bytes read, without asking git; `ident`, `working-tree-encoding` and `filter` conversions are drift). The commit decides the path too: every directory on the compose path is looked up with `git ls-tree`, a symlink there must be the same symlink at the commit (it is then followed by its committed link text), and a tracked directory replaced by a symlink is refused.
 
 `checkGitClean` and `checkGitRemoteReachable` are tautologies after a successful pull (a pull that succeeded already proves the tree is clean and the remote reachable), which is why the default flow runs them only pre-pull rather than in both slices — re-running them post-pull would just duplicate signal (`engine.ts:439-441#"// re-running them here would just duplicate signal."`).
 
 ## Force: which checks it can skip, and why two can't be skipped
 
-`runPreflightChecks` gates on **all** checks by default, or only **critical** checks when `force: true` (`preflight.ts:102-104`):
+`runPreflightChecks` gates on **all** checks by default, or only **critical** checks when `force: true` (`preflight.ts:103-105`):
 
 ```
 passed = force ? checks.filter(c => c.critical).every(c => c.passed) : checks.every(c => c.passed)
@@ -51,22 +51,22 @@ Every `rollbackIfEnabled` call site passes the config captured **before** the mu
 - `defaultFlowDeploy` closes over `prePullConfig` (the parameter named `config` at `engine.ts:334#"const { appDir, config: prePullConfig, onStep } = options;"`) and passes it to every `rollbackIfEnabled(prePullConfig, ...)` call (`engine.ts:426#"await rollbackIfEnabled(prePullConfig"`, `engine.ts:477#"await rollbackIfEnabled(prePullConfig"`, `engine.ts:487#"await rollbackIfEnabled(prePullConfig"`, `engine.ts:498#"await rollbackIfEnabled(prePullConfig"`, `engine.ts:507#"await rollbackIfEnabled(prePullConfig"`) — including the post-health-check rollback, which runs *after* `config` (the post-pull reload) was used for the build/up/health steps themselves.
 - `customCommandDeploy` does the same with `preCommandConfig` (`engine.ts:523#"const { appDir, config: preCommandConfig, onStep } = options;"`, calls at `engine.ts:587#"await rollbackIfEnabled(preCommandConfig"`, `engine.ts:596#"await rollbackIfEnabled(preCommandConfig"`).
 
-This is deliberate, not an oversight: `rollback: boolean` is read from whichever config is passed to `rollbackIfEnabled` (`engine.ts:846#"if (!config.rollback) {"`), and the engine always passes the pre-mutation one on purpose. A commit that ships a broken app **and** flips `rollback: false` in the same commit does not get to disable its own safety net — the pre-pull value of `rollback` (from the last-known-good commit) governs whether the *current* deploy's rollback fires; the new `rollback: false` only takes effect starting with the *next* deploy. Regression-pinned by `src/deploy/engine.test.ts` "rollback boolean honors pre-pull config, not post-pull" (`engine.test.ts:498#"rollback boolean honors pre-pull config"`). The same reasoning is why `rollbackIfEnabled`'s rebuild/restart steps use the pre-pull `compose_file` too, and why the health check that closes the rollback (step `rollback: health check`, run after a successful `compose up` through the same `runHealthCheck` a deploy uses) probes the pre-pull `health`, `health_port` and `compose_file`, not the post-pull ones (pinned for every pull-path rollback trigger, reload failure, compose build, compose up, post_update and the forward health check, by the `it.each` "probes with the pre-deploy health path, port and compose_file" in `engine.test.ts`): `git reset --hard` restores the OLD tree, where the OLD `compose_file` is the one on disk — regression-pinned by a separate test, "rolls back using pre-pull compose_file when reload fails" (`engine.test.ts:469-495#"expect(rollbackBuildCalls.at(-1)?.[1]).toContain("`, rationale comment at `engine.test.ts:485-487#"// NEW compose_file path may not exist."`).
+This is deliberate, not an oversight: `rollback: boolean` is read from whichever config is passed to `rollbackIfEnabled` (`engine.ts:868#"if (!config.rollback) {"`), and the engine always passes the pre-mutation one on purpose. A commit that ships a broken app **and** flips `rollback: false` in the same commit does not get to disable its own safety net — the pre-pull value of `rollback` (from the last-known-good commit) governs whether the *current* deploy's rollback fires; the new `rollback: false` only takes effect starting with the *next* deploy. Regression-pinned by `src/deploy/engine.test.ts` "rollback boolean honors pre-pull config, not post-pull" (`engine.test.ts:498#"rollback boolean honors pre-pull config"`). The same reasoning is why `rollbackIfEnabled`'s rebuild/restart steps use the pre-pull `compose_file` too, and why the health check that closes the rollback (step `rollback: health check`, run after a successful `compose up` through the same `runHealthCheck` a deploy uses) probes the pre-pull `health`, `health_port` and `compose_file`, not the post-pull ones (pinned for every pull-path rollback trigger, reload failure, compose build, compose up, post_update and the forward health check, by the `it.each` "probes with the pre-deploy health path, port and compose_file" in `engine.test.ts`): `git reset --hard` restores the OLD tree, where the OLD `compose_file` is the one on disk — regression-pinned by a separate test, "rolls back using pre-pull compose_file when reload fails" (`engine.test.ts:469-495#"expect(rollbackBuildCalls.at(-1)?.[1]).toContain("`, rationale comment at `engine.test.ts:485-487#"// NEW compose_file path may not exist."`).
 
 The standalone rollback (`rollbackApp`, `src/services/apps.ts:390-495#"return { success: true, commitBefore, commitAfter }"`, behind `POST /api/apps/:name/rollback` and the MCP `relay_rollback` tool) works the other way: after `git reset --hard` it re-reads `.relay.yml` from the target commit, out of the commit object and not from the working tree (`apps.ts:445-456#"const config = await loadHeadRelayConfig(dir)"`) and uses that config for its preflight gate and for `compose build`/`up` (`apps.ts:471-487#"up.exitCode !== 0"`).
 
 ## Rollback gates on `only` three checks, not `phase`'s whole battery
 
 Both rollback call sites — `rollbackApp` (`services/apps.ts:471-477`) and
-the auto-rollback path `rollbackIfEnabled` (`engine.ts:858-863#"only: ROLLBACK_CRITICAL_CHECKS,"`) — pass
+the auto-rollback path `rollbackIfEnabled` (`engine.ts:880-885#"only: ROLLBACK_CRITICAL_CHECKS,"`) — pass
 `phase: "all", force: true` **and** `only: ROLLBACK_CRITICAL_CHECKS`
-(`preflight.ts:75-79`), where `ROLLBACK_CRITICAL_CHECKS` is exactly
+(`preflight.ts:76-80`), where `ROLLBACK_CRITICAL_CHECKS` is exactly
 `["apps_root_mount_congruence", "compose_bind_mount_sources_exist", "compose_drift"]`. `only`
-(`PreflightOptions.only`, `preflight.ts:43-59`) is a third, independent
+(`PreflightOptions.only`, `preflight.ts:44-60`) is a third, independent
 knob alongside `phase` and `force`: unlike `force` (which still runs every
 check for the given phase and only changes how `passed` is computed), a
 check name not in `only` is never pushed onto the `tasks` array at all
-(`preflight.ts:86-99`) — its `runExec` call (each bounded by `exec.ts`'s
+(`preflight.ts:87-100`) — its `runExec` call (each bounded by `exec.ts`'s
 300s timeout) never fires.
 
 This matters specifically for rollback because it's the emergency-restore

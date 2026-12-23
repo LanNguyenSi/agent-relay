@@ -42,12 +42,19 @@ is the only health check that runs during a deploy:
   service's own container**. The first `exitCode === 0` wins; after
   exhausting every service/port combination `maxRetries` times, it reports
   failure.
-- **Per-attempt timeouts**: the in-container fetch aborts after 5 s
-  (`AbortSignal.timeout(5000)` in the snippet, `engine.ts:685#"const jsSnippet = "`) and the
-  `docker compose exec` running it is capped at 15 s
-  (`PROBE_EXEC_TIMEOUT_MS`, `engine.ts:624#"export const PROBE_EXEC_TIMEOUT_MS"`, passed to the exec at
-  `engine.ts:690#"{ timeoutMs: PROBE_EXEC_TIMEOUT_MS }"`), so a wedged probe counts as one failed attempt instead
-  of inheriting the 300 s step default.
+- **Three limits on a single attempt**: the read-only service list
+  (`docker compose -f <compose_file> ps --services --status running`) is
+  bounded at 30 s (`COMPOSE_QUERY_TIMEOUT_MS`, shared with the other read-only
+  compose and git queries; passed at
+  `engine.ts:672#"const services = await runExec("`) so a daemon that accepts the
+  connection but never answers costs one 30 s attempt that probes nothing
+  (its partial output is never used) rather than the 300 s step default; the
+  in-container fetch then aborts after 5 s (`AbortSignal.timeout(5000)` in the
+  snippet, `engine.ts:702#"const jsSnippet = "`) and the `docker compose exec` running
+  it is capped at 15 s (`PROBE_EXEC_TIMEOUT_MS`,
+  `engine.ts:624#"export const PROBE_EXEC_TIMEOUT_MS"`, passed to the exec at
+  `engine.ts:707#"{ timeoutMs: PROBE_EXEC_TIMEOUT_MS }"`), so a wedged probe likewise
+  counts as one failed attempt instead of inheriting the 300 s step default.
 
 `docs/operations.md`'s Deploy lifecycle section describes exactly this behavior.
 
