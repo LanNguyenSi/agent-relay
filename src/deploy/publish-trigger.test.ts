@@ -36,50 +36,32 @@ const matches = (pattern: string, file: string): boolean => {
 };
 const publishes = (file: string): boolean => (trigger().paths ?? []).some((pattern) => matches(pattern, file));
 
-// The parser below reads only the Dockerfile forms it is sure about. Any other
-// form fails the test, so that no source is skipped without a sign.
-const unsupported = (what: string, line: string): never => {
-  throw new Error(`Dockerfile: ${what}, teach this test before using it: ${line}`);
-};
-const INSTRUCTIONS = /^(FROM|RUN|COPY|ADD|WORKDIR|ENV|ARG|EXPOSE|HEALTHCHECK|ENTRYPOINT|CMD)$/i;
-
-// The sources of every COPY or ADD from the build context (`--from=` of a
-// stage is not one of them).
+// The sources of every COPY from the build context. This does not parse
+// Dockerfile syntax: it accepts one plain form of each line and throws on the
+// rest, so nothing Docker would read from the context is skipped without a
+// sign. Every instruction stands on one line (no continuation, no heredoc, no
+// parser directive), RUN takes no flag (`--mount` can read the context), and
+// COPY takes unquoted plain paths, with at most `--from=` of an earlier stage.
 const contextSources = (): string[] => {
-  const text = readFileSync(resolve(root, "Dockerfile"), "utf8");
-  const directive = /^\s*#\s*(?:escape|syntax)\s*=.*$/im.exec(text);
-  if (directive) unsupported("parser directive", directive[0]);
-
   const stages = new Set<string>();
-  // Docker drops comment and blank lines before it joins continued lines, and
-  // allows blanks after the backslash.
-  return text
-    .split(/\r?\n/)
-    .filter((line) => !/^\s*(#|$)/.test(line))
-    .join("\n")
-    .replace(/\\[ \t]*\n/g, " ")
+  return readFileSync(resolve(root, "Dockerfile"), "utf8")
     .split("\n")
-    .flatMap((line) => {
-      const [, instruction, args = ""] = /^\s*(\S+)\s*(.*?)\s*$/.exec(line) ?? [];
-      if (!INSTRUCTIONS.test(instruction ?? "")) unsupported("unknown instruction", line);
-      if (args.includes("<<")) unsupported("heredoc", line);
-      if (/^RUN$/i.test(instruction) && /(^|\s)--mount\b/.test(args)) unsupported("RUN --mount", line);
-      if (/^FROM$/i.test(instruction)) {
-        const stage = /\sAS\s+(\S+)$/i.exec(args)?.[1];
-        if (stage) stages.add(stage.toLowerCase());
+    .flatMap((line): string[] => {
+      const refuse = (): never => {
+        throw new Error(`Dockerfile line in a form this test does not read, teach it first: ${line}`);
+      };
+      if (/^#\s*\w+\s*=/.test(line)) return refuse();
+      if (line === "" || line.startsWith("#")) return [];
+      if (/\\\s*$|<</.test(line)) return refuse();
+      if (/^(WORKDIR|ARG|ENV|EXPOSE|HEALTHCHECK|ENTRYPOINT|CMD) |^RUN [a-z]/.test(line)) return [];
+      const stage = /^FROM [^\s$]+(?: AS ([a-z]+))?$/.exec(line);
+      if (stage) {
+        if (stage[1]) stages.add(stage[1]);
+        return [];
       }
-      if (!/^(COPY|ADD)$/i.test(instruction)) return [];
-
-      const from = /(?:^|\s)--from=(\S+)/.exec(args)?.[1];
-      if (from !== undefined) {
-        return stages.has(from.toLowerCase()) ? [] : unsupported("--from that names no stage", line);
-      }
-      const rest = args.replace(/^(?:--\S+\s+)*/, "");
-      const words = rest.startsWith("[") ? (JSON.parse(rest) as string[]) : rest.split(/\s+/);
-      if (words.length < 2) unsupported("COPY or ADD without source and target", line);
-      const sources = words.slice(0, -1);
-      if (sources.some((source) => /\.\.|\$|:/.test(source))) unsupported("source with .., a variable or a URL", line);
-      return sources;
+      const copy = /^COPY (?:--from=([a-z]+) )?((?:[\w./][\w./*-]* )+)[\w./][\w./-]*$/.exec(line);
+      if (!copy || (copy[1] && !stages.has(copy[1]))) return refuse();
+      return copy[1] ? [] : copy[2].trim().split(" ");
     });
 };
 
@@ -88,10 +70,10 @@ const contextSources = (): string[] => {
 // only a pattern that reaches the whole tree covers it.
 const contextInputs = (): string[] =>
   contextSources().flatMap((source) => {
-    // `package-lock.json*` is the lockfile, optional for the build.
-    const path = source.replace(/^\.?\//, "").replace(/\*$/, "");
-    const isDirectory = path === "" || path.endsWith("/") || statSync(resolve(root, path)).isDirectory();
-    if (!isDirectory) return [path];
+    // The one wildcard in use: the lockfile, optional for the build.
+    const path = source === "package-lock.json*" ? "package-lock.json" : source;
+    if (/\*|\.\./.test(path)) throw new Error(`Dockerfile: COPY source with a wildcard or ..: ${source}`);
+    if (!statSync(resolve(root, path)).isDirectory()) return [path];
     const directory = path.replace(/\/?$/, "/");
     return ["file.ts", "nested/deeper/file.ts", "nested/deeper/file.json"].map((file) => directory + file);
   });
