@@ -79,6 +79,16 @@ _wait_for_health() {
   elapsed="${output##*elapsed=}"
 }
 
+# A Docker client that exits 0 after sending INT to the shell that waits for it,
+# as Ctrl-C does: on attempt <n> only, the other attempts are refused.
+_docker_interrupts() {
+  _shim "${HOST_BIN}/docker" "echo \"\$*\" >> '${LOG}/docker'
+n=0
+while read -r _; do n=\$((n + 1)); done < '${LOG}/docker'
+[ \$n -ne $1 ] || kill -INT \"\$(< '${LOG}/shell')\"
+exit 0"
+}
+
 _attempts() { wc -l < "${LOG}/docker" | tr -d '[:space:]'; }
 
 _no_probe_left() {
@@ -138,15 +148,57 @@ exec sleep 20"
   _no_probe_left
 }
 
+@test "wait: Ctrl-C during an attempt exits 130 without a success line, with and without timeout on the host" {
+  _docker_interrupts 1
+  for host in present absent; do
+    _host_timeout "$host"
+    : > "${LOG}/docker"
+    run "$TIMEOUT_BIN" -k 2 40 "$BASH" -c "
+      INSTALL_SH_SOURCE_ONLY=1 . '${INSTALL_SH}'
+      PATH='${HOST_BIN}'
+      echo \$\$ > '${LOG}/shell'
+      agent_relay_wait_for_health 8222 15
+      echo went-on
+    " 2>&1
+    [ "$status" -eq 130 ]
+    [[ "$output" != *"Health check passed"* ]]
+    [[ "$output" != *"went-on"* ]]
+  done
+}
+
+# The trap ends with the wait: a later command that handles Ctrl-C itself and
+# exits 0 leaves the installer running, as before the wait.
+@test "wait: after the wait, passed or timed out, INT is handled as before it" {
+  _shim "${HOST_BIN}/later" "kill -INT \"\$(< '${LOG}/shell')\"
+exit 0"
+  for row in "0 exit 0" "1 exit 1"; do
+    _shim "${HOST_BIN}/docker" "echo \"\$*\" >> '${LOG}/docker'
+${row#* }"
+    _host_timeout present
+    run "$TIMEOUT_BIN" -k 2 40 "$BASH" -c "
+      INSTALL_SH_SOURCE_ONLY=1 . '${INSTALL_SH}'
+      PATH='${HOST_BIN}'
+      echo \$\$ > '${LOG}/shell'
+      rc=0
+      agent_relay_wait_for_health 8222 1 || rc=\$?
+      later
+      echo \"went-on rc=\$rc\"
+    " 2>&1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"went-on rc=${row%% *}"* ]]
+  done
+}
+
 # The whole installer, non-root and port-only, with shims for everything it
 # would change on the host. The clock shim moves 1 s per reading and the sleep
 # shim returns at once, so the 15 s window passes without waiting.
 _install() {
-  local refusals="$1" bin="${WORK}/install-bin"
+  local refusals="$1" port="${2:-}" bin="${WORK}/install-bin"
   mkdir -p "$bin" "${WORK}/home"
   echo 0 > "${LOG}/clock"
   echo 0 > "${LOG}/execs"
   : > "${LOG}/sleeps"
+  : > "${LOG}/docker"
   _shim "${bin}/id" '[ "$1" = "-u" ] && echo 1000 && exit 0
 exec /usr/bin/id "$@"'
   _shim "${bin}/date" "n=\$(( \$(cat '${LOG}/clock') + 1 )); echo \$n > '${LOG}/clock'; echo \$n"
@@ -159,11 +211,12 @@ exec /bin/mkdir "${a[@]}"'
   _shim "${bin}/docker" "case \"\$1\" in
   --version) echo 'Docker version 24.0.0, build abc123' ;;
   logs)      echo 'relay-log-line' ;;
-  exec)      n=\$(( \$(cat '${LOG}/execs') + 1 )); echo \$n > '${LOG}/execs'
+  exec)      echo \"\$*\" >> '${LOG}/docker'
+             n=\$(( \$(cat '${LOG}/execs') + 1 )); echo \$n > '${LOG}/execs'
              [ \$n -gt ${refusals} ] || exit 1 ;;
 esac"
-  run env -u RELAY_DOMAIN -u RELAY_BIND -u RELAY_REWRITE -u RELAY_FORCE_RECREATE -u TRAEFIK_EMAIL \
-    PATH="${bin}:${PATH}" HOME="${WORK}/home" RELAY_DIR="${WORK}/relay" APPS_DIR=/apps RELAY_MODE=port-only \
+  run env -u RELAY_DOMAIN -u RELAY_BIND -u RELAY_REWRITE -u RELAY_FORCE_RECREATE -u TRAEFIK_EMAIL -u RELAY_PORT \
+    PATH="${bin}:${PATH}" HOME="${WORK}/home" RELAY_DIR="${WORK}/relay" APPS_DIR=/apps RELAY_MODE=port-only ${port:+RELAY_PORT="$port"} \
     "$TIMEOUT_BIN" -k 2 40 "$BASH" "$INSTALL_SH" 2>&1
 }
 
@@ -180,8 +233,9 @@ esac"
 
 @test "installer: a refused connection is tried again after one second, and the answer completes the install" {
   [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
-  _install 2
+  _install 2 9111
   [ "$status" -eq 0 ]
+  [ "$(sort -u "${LOG}/docker")" = "exec agent-relay timeout 3 wget -qO- http://127.0.0.1:9111/health" ]
   [[ "$output" == *"Health check passed (took 3s)"* ]]
   [[ "$output" == *"agent-relay is ready"* ]]
   [ "$(cat "${LOG}/sleeps")" = "$(printf '1\n1')" ]

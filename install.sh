@@ -712,6 +712,11 @@ agent_relay_write_env() {
 # keeps arriving), because ending `docker exec` from the host leaves its process
 # running there. Where the host has `timeout`, it also ends a Docker client
 # that hangs.
+# INT is trapped for the wait, because Ctrl-C during an attempt is otherwise
+# lost: a host `timeout` runs the client in a process group of its own, and a
+# client that gets the signal can exit 0, which reads as an answer. With the
+# trap the installer exits 130 once the attempt ends. `timeout --foreground` is
+# not the remedy: it brings that false success back.
 # Returns 0 on the first answer, 1 when the time is up. Defined above the
 # source-only guard so tests can shim docker on PATH.
 agent_relay_wait_for_health() {
@@ -720,15 +725,17 @@ agent_relay_wait_for_health() {
   local -a probe_cmd=(docker exec agent-relay timeout 3 wget -qO- "http://127.0.0.1:${port}/health")
 
   if command -v timeout >/dev/null 2>&1; then
-    probe_cmd=(timeout -k 1 5 "${probe_cmd[@]}")
+    probe_cmd=(timeout 5 "${probe_cmd[@]}")
   fi
 
+  trap 'exit 130' INT
   start=$(date +%s)
   deadline=$(( start + seconds ))
   while ! "${probe_cmd[@]}" >/dev/null 2>&1; do
     sleep "$interval"
-    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    [ "$(date +%s)" -lt "$deadline" ] || { trap - INT; return 1; }
   done
+  trap - INT
   log "Health check passed (took $(( $(date +%s) - start ))s)"
   return 0
 }
