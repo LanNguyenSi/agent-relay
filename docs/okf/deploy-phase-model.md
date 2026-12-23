@@ -13,7 +13,7 @@ sources:
 
 # Deploy preflight phase model — which checks run when, and rollback's config source
 
-`runPreflightChecks` (`src/deploy/preflight.ts:82-108`) does not always run all 9 checks. A `phase` option (`PreflightPhase = "pre-pull" | "post-pull" | "all"`, default `"all"`) selects a subset, because half the checks only have signal against one side of `git pull`.
+`runPreflightChecks` (`src/deploy/preflight.ts:82-108#"return { passed, checks };"`) does not always run all 9 checks. A `phase` option (`PreflightPhase = "pre-pull" | "post-pull" | "all"`, default `"all"`) selects a subset, because half the checks only have signal against one side of `git pull`.
 
 ## The 9 checks, by phase
 
@@ -29,14 +29,14 @@ Post-pull (`phase === "post-pull" || "all"`), against the freshly-pulled tree an
 - `containers_running` — non-critical.
 - `traefik_labels` — non-critical.
 - `health_defined` — critical.
-- `compose_bind_mount_sources_exist` — **critical**. Post-pull placement means a `.relay.yml`/compose fix that lands in the same commit as a new bind-mount path is checked against the tree that actually has it (`preflight.ts:424-437`).
+- `compose_bind_mount_sources_exist` — **critical**. Post-pull placement means a `.relay.yml`/compose fix that lands in the same commit as a new bind-mount path is checked against the tree that actually has it (`preflight.ts:424-436#"contract enforced here."`).
 - `compose_drift`: **critical**. Compares the compose file in the working tree with the file at the checked-out commit, just before `compose build` (`src/deploy/compose-drift.ts`; what it does and does not cover is in [docs/security.md](../security.md#relayyml-shell-exec-trust-boundary)). A tracked file that differs, or a git failure, refuses the build even with `force`; an untracked file or one outside the app checkout passes with a `WARNING:` message, and so does a difference in line endings alone (CRLF against LF, decided in-process on the bytes read, without asking git; `ident`, `working-tree-encoding` and `filter` conversions are drift). The commit decides the path too: every directory on the compose path is looked up with `git ls-tree`, a symlink there must be the same symlink at the commit (it is then followed by its committed link text), and a tracked directory replaced by a symlink is refused.
 
 `checkGitClean` and `checkGitRemoteReachable` are tautologies after a successful pull (a pull that succeeded already proves the tree is clean and the remote reachable), which is why the default flow runs them only pre-pull rather than in both slices — re-running them post-pull would just duplicate signal (`engine.ts:439-441#"// re-running them here would just duplicate signal."`).
 
 ## Force: which checks it can skip, and why two can't be skipped
 
-`runPreflightChecks` gates on **all** checks by default, or only **critical** checks when `force: true` (`preflight.ts:103-105`):
+`runPreflightChecks` gates on **all** checks by default, or only **critical** checks when `force: true` (`preflight.ts:103-105#": checks.every((c) => c.passed);"`):
 
 ```
 passed = force ? checks.filter(c => c.critical).every(c => c.passed) : checks.every(c => c.passed)
@@ -60,14 +60,13 @@ The standalone rollback (`rollbackApp`, `src/services/apps.ts:390-495#"return { 
 Both rollback call sites — `rollbackApp` (`services/apps.ts:471-477`) and
 the auto-rollback path `rollbackIfEnabled` (`engine.ts:880-885#"only: ROLLBACK_CRITICAL_CHECKS,"`) — pass
 `phase: "all", force: true` **and** `only: ROLLBACK_CRITICAL_CHECKS`
-(`preflight.ts:76-80`), where `ROLLBACK_CRITICAL_CHECKS` is exactly
+(`preflight.ts:76-80#"COMPOSE_DRIFT_CHECK_NAME,"`), where `ROLLBACK_CRITICAL_CHECKS` is exactly
 `["apps_root_mount_congruence", "compose_bind_mount_sources_exist", "compose_drift"]`. `only`
-(`PreflightOptions.only`, `preflight.ts:44-60`) is a third, independent
+(`PreflightOptions.only`, `preflight.ts:44-60#"only?: readonly string[];"`) is a third, independent
 knob alongside `phase` and `force`: unlike `force` (which still runs every
 check for the given phase and only changes how `passed` is computed), a
 check name not in `only` is never pushed onto the `tasks` array at all
-(`preflight.ts:87-100`) — its `runExec` call
-never fires.
+(`preflight.ts:87-100#"if (include(COMPOSE_DRIFT_CHECK_NAME)) tasks.push(checkComposeDrift(appDir, config.compose_file));"`) — its `runExec` call never fires.
 
 This matters specifically for rollback because it's the emergency-restore
 path: before `only` existed, both rollback gates ran the full
