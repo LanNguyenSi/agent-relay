@@ -1282,9 +1282,9 @@ fi
 # field, so a failed pull is terminal — we surface the docker error and
 # bail rather than pretending it can "build locally". The publish
 # workflow in .github/workflows/publish.yml keeps ghcr.io/lannguyensi/
-# agent-relay:latest current on every merge to main that changes more
-# than documentation (v* tags publish semver tags only); if the pull is
-# still denied, the package visibility is likely still set to Private
+# agent-relay:latest current on every merge to main that changes
+# something the image build reads, such as the Dockerfile or src/ (v*
+# tags publish semver tags only); if the pull is still denied, the package visibility is likely still set to Private
 # (see the 0.2.0 CHANGELOG entry for the one-time flip).
 if ! docker compose -f "$RELAY_DIR/docker-compose.yml" pull; then
   err "Failed to pull ghcr.io/lannguyensi/agent-relay. If this says 'denied', the package is private — set its visibility to Public at https://github.com/users/LanNguyenSi/packages/container/agent-relay/settings (one-time, after first publish)."

@@ -34,6 +34,7 @@ flowchart TD
         APPS["apps.ts<br/>safeAppDir, deploy, rollback, logs"]
         HISTM["history.ts"]
         ENVM["env.ts"]
+        UPM["upstream.ts"]
     end
 
     subgraph ENGINE["Deploy engine: src/deploy"]
@@ -70,6 +71,8 @@ flowchart TD
     API --> EXEC
     APPS --> ENG
     APPS --> EXEC
+    APPS --> UPM
+    UPM --> EXEC
     ENG --> PRE
     ENG --> EXEC
     SELF --> EXEC
@@ -119,22 +122,22 @@ The same chain in words:
 
 | Module | Owns | Calls |
 |--------|------|-------|
-| `src/index.ts` | process entry: reads env, builds the server, binds `PORT` | `src/server.ts` |
+| `src/index.ts` | process entry: reads env, builds the server, binds `PORT` | `src/server.ts`, `src/config/env.ts` |
 | `src/server.ts` | the single HTTP server, `/mcp` routing and its auth check, `GET /health`, the start-up reconcile of an interrupted self-update and of interrupted deploys and rollbacks | `src/api`, `src/mcp`, `src/config/auth.ts`, `src/deploy/self-update.ts`, `src/deploy/engine.ts` |
-| `src/api/routes.ts` | every HTTP route, the `/api` auth middleware, SSE deploy streaming, deploy-id and branch pre-validation | `src/services`, `src/config`, `src/deploy/exec.ts`, `src/deploy/self-update.ts` |
+| `src/api/routes.ts` | every HTTP route, the `/api` auth middleware, SSE deploy streaming, deploy-id and branch pre-validation | `src/services`, `src/config`, `src/deploy/exec.ts`, `src/deploy/self-update.ts`, `src/api/body-limit.ts` |
 | `src/api/body-limit.ts` | the request body caps: 1 MiB, plus the computed cap for the env PUT | -- |
 | `src/mcp/server.ts` | the 5 `relay_*` tools and their zod input schemas | `src/services`, `src/config/version.ts` |
-| `src/services/apps.ts` | app-name and path containment (`safeAppDir`), app listing and detail, deploy and rollback entrypoints, log fetch | `src/deploy/engine.ts`, `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config` |
+| `src/services/apps.ts` | app-name and path containment (`safeAppDir`), app listing and detail, deploy and rollback entrypoints, log fetch | `src/deploy/engine.ts`, `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config`, `src/deploy/timeouts.ts`, `src/services/upstream.ts`, `src/services/branch-name.ts` |
 | `src/services/history.ts` | the deploy history file, newest 100 records, atomic writes; also the `interrupted` record (with its `kind` and marker id) for a deploy or rollback the relay died in | `src/config/env.ts` |
-| `src/services/env.ts` | read and write of each app's `.env` (flat `KEY=VALUE`) | `src/services/apps.ts` for containment |
+| `src/services/env.ts` | read and write of each app's `.env` (flat `KEY=VALUE`) | `src/services/apps.ts` for containment, `src/config/bounded-file.ts` |
 | `src/services/upstream.ts` | read-only upstream state per app (`git ls-remote`, cached) | `src/deploy/exec.ts` |
 | `src/services/cpu.ts` | host CPU usage from `/proc/stat` | -- |
 | `src/services/branch-name.ts`, `src/services/deploy-id.ts` | leaf validators shared across layers | -- |
-| `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the on-disk deploy and rollback marker and its start-up reconcile, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config/relay.ts`, `src/services/history.ts` |
+| `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the on-disk deploy and rollback marker and its start-up reconcile, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config/relay.ts`, `src/services/history.ts`, `src/deploy/timeouts.ts`, `src/services/branch-name.ts`, `src/config/env.ts` |
 | `src/deploy/preflight.ts` | the 9 pre-flight checks and which phases and `force` levels they gate | `src/deploy/compose-drift.ts`, `src/deploy/exec.ts`, `src/config` |
-| `src/deploy/compose-drift.ts` | the `compose_drift` check: the working-tree compose file against the blob at the checked-out commit, critical, not overridable by `force` | `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/deploy/exec.ts` |
+| `src/deploy/compose-drift.ts` | the `compose_drift` check: the working-tree compose file against the blob at the checked-out commit, critical, not overridable by `force` | `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/deploy/exec.ts`, `src/config/bounded-file.ts`, `src/deploy/timeouts.ts`, `src/deploy/preflight.ts` (a type only) |
 | `src/deploy/exec.ts` | `runExec` (`execFile` argv) and `runShell` (`/bin/sh -c`), step timeout and output buffer budgets | -- |
-| `src/deploy/self-update.ts` | relay image update: validation, pull, state file, detached helper container | `src/deploy/engine.ts` (lock), `src/deploy/exec.ts` |
+| `src/deploy/self-update.ts` | relay image update: validation, pull, state file, detached helper container | `src/deploy/engine.ts` (lock), `src/deploy/exec.ts`, `src/config/env.ts`, `src/config/version.ts` |
 | `src/deploy/timeouts.ts` | the 30 s bound for read-only compose and git queries | -- |
 | `src/config/env.ts` | process env parsing (`PORT`, `AUTH_TOKEN`, `APPS_DIR`), fatal on invalid | -- |
 | `src/config/auth.ts` | constant-time bearer comparison, shared by both surfaces | `src/config/env.ts` |
@@ -142,7 +145,7 @@ The same chain in words:
 | `src/config/yaml-error.ts` | reduces a js-yaml parse error to only its ` at line N, column M` position, so a `.relay.yml` or compose error shown to an API caller, in a pre-flight report or in a log never repeats the document text around it (those documents can hold secret values) | -- |
 | `src/config/relay.ts` | `.relay.yml` schema, parse, the working-tree loader and the loaders that read the committed file, and compose-file containment under `APPS_DIR` | `src/config/bounded-file.ts`, `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/config/yaml-error.ts` |
 | `src/config/committed-file.ts` | bounded read of a file from a commit object (`git rev-parse`, `git cat-file`), used for the `.relay.yml` a deploy or rollback acts on | `src/config/git-failure.ts`, `src/deploy/exec.ts`, `src/deploy/timeouts.ts` |
-| `src/config/git-failure.ts` | names why a read-only git call failed (kind plus a bounded, escaped excerpt of git's stderr) for error messages | `src/deploy/exec.ts` |
+| `src/config/git-failure.ts` | names why a read-only git call failed (kind plus a bounded, escaped excerpt of git's stderr) for error messages | `src/deploy/exec.ts`, `src/deploy/timeouts.ts` |
 | `src/config/version.ts` | the version and revision reported by the authenticated `/api/health` | -- |
 
 The call direction is one way: interface to surface to services to engine to

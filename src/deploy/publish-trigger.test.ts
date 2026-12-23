@@ -1,12 +1,14 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { load } from "js-yaml";
 import { describe, expect, it } from "vitest";
 
-// Pins the Publish workflow's push trigger: documentation-only pushes to main
-// must not publish a new :latest image, while image inputs and tag releases
-// still publish. GitHub glob semantics: `*` does not cross `/`, `**` does.
+// Pins the Publish workflow's push trigger: a push to main publishes a new
+// :latest image only when it changes something the image build reads, and tag
+// releases and manual starts still publish. The inputs are read from the
+// Dockerfile, so a new COPY without a matching path fails here.
 const root = resolve(__dirname, "../..");
+const WORKFLOW = ".github/workflows/publish.yml";
 
 type PushTrigger = { branches?: string[]; tags?: string[]; "paths-ignore"?: string[]; paths?: string[] };
 
@@ -16,31 +18,71 @@ type PublishWorkflow = {
 };
 
 const workflow = (): PublishWorkflow =>
-  load(readFileSync(resolve(root, ".github/workflows/publish.yml"), "utf8")) as PublishWorkflow;
+  load(readFileSync(resolve(root, WORKFLOW), "utf8")) as PublishWorkflow;
 
 const trigger = (): PushTrigger => workflow().on.push;
 
+// GitHub path filter globs, as far as the list uses them: `*` does not cross
+// `/`, `**` does. Everything else is literal.
+const matches = (pattern: string, file: string): boolean => {
+  const source = pattern
+    .split(/(\*\*|\*)/)
+    .map((part) => (part === "**" ? ".*" : part === "*" ? "[^/]*" : part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")))
+    .join("");
+  return new RegExp(`^${source}$`).test(file);
+};
+const publishes = (file: string): boolean => (trigger().paths ?? []).some((pattern) => matches(pattern, file));
+
+// One file per COPY or ADD source taken from the build context (`--from=`
+// copies come from another stage). A directory is stood in for by a nested
+// file, so only a pattern that reaches the whole tree covers it.
+const contextInputs = (): string[] =>
+  readFileSync(resolve(root, "Dockerfile"), "utf8")
+    .replace(/\\\r?\n/g, " ")
+    .split("\n")
+    .map((line) => /^\s*(?:COPY|ADD)\s+(.*)$/i.exec(line)?.[1].trim())
+    .filter((args): args is string => args !== undefined && !/(^|\s)--from=/.test(args))
+    .flatMap((args) => {
+      const rest = args.replace(/^(?:--\S+\s+)*/, "");
+      const words = rest.startsWith("[") ? (JSON.parse(rest) as string[]) : rest.split(/\s+/);
+      return words.slice(0, -1);
+    })
+    .map((source) => {
+      // `package-lock.json*` is the lockfile, optional for the build.
+      const path = source.replace(/^\.?\//, "").replace(/\*$/, "");
+      const isDirectory = path === "" || path.endsWith("/") || statSync(resolve(root, path)).isDirectory();
+      return isDirectory ? `${path.replace(/\/?$/, "/")}nested/file.ts` : path;
+    });
+
+// What a change to the image can come from.
+const imageInputs = (): string[] => [...contextInputs(), "Dockerfile", ".dockerignore", WORKFLOW];
+
 describe("publish workflow trigger", () => {
-  it("ignores exactly the documentation-only paths", () => {
-    expect(trigger()["paths-ignore"]).toEqual(["docs/**", "*.md", "LICENSE"]);
+  it("starts a publish for every image input", () => {
+    expect(imageInputs().filter((file) => !publishes(file))).toEqual([]);
   });
 
-  it("does not use a positive paths filter next to paths-ignore", () => {
-    expect(trigger().paths).toBeUndefined();
+  it("lists no path that covers none of the image inputs", () => {
+    const inputs = imageInputs();
+    const idle = (trigger().paths ?? []).filter((pattern) => !inputs.some((file) => matches(pattern, file)));
+    expect(idle).toEqual([]);
   });
 
-  it("keeps main and v* tag pushes as triggers", () => {
+  it.each(["install.sh", "test/install.test.sh", "docs/operations.md", "docs/okf/log.md", "README.md"])(
+    "does not publish for %s, which never reaches the image",
+    (file) => {
+      expect(publishes(file)).toBe(false);
+    },
+  );
+
+  it("does not use paths-ignore next to the paths filter", () => {
+    expect(trigger()["paths-ignore"]).toBeUndefined();
+  });
+
+  it("keeps main and v* tag pushes and the manual start as triggers", () => {
     expect(trigger().branches).toEqual(["main"]);
     expect(trigger().tags).toEqual(["v*"]);
-  });
-
-  it("never ignores an image input", () => {
-    const ignore = trigger()["paths-ignore"] ?? [];
-    for (const pattern of ignore) {
-      expect(pattern.startsWith("src/")).toBe(false);
-      expect(["Dockerfile", "package.json", "package-lock.json", "tsconfig.json"]).not.toContain(pattern);
-      expect(pattern).not.toMatch(/^\*\*/);
-    }
+    expect(Object.keys(workflow().on)).toContain("workflow_dispatch");
   });
 });
 
