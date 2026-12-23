@@ -2777,25 +2777,52 @@ describe("deploy - branch validation of the auto-detected branch", () => {
     expect(read?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
   });
 
+  // A commit read cut off at a limit stops the deploy before the first change,
+  // in both flows. A failure git itself answered with does not.
+  const cutOff = { stdout: "abc1", exitCode: 130, killReason: "timeout" as const, stops: "git rev-parse timed out after 30000 ms" };
+  const tooLong = { stdout: "abc1", exitCode: 1, killReason: "maxbuffer" as const, stops: "git rev-parse exceeded the output limit" };
+  // `git rev-parse HEAD` in a repository without a commit.
+  const refused = { stdout: "HEAD\n", exitCode: 128, killReason: undefined, stops: undefined };
+
   it.each([
-    { read: "cut off by the time limit", stdout: "abc1", exitCode: 130, killReason: "timeout" as const },
-    // `git rev-parse HEAD` in a repository without a commit.
-    { read: "that exited non-zero", stdout: "HEAD\n", exitCode: 128, killReason: undefined },
-  ])("reports the commit as unknown after a commit read $read", async ({ stdout, exitCode, killReason }) => {
-    mockRunExec.mockImplementation(async (command, args) => {
-      if (command === "git" && args.includes("--abbrev-ref")) return { stdout: "main\n", stderr: "", exitCode: 0 };
-      if (command === "git" && args.includes("rev-parse")) {
+    { flow: "default", command: undefined, rollback: true, read: "cut off by the time limit", ...cutOff },
+    { flow: "command", command: "./deploy.sh", rollback: true, read: "cut off by the time limit", ...cutOff },
+    { flow: "default", command: undefined, rollback: false, read: "cut off by the output limit", ...tooLong },
+    { flow: "command", command: "./deploy.sh", rollback: false, read: "cut off by the output limit", ...tooLong },
+    { flow: "default", command: undefined, rollback: true, read: "that exited non-zero", ...refused },
+    { flow: "command", command: "./deploy.sh", rollback: true, read: "that exited non-zero", ...refused },
+  ])("$flow flow, rollback $rollback: a commit read $read", async ({ command, rollback, stdout, exitCode, killReason, stops }) => {
+    const config: RelayConfig = { ...baseConfig, pre_update: ["./hook.sh"], rollback, ...(command ? { command } : {}) };
+    mockLoadRelayConfig.mockResolvedValue(config);
+    mockRunExec.mockImplementation(async (cmd, args) => {
+      if (cmd === "git" && args.includes("--abbrev-ref")) return { stdout: "main\n", stderr: "", exitCode: 0 };
+      if (cmd === "git" && args.includes("rev-parse")) {
         return { stdout, stderr: "", exitCode, ...(killReason ? { killReason } : {}) };
       }
-      if (command === "docker" && args.includes("--status")) return { stdout: "app\n", stderr: "", exitCode: 0 };
+      if (cmd === "docker" && args.includes("--status")) return { stdout: "app\n", stderr: "", exitCode: 0 };
       return { stdout: "ok", stderr: "", exitCode: 0 };
     });
+    const streamed: string[] = [];
 
-    const result = await deploy({ appDir: "/app", config: baseConfig });
+    const result = await deploy({ appDir: "/app", config, onStep: (s) => streamed.push(s.name) });
 
     expect({ before: result.commitBefore, after: result.commitAfter }).toEqual({ before: "unknown", after: "unknown" });
     const read = mockRunExec.mock.calls.find(([c, a]) => c === "git" && a.includes("rev-parse") && !a.includes("--abbrev-ref"));
     expect(read?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
+    const shell = mockRunShell.mock.calls.map(([c]) => c);
+    if (stops) {
+      expect(result.success).toBe(false);
+      expect(result.steps).toEqual([expect.objectContaining({ name: "read commit", status: "failure" })]);
+      expect(result.steps[0]!.output).toContain(stops);
+      expect(streamed).toEqual(["read commit"]);
+      expect(shell).toEqual([]);
+      expect(gitPullCalls()).toHaveLength(0);
+      expect(mockRunExec.mock.calls.filter(([, a]) => a[0] === "reset" || a.includes("up"))).toHaveLength(0);
+    } else {
+      expect(result.success).toBe(true);
+      expect(shell).toContain(command ?? "./hook.sh");
+      expect(gitPullCalls()).toHaveLength(command ? 0 : 1);
+    }
   });
 
   it("defence in depth: an engine caller-supplied invalid branch is rejected too", async () => {

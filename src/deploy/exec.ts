@@ -109,10 +109,12 @@ export function runExec(
         });
       },
     );
-    // At either limit execFile sends SIGTERM once and then waits for the child,
-    // however long that takes. It sends it through `child.kill`, the one place
-    // that also sees the output limit, so the grace period starts here. SIGKILL
-    // goes to the direct child only and does nothing to one that has exited.
+    // At each limit execFile sends SIGTERM and then waits for the child, however
+    // long that takes; a second SIGTERM follows when the other limit is reached
+    // too, and `??=` keeps the grace period of the first. It sends through
+    // `child.kill`, the one place that also sees the output limit, so the grace
+    // period starts here. SIGKILL goes to the direct child only and does nothing
+    // to one that has exited.
     const kill = child.kill.bind(child);
     child.kill = (signal) => {
       killTimer ??= setTimeout(() => kill("SIGKILL"), killGraceMs);

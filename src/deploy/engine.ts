@@ -303,7 +303,15 @@ export async function deploy(
     const steps: DeployStep[] = [];
     const start = Date.now();
 
-    const commitBefore = await getCurrentCommit(appDir);
+    const { commit: commitBefore, unread: commitUnread } = await readCommit(appDir);
+    // A read cut off at its limit leaves the starting commit unknown, and with
+    // it the target of a rollback: stop before either flow changes anything. A
+    // read that git itself answered with a failure does not stop the deploy.
+    if (commitUnread) {
+      const step: DeployStep = { name: "read commit", status: "failure", output: commitUnread, durationMs: Date.now() - start };
+      options.onStep?.(step);
+      return result(false, commitBefore, commitBefore, [step], start);
+    }
     const flowResult = config.command
       ? await customCommandDeploy(options, commitBefore, steps, start, marker)
       : await defaultFlowDeploy(options, branch, branchUnread, commitBefore, steps, start, marker);
@@ -1063,10 +1071,20 @@ async function reloadCommittedConfig(
 }
 
 /** The checked-out commit, or "unknown" when it could not be read: a failed
- * read can still have printed text ("HEAD" in a repository without commits). */
-async function getCurrentCommit(appDir: string): Promise<string> {
+ * read can still have printed text ("HEAD" in a repository without commits).
+ * `unread` is set, and names the limit, only when a limit cut the read off. */
+async function readCommit(appDir: string): Promise<{ commit: string; unread?: string }> {
   const r = await runExec("git", ["rev-parse", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
-  return (r.exitCode === 0 && r.stdout.trim()) || "unknown";
+  const commit = (r.exitCode === 0 && r.stdout.trim()) || "unknown";
+  if (!r.killReason) return { commit };
+  const limit = r.killReason === "timeout"
+    ? `timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`
+    : "exceeded the output limit";
+  return { commit, unread: `Commit not read: git rev-parse ${limit}` };
+}
+
+async function getCurrentCommit(appDir: string): Promise<string> {
+  return (await readCommit(appDir)).commit;
 }
 
 function result(
