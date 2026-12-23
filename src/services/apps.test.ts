@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtemp, mkdir, symlink, rm, realpath, writeFile, readdir, readFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { safeAppDir, validateBranch, validateServiceName, fetchLogs, clampLogLines, rollbackApp, rollbackPhaseOf, deployApp, deployAppStreaming, getAppDetail, FETCH_LOGS_TIMEOUT_MS, acquireOperationLock } from "./apps.js";
+import { safeAppDir, validateBranch, validateServiceName, fetchLogs, clampLogLines, rollbackApp, rollbackPhaseOf, deployApp, deployAppStreaming, getAppDetail, listApps, FETCH_LOGS_TIMEOUT_MS, acquireOperationLock } from "./apps.js";
 import { env } from "../config/env.js";
 import { STEP_OUTPUT_MAX_CHARS } from "../deploy/engine.js";
 import type { RelayConfig } from "../config/relay.js";
@@ -624,6 +624,26 @@ describe("rollbackApp — preflight gate", () => {
     expect(verifyCall?.[1]).toEqual(["rev-parse", "--verify", "abc1234^{commit}"]);
   });
 
+  // A lookup a limit ended says nothing about the commit: the message names the
+  // limit, and nothing is changed.
+  it.each([
+    { limit: "the time limit", exitCode: 130, killReason: "timeout" as const, shows: "git rev-parse timed out after 30000 ms" },
+    { limit: "the output limit", exitCode: 1, killReason: "maxbuffer" as const, shows: "git rev-parse exceeded the output limit" },
+  ])("fails a target lookup cut off by $limit as before_reset, naming the limit", async ({ exitCode, killReason, shows }) => {
+    mockRunExec.mockImplementation(async (cmd, args) => {
+      if (cmd === "git" && args[1] === "--verify") return { stdout: "", stderr: "", exitCode, killReason };
+      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+    });
+
+    const err = await rollbackApp("myapp", "abc1234").catch((e: unknown) => e);
+
+    expect((err as Error).message).toBe(`Rollback failed: commit 'abc1234' not looked up: ${shows}`);
+    expect(rollbackPhaseOf(err)).toBe("before_reset");
+    expect(mockRunExec.mock.calls.find(([cmd, args]) => cmd === "git" && args[0] === "reset")).toBeUndefined();
+    const verifyCall = mockRunExec.mock.calls.find(([cmd, args]) => cmd === "git" && args[1] === "--verify");
+    expect(verifyCall?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
+  });
+
   it("tags an unknown app (before any git call) as phase before_reset", async () => {
     const err = await rollbackApp("../escape").catch((e: unknown) => e);
 
@@ -922,6 +942,38 @@ describe("rollbackApp — on-disk marker", () => {
     expect(startedAt).toBeLessThanOrEqual(Date.now());
   });
 
+  // The commits are a record, not a gate: a read that yields none leaves an
+  // empty string, never its text, and changes neither outcome.
+  const cutOffRead = { stdout: "abc1", exitCode: 130, killReason: "timeout" as const };
+  const refusedRead = { stdout: "HEAD\n", exitCode: 128, killReason: undefined };
+
+  it.each([
+    { outcome: "success", passed: true, read: "cut off by the time limit", ...cutOffRead },
+    { outcome: "blocked", passed: false, read: "cut off by the time limit", ...cutOffRead },
+    { outcome: "success", passed: true, read: "that exited non-zero", ...refusedRead },
+    { outcome: "blocked", passed: false, read: "that exited non-zero", ...refusedRead },
+  ])("records no commit for a $outcome rollback with commit reads $read", async ({ passed, stdout, exitCode, killReason }) => {
+    mockRunPreflightChecks.mockResolvedValue({ passed, checks: [] });
+    let marked: unknown;
+    mockRunExec.mockImplementation(async (cmd, args) => {
+      if (cmd === "git" && args[0] === "rev-parse" && args[1] === "HEAD") {
+        return { stdout, stderr: "", exitCode, ...(killReason ? { killReason } : {}) };
+      }
+      if (cmd === "git" && args[0] === "reset") {
+        marked = JSON.parse(await readFile(resolve(appsDir, (await markerFiles())[0]!), "utf-8"));
+      }
+      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+    });
+
+    const result = await rollbackApp("myapp", "abc1234");
+
+    expect(result).toMatchObject({ success: passed, commitBefore: "", commitAfter: "" });
+    expect("blocked" in result).toBe(!passed);
+    expect(marked).toMatchObject({ commitBefore: "", kind: "rollback" });
+    const reads = mockRunExec.mock.calls.filter(([cmd, args]) => cmd === "git" && args[1] === "HEAD");
+    expect(reads.map((call) => call[3])).toEqual([{ timeoutMs: 30_000 }, { timeoutMs: 30_000 }]); // COMPOSE_QUERY_TIMEOUT_MS
+  });
+
   it.each([
     {
       outcome: "success",
@@ -1086,6 +1138,28 @@ describe("getAppDetail: bounded read-only queries", () => {
     expect(COMPOSE_QUERY_TIMEOUT_MS).toBe(30_000);
     expect(gitCall?.[3]).toEqual({ timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
     expect(psCall?.[3]).toEqual({ timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  });
+
+  // The list says "unknown" for a commit it has not read, the detail reports
+  // none; neither hands on what a failed read printed.
+  it.each([
+    { read: "that succeeded", stdout: "abc1234\n", exitCode: 0, killReason: undefined, listed: "abc1234", detailed: "abc1234" },
+    { read: "that exited non-zero", stdout: "abc", exitCode: 128, killReason: undefined, listed: "unknown", detailed: "" },
+    { read: "cut off by the time limit", stdout: "abc1", exitCode: 130, killReason: "timeout" as const, listed: "unknown", detailed: "" },
+    { read: "that printed nothing", stdout: "", exitCode: 0, killReason: undefined, listed: "unknown", detailed: "" },
+  ])("shows the commit of a read $read in list and detail", async ({ stdout, exitCode, killReason, listed, detailed }) => {
+    mockRunExec.mockImplementation(async (_cmd, args) => {
+      if (args.includes("--short")) return { stdout, stderr: "", exitCode, ...(killReason ? { killReason } : {}) };
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+
+    const apps = await listApps();
+    const listCall = mockRunExec.mock.calls.find(([cmd, args]) => cmd === "git" && args.includes("--short"));
+    const detail = await getAppDetail("myapp");
+
+    expect(apps.map((app) => app.commit)).toEqual([listed]);
+    expect(detail.commit).toBe(detailed);
+    expect(listCall?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
   });
 
   // A ps killed at its timeout keeps the contract the panel already handles:

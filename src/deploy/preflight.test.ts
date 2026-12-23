@@ -841,6 +841,7 @@ describe("runPreflightChecks", () => {
       const check = report.checks.find((c) => c.name === "apps_root_mount_congruence");
       expect(check?.passed).toBe(false);
       expect(check?.message).toMatch(/could not determine the relay's own docker image/i);
+      expect(check?.message).not.toMatch(/timed out|output limit/);
       // Both candidates tried: hostname first, "agent-relay" fallback.
       const inspectCalls = mockRunExec.mock.calls.filter(
         (c) => c[0] === "docker" && (c[1] as string[])[0] === "inspect",
@@ -853,6 +854,81 @@ describe("runPreflightChecks", () => {
         (c) => c[0] === "docker" && (c[1] as string[])[0] === "run",
       );
       expect(runCalls).toHaveLength(0);
+    });
+
+    // An image lookup a limit ended is a failed lookup: the second name is
+    // still tried, and the failure says which lookup was cut off.
+    const found = { stdout: "agent-relay:latest\n", stderr: "", exitCode: 0 };
+    const missing = { stdout: "", stderr: "no such object", exitCode: 1 };
+    const slow = { stdout: "agent-rel", stderr: "", exitCode: 130, killReason: "timeout" as const, timeoutMs: 30_000 };
+    const noisy = { stdout: "agent-rel", stderr: "", exitCode: 1, killReason: "maxbuffer" as const, timeoutMs: 30_000 };
+
+    it.each([
+      { first: "cut off", second: "answers", byHost: slow, byName: found, notes: undefined },
+      {
+        first: "cut off",
+        second: "cut off",
+        byHost: slow,
+        byName: slow,
+        notes:
+          '"docker inspect relay-container-id" timed out after 30000 ms. ' +
+          '"docker inspect agent-relay" timed out after 30000 ms. ',
+      },
+      {
+        first: "missing",
+        second: "over the output limit",
+        byHost: missing,
+        byName: noisy,
+        notes: '"docker inspect agent-relay" exceeded the output limit. ',
+      },
+    ])("image lookup: first name $first, second $second", async ({ byHost, byName, notes }) => {
+      mockContainerized();
+      mockRunExec.mockImplementation(async (command, args) => {
+        if (command === "docker" && args[0] === "inspect") return args[3] === "agent-relay" ? byName : byHost;
+        if (command === "docker" && args[0] === "run") {
+          return { stdout: "test-mount-probe-token\n", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      });
+
+      const report = await runPreflightChecks({ appDir: "/app", config: baseConfig, phase: "pre-pull" });
+
+      const check = report.checks.find((c) => c.name === "apps_root_mount_congruence");
+      expect(check?.passed).toBe(notes === undefined);
+      expect(check?.critical).toBe(true);
+      if (notes !== undefined) expect(check?.message).toContain(`"docker inspect agent-relay"). ${notes}Cannot verify`);
+      const inspects = mockRunExec.mock.calls.filter((c) => c[0] === "docker" && (c[1] as string[])[0] === "inspect");
+      expect(inspects.map((c) => c[3])).toEqual([{ timeoutMs: 30_000 }, { timeoutMs: 30_000 }]); // COMPOSE_QUERY_TIMEOUT_MS
+    });
+
+    // A probe cut off by its limit printed no verdict: the message names the
+    // limit, also when the text so far looks like the marker was missing.
+    it.each([
+      { said: "nothing", stderr: "", suffix: "" },
+      {
+        said: "an error",
+        stderr: "cat: can't open '/probe/x': No such file or directory\n",
+        suffix: ". Docker error: cat: can't open '/probe/x': No such file or directory",
+      },
+    ])("names the limit of a mount probe cut off after it printed $said", async ({ stderr, suffix }) => {
+      mockContainerized();
+      mockRunExec.mockImplementation(async (command, args) => {
+        if (command === "docker" && args[0] === "inspect") return found;
+        if (command === "docker" && args[0] === "run") {
+          return { stdout: "", stderr, exitCode: 1, killReason: "timeout" as const, timeoutMs: 300_000 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      });
+
+      // Forced, as every rollback runs it: only a critical failure still blocks.
+      const report = await runPreflightChecks({ appDir: "/app", config: baseConfig, phase: "pre-pull", force: true });
+
+      const check = report.checks.find((c) => c.name === "apps_root_mount_congruence");
+      expect(check?.passed).toBe(false);
+      expect(check?.message).toBe(
+        `Apps-root mount congruence probe cut off: "docker run" timed out after 300000 ms${suffix}`,
+      );
+      expect(report.passed).toBe(false);
     });
 
     it("fails closed when writing the marker file throws", async () => {
@@ -890,12 +966,14 @@ describe("runPreflightChecks", () => {
         appDir: "/app",
         config: baseConfig,
         phase: "pre-pull",
+        force: true,
       });
 
       const check = report.checks.find((c) => c.name === "apps_root_mount_congruence");
       expect(check?.passed).toBe(false);
       expect(check?.message).toMatch(/permission denied/i);
       expect(check?.message).not.toMatch(/symlink/i);
+      expect(report.passed).toBe(false);
     });
   });
 

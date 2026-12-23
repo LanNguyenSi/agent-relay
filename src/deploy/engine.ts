@@ -3,6 +3,7 @@ import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } fr
 import { runExec, runShell, type ExecOptions, type ExecResult } from "./exec.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "./timeouts.js";
 import { validateBranch } from "../services/branch-name.js";
+import { boundedEscapedExcerpt } from "../config/git-failure.js";
 import { recordInterrupted } from "../services/history.js";
 import { env } from "../config/env.js";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -304,9 +305,8 @@ export async function deploy(
     const start = Date.now();
 
     const { commit: commitBefore, unread: commitUnread } = await readCommit(appDir);
-    // A read cut off at its limit leaves the starting commit unknown, and with
-    // it the target of a rollback: stop before either flow changes anything. A
-    // read that git itself answered with a failure does not stop the deploy.
+    // Without the starting commit a rollback has no target, whatever kept it
+    // from being read: stop before either flow changes anything.
     if (commitUnread) {
       const step: DeployStep = { name: "read commit", status: "failure", output: commitUnread, durationMs: Date.now() - start };
       options.onStep?.(step);
@@ -1070,17 +1070,26 @@ async function reloadCommittedConfig(
   return { step, config };
 }
 
-/** The checked-out commit, or "unknown" when it could not be read: a failed
- * read can still have printed text ("HEAD" in a repository without commits).
- * `unread` is set, and names the limit, only when a limit cut the read off. */
+/** The checked-out commit, or "unknown" when the read yielded none: a failed
+ * read can still have printed text ("HEAD" when HEAD names no commit).
+ * `unread` is set exactly then, and names the cause: the limit, or what git
+ * said, bounded and escaped. */
 async function readCommit(appDir: string): Promise<{ commit: string; unread?: string }> {
   const r = await runExec("git", ["rev-parse", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
-  const commit = (r.exitCode === 0 && r.stdout.trim()) || "unknown";
-  if (!r.killReason) return { commit };
-  const limit = r.killReason === "timeout"
-    ? `timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`
-    : "exceeded the output limit";
-  return { commit, unread: `Commit not read: git rev-parse ${limit}` };
+  const commit = r.exitCode === 0 ? r.stdout.trim() : "";
+  if (commit) return { commit };
+  let cause: string;
+  if (r.killReason === "timeout") {
+    cause = `timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`;
+  } else if (r.killReason === "maxbuffer") {
+    cause = "exceeded the output limit";
+  } else if (r.exitCode !== 0) {
+    const said = boundedEscapedExcerpt(r.stderr);
+    cause = `exited with status ${r.exitCode}${said ? `: ${said}` : ""}`;
+  } else {
+    cause = "printed no commit";
+  }
+  return { commit: "unknown", unread: `Commit not read: git rev-parse ${cause}` };
 }
 
 async function getCurrentCommit(appDir: string): Promise<string> {

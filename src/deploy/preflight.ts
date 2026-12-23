@@ -295,7 +295,7 @@ async function checkAppsRootMountCongruence(): Promise<PreflightCheck> {
   try {
     await writeFile(markerPath, token, "utf-8");
 
-    const image = await discoverRelayImage();
+    const { image, cutOff } = await discoverRelayImage();
     if (!image) {
       return {
         name,
@@ -303,6 +303,7 @@ async function checkAppsRootMountCongruence(): Promise<PreflightCheck> {
         message:
           `Could not determine the relay's own docker image (tried ` +
           `"docker inspect ${hostname()}" and "docker inspect agent-relay"). ` +
+          cutOff.map((note) => `${note}. `).join("") +
           `Cannot verify that the host's view of ${appsDir} is the same ` +
           `directory the relay sees, so refusing to proceed (fail closed) — ` +
           `an undetected mismatch silently mounts empty directories over ` +
@@ -337,6 +338,21 @@ async function checkAppsRootMountCongruence(): Promise<PreflightCheck> {
       `deployed app is silently auto-created by docker as an empty ` +
       `directory on the host while deploys report success (2026-07-15 ` +
       `incident class).`;
+
+    // A probe cut off at a limit answered nothing: whatever it had printed by
+    // then is no verdict on the mount, so the limit is the message.
+    if (probe.killReason) {
+      const said = probe.stderr.trim();
+      return {
+        name,
+        passed: false,
+        message:
+          `Apps-root mount congruence probe cut off: "docker run" ` +
+          `${describeCutOff(probe.killReason, probe.timeoutMs)}` +
+          (said ? `. Docker error: ${said}` : ""),
+        critical: true,
+      };
+    }
 
     if (probe.exitCode !== 0) {
       const stderr = probe.stderr.toLowerCase();
@@ -425,21 +441,33 @@ async function checkAppsRootMountCongruence(): Promise<PreflightCheck> {
  * reason. Both candidates come from a trusted source (docker daemon /
  * our own naming convention) but are still passed as a single execFile
  * argv element — never shell-interpolated.
+ * Under the read-query limit; `cutOff` names the lookups a limit ended.
  */
-async function discoverRelayImage(): Promise<string | undefined> {
+async function discoverRelayImage(): Promise<{ image?: string; cutOff: string[] }> {
   const candidates = [hostname(), "agent-relay"];
+  const cutOff: string[] = [];
   for (const candidate of candidates) {
     const result = await runExec(
       "docker",
       ["inspect", "--format", "{{.Config.Image}}", candidate],
       env.APPS_DIR,
+      { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS },
     );
     const image = result.stdout.trim();
     if (result.exitCode === 0 && image.length > 0) {
-      return image;
+      return { image, cutOff };
+    }
+    if (result.killReason) {
+      cutOff.push(`"docker inspect ${candidate}" ${describeCutOff(result.killReason, COMPOSE_QUERY_TIMEOUT_MS)}`);
     }
   }
-  return undefined;
+  return { cutOff };
+}
+
+/** What a limit did to a command, for a check's message. */
+function describeCutOff(killReason: "timeout" | "maxbuffer", timeoutMs: number | undefined): string {
+  if (killReason === "maxbuffer") return "exceeded the output limit";
+  return timeoutMs === undefined ? "timed out" : `timed out after ${timeoutMs} ms`;
 }
 
 /**

@@ -268,6 +268,24 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     expect(await readFile(join(appDir, ".relay.yml"), "utf8")).toBe(PLANTED);
   });
 
+  // The config is read from the commit first; HEAD is broken right after, so
+  // only the engine's own commit read fails, with real git's answer.
+  it("stops at read commit, before any hook or pull, when git cannot read HEAD at the start of a deploy", async () => {
+    await createApp({ ".relay.yml": relayYml({ pre_update: ["echo committed-pre"] }) });
+    hooks.afterGit = async (args, cwd) => {
+      if (args.includes("--abbrev-ref")) await writeFile(join(cwd, ".git", "HEAD"), "ref: refs/heads/gone\n");
+    };
+
+    const result = await deployApp("myapp");
+
+    expect(result.success).toBe(false);
+    expect(result.steps.map((s) => s.name)).toEqual(["read commit"]);
+    expect(result.steps[0]!.output).toContain("git rev-parse exited with status 128: fatal: ambiguous argument 'HEAD'");
+    expect(shellCommands()).toEqual([]);
+    expect(gitSubcommands()).not.toContain("pull");
+    expect(mockRunExec.mock.calls.filter(([command]) => command === "docker")).toEqual([]);
+  });
+
   it("command mode: runs the committed command, not the planted one", async () => {
     await createApp({ ".relay.yml": relayYml({ command: "echo committed-command" }) });
     await writeFile(join(appDir, ".relay.yml"), PLANTED_COMMAND);

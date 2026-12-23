@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { rmdirSync } from "node:fs";
+import { readdirSync, rmdirSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2777,52 +2777,75 @@ describe("deploy - branch validation of the auto-detected branch", () => {
     expect(read?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
   });
 
-  // A commit read cut off at a limit stops the deploy before the first change,
-  // in both flows. A failure git itself answered with does not.
-  const cutOff = { stdout: "abc1", exitCode: 130, killReason: "timeout" as const, stops: "git rev-parse timed out after 30000 ms" };
-  const tooLong = { stdout: "abc1", exitCode: 1, killReason: "maxbuffer" as const, stops: "git rev-parse exceeded the output limit" };
-  // `git rev-parse HEAD` in a repository without a commit.
-  const refused = { stdout: "HEAD\n", exitCode: 128, killReason: undefined, stops: undefined };
+  // A read that yields no commit stops the deploy before the first change, in
+  // both flows, and names the cause.
+  const cutOff = { stdout: "abc1", stderr: "", exitCode: 130, killReason: "timeout" as const, shows: "git rev-parse timed out after 30000 ms" };
+  const tooLong = { stdout: "abc1", stderr: "", exitCode: 1, killReason: "maxbuffer" as const, shows: "git rev-parse exceeded the output limit" };
+  // What git answers when HEAD names no commit, with a line break and a
+  // terminal escape as a path in its message could carry them.
+  const refused = {
+    stdout: "HEAD\n",
+    stderr: `fatal: bad revision 'HEAD'\n\u001b[31m${"x".repeat(1000)}`,
+    exitCode: 128,
+    killReason: undefined,
+    shows: "git rev-parse exited with status 128: fatal: bad revision 'HEAD'\\n\\x1b[31mxxx",
+  };
+  const mute = { stdout: "HEAD\n", stderr: "", exitCode: 128, killReason: undefined, shows: "git rev-parse exited with status 128" };
+  const empty = { stdout: "\n", stderr: "", exitCode: 0, killReason: undefined, shows: "git rev-parse printed no commit" };
 
   it.each([
-    { flow: "default", command: undefined, rollback: true, read: "cut off by the time limit", ...cutOff },
-    { flow: "command", command: "./deploy.sh", rollback: true, read: "cut off by the time limit", ...cutOff },
-    { flow: "default", command: undefined, rollback: false, read: "cut off by the output limit", ...tooLong },
-    { flow: "command", command: "./deploy.sh", rollback: false, read: "cut off by the output limit", ...tooLong },
-    { flow: "default", command: undefined, rollback: true, read: "that exited non-zero", ...refused },
-    { flow: "command", command: "./deploy.sh", rollback: true, read: "that exited non-zero", ...refused },
-  ])("$flow flow, rollback $rollback: a commit read $read", async ({ command, rollback, stdout, exitCode, killReason, stops }) => {
+    { flow: "default", command: undefined, rollback: true, force: false, read: "cut off by the time limit", ...cutOff },
+    { flow: "command", command: "./deploy.sh", rollback: true, force: false, read: "cut off by the time limit", ...cutOff },
+    { flow: "default", command: undefined, rollback: false, force: false, read: "cut off by the output limit", ...tooLong },
+    { flow: "command", command: "./deploy.sh", rollback: false, force: false, read: "cut off by the output limit", ...tooLong },
+    { flow: "default", command: undefined, rollback: true, force: false, read: "that exited non-zero", ...refused },
+    { flow: "command", command: "./deploy.sh", rollback: true, force: false, read: "that exited non-zero", ...refused },
+    { flow: "default", command: undefined, rollback: false, force: true, read: "that exited non-zero and said nothing", ...mute },
+    { flow: "command", command: "./deploy.sh", rollback: false, force: true, read: "that exited non-zero and said nothing", ...mute },
+    { flow: "default", command: undefined, rollback: true, force: true, read: "that printed nothing", ...empty },
+    { flow: "command", command: "./deploy.sh", rollback: true, force: true, read: "that printed nothing", ...empty },
+  ])("$flow flow, rollback $rollback, force $force: a commit read $read", async ({ command, rollback, force, stdout, stderr, exitCode, killReason, shows }) => {
     const config: RelayConfig = { ...baseConfig, pre_update: ["./hook.sh"], rollback, ...(command ? { command } : {}) };
     mockLoadRelayConfig.mockResolvedValue(config);
     mockRunExec.mockImplementation(async (cmd, args) => {
       if (cmd === "git" && args.includes("--abbrev-ref")) return { stdout: "main\n", stderr: "", exitCode: 0 };
       if (cmd === "git" && args.includes("rev-parse")) {
-        return { stdout, stderr: "", exitCode, ...(killReason ? { killReason } : {}) };
+        return { stdout, stderr, exitCode, ...(killReason ? { killReason } : {}) };
       }
       if (cmd === "docker" && args.includes("--status")) return { stdout: "app\n", stderr: "", exitCode: 0 };
       return { stdout: "ok", stderr: "", exitCode: 0 };
     });
     const streamed: string[] = [];
+    const markers: string[] = [];
 
-    const result = await deploy({ appDir: "/app", config, onStep: (s) => streamed.push(s.name) });
+    const result = await deploy({
+      appDir: "/app",
+      config,
+      force,
+      onStep: (s) => {
+        streamed.push(s.name);
+        markers.push(...readdirSync(appsDir).filter((n) => n.startsWith(".relay-deploy-")));
+      },
+    });
 
+    expect(result.success).toBe(false);
     expect({ before: result.commitBefore, after: result.commitAfter }).toEqual({ before: "unknown", after: "unknown" });
+    expect(result.steps).toEqual([expect.objectContaining({ name: "read commit", status: "failure" })]);
+    const output = result.steps[0]!.output;
+    expect(output.startsWith(`Commit not read: ${shows}`)).toBe(true);
+    // git's message is one printable line of bounded length, and nothing is
+    // appended when git said nothing.
+    expect(output).not.toContain("\n");
+    expect(output).not.toContain("\u001b");
+    expect(output.length).toBeLessThan(300);
+    if (!stderr) expect(output).toBe(`Commit not read: ${shows}`);
     const read = mockRunExec.mock.calls.find(([c, a]) => c === "git" && a.includes("rev-parse") && !a.includes("--abbrev-ref"));
     expect(read?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
-    const shell = mockRunShell.mock.calls.map(([c]) => c);
-    if (stops) {
-      expect(result.success).toBe(false);
-      expect(result.steps).toEqual([expect.objectContaining({ name: "read commit", status: "failure" })]);
-      expect(result.steps[0]!.output).toContain(stops);
-      expect(streamed).toEqual(["read commit"]);
-      expect(shell).toEqual([]);
-      expect(gitPullCalls()).toHaveLength(0);
-      expect(mockRunExec.mock.calls.filter(([, a]) => a[0] === "reset" || a.includes("up"))).toHaveLength(0);
-    } else {
-      expect(result.success).toBe(true);
-      expect(shell).toContain(command ?? "./hook.sh");
-      expect(gitPullCalls()).toHaveLength(command ? 0 : 1);
-    }
+    expect(streamed).toEqual(["read commit"]);
+    expect(markers).toEqual([]);
+    expect(mockRunShell).not.toHaveBeenCalled();
+    expect(gitPullCalls()).toHaveLength(0);
+    expect(mockRunExec.mock.calls.filter(([c, a]) => c === "docker" || a[0] === "reset")).toHaveLength(0);
   });
 
   it("defence in depth: an engine caller-supplied invalid branch is rejected too", async () => {
