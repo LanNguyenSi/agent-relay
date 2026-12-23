@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { load } from "js-yaml";
 import { describe, expect, it } from "vitest";
@@ -38,13 +38,13 @@ const publishes = (file: string): boolean => (trigger().paths ?? []).some((patte
 
 // The sources of every COPY from the build context. This does not parse
 // Dockerfile syntax: it accepts one plain form of each line and throws on the
-// rest, so nothing Docker would read from the context is skipped without a
-// sign. Every instruction stands on one line (no continuation, no heredoc, no
+// rest, so no line that reads from the context is skipped without a sign.
+// Not seen: an ONBUILD COPY inside a base image. Every instruction stands on one line (no continuation, no heredoc, no
 // parser directive), RUN takes no flag (`--mount` can read the context), and
 // COPY takes unquoted plain paths, with at most `--from=` of an earlier stage.
-const contextSources = (): string[] => {
+const contextSources = (dockerfile: string): string[] => {
   const stages = new Set<string>();
-  return readFileSync(resolve(root, "Dockerfile"), "utf8")
+  return dockerfile
     .split("\n")
     .flatMap((line): string[] => {
       const refuse = (): never => {
@@ -68,12 +68,16 @@ const contextSources = (): string[] => {
 // The files that stand in for the context sources. A directory is stood in for
 // by files directly in it, several levels down and with another extension, so
 // only a pattern that reaches the whole tree covers it.
-const contextInputs = (): string[] =>
-  contextSources().flatMap((source) => {
+const contextInputs = (dockerfile = readFileSync(resolve(root, "Dockerfile"), "utf8")): string[] =>
+  contextSources(dockerfile).flatMap((source) => {
     // The one wildcard in use: the lockfile, optional for the build.
     const path = source === "package-lock.json*" ? "package-lock.json" : source;
     if (/\*|\.\./.test(path)) throw new Error(`Dockerfile: COPY source with a wildcard or ..: ${source}`);
-    if (!statSync(resolve(root, path)).isDirectory()) return [path];
+    const absolute = resolve(root, path);
+    if (realpathSync(absolute) !== resolve(realpathSync(root), path)) {
+      throw new Error(`Dockerfile: COPY source behind a symlink: ${source}`);
+    }
+    if (!statSync(absolute).isDirectory()) return [path];
     const directory = path.replace(/\/?$/, "/");
     return ["file.ts", "nested/deeper/file.ts", "nested/deeper/file.json"].map((file) => directory + file);
   });
@@ -84,6 +88,26 @@ const imageInputs = (): string[] => [...contextInputs(), "Dockerfile", ".dockeri
 describe("publish workflow trigger", () => {
   it("starts a publish for every image input", () => {
     expect(imageInputs().filter((file) => !publishes(file))).toEqual([]);
+  });
+
+  it.each([
+    "# escape=`",
+    "ENV A=b\\\\",
+    "COPY src/ \\",
+    "RUN cat <<EOF",
+    "RUN --mount=type=bind,source=README.md,target=/r true",
+    'RUN --"mount"=type=bind,source=README.md,target=/r true',
+    "ONBUILD COPY README.md ./",
+    "ADD README.md ./",
+    "copy README.md ./",
+    'COPY src/."."/docs/ docs/',
+    "COPY src/../docs/ docs/",
+    "COPY Dockerfile* ./",
+    "COPY --from=docs . docs/",
+    "COPY README.md --from=builder",
+  ])("refuses the Dockerfile line %s instead of skipping it", (line) => {
+    expect(contextInputs("FROM node AS builder\nCOPY src/ src/\n")).toHaveLength(3);
+    expect(() => contextInputs(`FROM node AS builder\n${line}\nCOPY src/ src/\n`)).toThrow(/^Dockerfile/);
   });
 
   it("lists no path that covers none of the image inputs", () => {
