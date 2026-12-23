@@ -440,8 +440,8 @@ async function checkAppsRootMountCongruence(): Promise<PreflightCheck> {
  * compose file, in case hostname resolution is unavailable for some
  * reason. Both candidates come from a trusted source (docker daemon /
  * our own naming convention) but are still passed as a single execFile
- * argv element — never shell-interpolated. Each lookup runs under the
- * read-query limit; `cutOff` names the lookups a limit ended.
+ * argv element — never shell-interpolated.
+ * Under the read-query limit; `cutOff` names the lookups a limit ended.
  */
 async function discoverRelayImage(): Promise<{ image?: string; cutOff: string[] }> {
   const candidates = [hostname(), "agent-relay"];
