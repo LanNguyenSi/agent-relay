@@ -66,8 +66,8 @@ the auto-rollback path `rollbackIfEnabled` (`engine.ts:880-885#"only: ROLLBACK_C
 knob alongside `phase` and `force`: unlike `force` (which still runs every
 check for the given phase and only changes how `passed` is computed), a
 check name not in `only` is never pushed onto the `tasks` array at all
-(`preflight.ts:87-100`) — its `runExec` call (each bounded by `exec.ts`'s
-300s timeout) never fires.
+(`preflight.ts:87-100`) — its `runExec` call
+never fires.
 
 This matters specifically for rollback because it's the emergency-restore
 path: before `only` existed, both rollback gates ran the full

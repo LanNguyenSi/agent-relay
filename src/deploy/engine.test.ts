@@ -1067,7 +1067,7 @@ describe("deploy: auto-rollback health check", () => {
    */
   function mockStack(
     healthy: (p: { afterReset: boolean; composeFile: string; snippet: string }) => boolean,
-    overrides: (command: string, args: string[]) => { stdout: string; stderr: string; exitCode: number } | undefined = () => undefined,
+    overrides: (command: string, args: string[]) => { stdout: string; stderr: string; exitCode: number; killReason?: "timeout" } | undefined = () => undefined,
   ): ExecProbe {
     const state: ExecProbe = { rolledBack: false, probes: [], psAfterReset: 0 };
     mockRunExec.mockImplementation(async (command, args) => {
@@ -1166,6 +1166,22 @@ describe("deploy: auto-rollback health check", () => {
     expect(rbHealth?.status).toBe("failure");
     expect(rbHealth?.output).toContain("ROLLBACK UNHEALTHY");
     expect(rbHealth?.output).toContain("no running service was reachable to probe");
+  });
+
+  it("unhealthy rollback with an unanswered service list keeps the rollback wording", async () => {
+    mockLoadRelayConfig.mockResolvedValue(postPull);
+    mockStack(() => false, (command, args) =>
+      command === "docker" && args.includes("--status")
+        ? { stdout: "", stderr: "", exitCode: 130, killReason: "timeout" }
+        : undefined,
+    );
+
+    const result = await deploy({ appDir: "/app", config: preDeploy });
+
+    const rbHealth = result.steps.find((s) => s.name === "rollback: health check");
+    expect(rbHealth?.status).toBe("failure");
+    expect(rbHealth?.output).toContain("ROLLBACK UNHEALTHY");
+    expect(rbHealth?.output).toContain("listing the running services timed out after 30000 ms");
   });
 
   // Every pull-path trigger that reaches the rollback must health-check the
@@ -2578,7 +2594,8 @@ describe("health probe bounds", () => {
         listCalls++;
         if (listCalls === 1) {
           // Answered too late; the partial, cut-off "tru" must not be probed.
-          return { stdout: "app\ntru", stderr: "", exitCode: 1, killReason: "timeout" as const };
+          // 130 is what docker compose exits with when the limit ends it.
+          return { stdout: "app\ntru", stderr: "", exitCode: 130, killReason: "timeout" as const };
         }
         return { stdout: "app\n", stderr: "", exitCode: 0 };
       }
@@ -2606,7 +2623,7 @@ describe("health probe bounds", () => {
       if (command === "git" && args.includes("rev-parse")) return { stdout: "abc123\n", stderr: "", exitCode: 0 };
       if (command === "docker" && args.includes("--status")) {
         // Every list hits the limit; its partial "app" output must be ignored.
-        return { stdout: "app\n", stderr: "", exitCode: 1, killReason: "timeout" as const };
+        return { stdout: "app\n", stderr: "", exitCode: 130, killReason: "timeout" as const };
       }
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
         probeCount++;
@@ -2626,17 +2643,36 @@ describe("health probe bounds", () => {
     expect(healthStep?.output).not.toContain("no running service was reachable to probe");
     // Nothing was probed: the timed-out lists' output was never used.
     expect(probeCount).toBe(0);
+    // Nor was it used to pick containers for the log tail.
+    expect(mockRunExec.mock.calls.filter(([, args]) => args.includes("logs"))).toHaveLength(0);
   });
 
-  it("names the time limit, not an earlier attempt's probe result, when the last list timed out", async () => {
+  // What the failure reports follows the LAST attempt, and the log tail keeps
+  // the services of the last list that answered.
+  it.each([
+    {
+      name: "names the time limit, not an earlier attempt's probe result, when the last list timed out",
+      timesOut: (call: number) => call > 1,
+      shows: "listing the running services timed out after 30000 ms", // COMPOSE_QUERY_TIMEOUT_MS
+      hides: "503",
+    },
+    {
+      name: "reports the last probe, not a timeout, when only an earlier list timed out",
+      timesOut: (call: number) => call === 1,
+      shows: "last probe (app:8080/health): HTTP_STATUS=503",
+      hides: "timed out",
+    },
+  ])("$name", async ({ timesOut, shows, hides }) => {
     let listCalls = 0;
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("--abbrev-ref")) return { stdout: "main\n", stderr: "", exitCode: 0 };
       if (command === "git" && args.includes("rev-parse")) return { stdout: "abc123\n", stderr: "", exitCode: 0 };
       if (command === "docker" && args.includes("--status")) {
         listCalls++;
-        if (listCalls === 1) return { stdout: "app\n", stderr: "", exitCode: 0 };
-        return { stdout: "app\n", stderr: "", exitCode: 1, killReason: "timeout" as const };
+        // A timed-out list carries a name that must not reach the log tail.
+        return timesOut(listCalls)
+          ? { stdout: "app\ntru", stderr: "", exitCode: 130, killReason: "timeout" as const }
+          : { stdout: "app\n", stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
         return { stdout: "HTTP_STATUS=503", stderr: "", exitCode: 1 };
@@ -2648,12 +2684,11 @@ describe("health probe bounds", () => {
     const result = await deploy({ appDir: "/app", config: baseConfig });
     expect(result.success).toBe(false);
     const healthStep = result.steps.find((s) => s.name === "health check");
-    expect(healthStep?.output).toContain(
-      "listing the running services timed out after 30000 ms", // COMPOSE_QUERY_TIMEOUT_MS
-    );
-    // The 503 from the earlier attempt is not reported as the last result.
-    expect(healthStep?.output).not.toContain("503");
+    expect(healthStep?.output).toContain(shows);
+    expect(healthStep?.output).not.toContain(hides);
     expect(healthStep?.output).not.toContain("no running service was reachable to probe");
+    const logsArgs = mockRunExec.mock.calls.find(([, args]) => args.includes("logs"))?.[1];
+    expect(logsArgs?.slice(logsArgs.indexOf("--no-color") + 1)).toEqual(["app"]);
   });
 });
 

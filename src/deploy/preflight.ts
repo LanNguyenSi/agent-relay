@@ -51,7 +51,7 @@ export interface PreflightOptions {
    * regardless of `phase`'s pre-pull/post-pull bucketing. Unlike `force`
    * (which still RUNS every check for the given phase and only changes how
    * `passed` is computed), an omitted check here is never started at all —
-   * its `runExec` call (each bounded by exec.ts's 300s timeout) never
+   * its `runExec` call never
    * fires. Built for the rollback gate (see `ROLLBACK_CRITICAL_CHECKS`
    * below): a `git reset --hard` rollback is the emergency-restore path and
    * has no business waiting on `git ls-remote` / `docker compose ps` calls

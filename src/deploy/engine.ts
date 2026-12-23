@@ -829,7 +829,7 @@ async function captureContainerLogsTail(
  * or already-covered signal. This is the auto-rollback path taken when a
  * forward deploy's health check just failed — an emergency restore of the
  * last-known-good containers has no business waiting on `git ls-remote` /
- * `docker compose ps` calls (each bounded by exec.ts's 300s timeout) for
+ * `docker compose ps` calls for
  * checks that don't gate it anyway. After a successful `compose up` the
  * rolled-back stack is health-checked with the pre-deploy config (step
  * `rollback: health check`; `failure` output starts with `ROLLBACK

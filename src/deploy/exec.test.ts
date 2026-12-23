@@ -199,3 +199,23 @@ describe("runExec: configurable timeout and maxBuffer", () => {
     expect(result.timeoutMs).toBe(300);
   });
 });
+
+// Who ended the child decides `killReason`, not how the child reacted: docker
+// compose handles execFile's SIGTERM and exits 130 on its own, so a timeout
+// must not be read off the exit status. Real children, `/bin/sh` so the trap is
+// installed well within the limit.
+describe("runExec: killReason is timeout only when the time limit ended the child", () => {
+  const trap = (exit: number) => `trap 'kill $!; exit ${exit}' TERM; sleep 10 & wait`;
+  it.each([
+    { child: "handles SIGTERM and exits 130", script: trap(130), timeoutMs: 1000, killReason: "timeout", exitCode: 130 },
+    { child: "handles SIGTERM and exits 0", script: trap(0), timeoutMs: 1000, killReason: "timeout", exitCode: 1 },
+    { child: "dies by the signal", script: "exec sleep 10", timeoutMs: 1000, killReason: "timeout", exitCode: 1 },
+    { child: "exits 130 by itself before the limit", script: "exit 130", timeoutMs: 10_000, killReason: undefined, exitCode: 130 },
+    { child: "is killed from outside", script: "kill -TERM $$", timeoutMs: 10_000, killReason: undefined, exitCode: 1 },
+    // Its background process keeps the pipes open until the limit passes.
+    { child: "has exited by itself when the limit passes", script: "sleep 2 & exit 3", timeoutMs: 1000, killReason: undefined, exitCode: 3 },
+  ])("a child that $child", async ({ script, timeoutMs, killReason, exitCode }) => {
+    const result = await runExec("/bin/sh", ["-c", script], cwd, { timeoutMs });
+    expect({ killReason: result.killReason, exitCode: result.exitCode }).toEqual({ killReason, exitCode });
+  });
+});
