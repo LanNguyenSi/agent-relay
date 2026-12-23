@@ -26,7 +26,10 @@
 #                            and TRAEFIK_CA is not self-signed; without it the installer warns and
 #                            continues, and Traefik runs without an ACME resolver, so Let's Encrypt
 #                            issues no certificate)
-#   APPS_DIR               Host dir bind-mounted into the relay container as /apps (default /home/deploy/apps as root, $HOME/.local/share/agent-relay/apps non-root)
+#   APPS_DIR               Host dir bind-mounted into the relay container as /apps (default /home/deploy/apps as root, $HOME/.local/share/agent-relay/apps non-root).
+#                          Written verbatim into the compose volume line, so it must begin with / or .
+#                          and hold no colon, no control character other than tab and DEL, no white
+#                          space before # and no $ before a letter, _, { or $.
 #   RELAY_DIR              Where install.sh writes compose + .env (default /opt/agent-relay as root, $HOME/.local/share/agent-relay non-root)
 #   RELAY_PORT             Container port (default 8222)
 #   RELAY_MODE             auto | greenfield | existing-traefik | port-only  (default auto)
@@ -168,6 +171,34 @@ agent_relay_validate_traefik_image() {
   # or silently change the generated compose file.
   [[ "$TRAEFIK_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]] \
     || err "TRAEFIK_IMAGE='${TRAEFIK_IMAGE}' is not an image reference (allowed: letters, digits and . _ : / @ -, starting with a letter or digit)."
+}
+
+# APPS_DIR is written verbatim, unquoted, into the compose volume line
+# `- ${APPS_DIR}:/apps`, so some values make Compose mount another directory
+# than the one the installer creates, or make the file unreadable. This names
+# what is refused and accepts every other path (spaces, quotes, brackets and
+# non-ASCII letters work), which is why it is not a validate_value allow list.
+# LC_ALL=C makes the patterns match bytes, whatever the caller's locale is.
+agent_relay_validate_apps_dir() {
+  local LC_ALL=C
+  local shown="'${APPS_DIR}'" reason
+  case "$APPS_DIR" in
+    *[$'\001'-$'\010'$'\012'-$'\037']*)
+      # Shell-quoted, so the message shows the character instead of sending it to the terminal.
+      shown="$(printf '%q' "$APPS_DIR")"
+      reason="contains a line break or another control character, which breaks the compose file" ;;
+    *:*)
+      reason="contains a colon, which Docker Compose reads as the separator between host and container path" ;;
+    *[[:blank:]]'#'*)
+      reason="has white space before '#', which the compose file reads as the start of a comment" ;;
+    *\$[A-Za-z_'{$']*)
+      reason="has '\$' before a letter, '_', '{' or '\$', which Docker Compose reads as a variable" ;;
+    [/.]*) return 0 ;;
+    *)
+      reason="does not begin with '/' or '.', so Docker Compose would not mount the directory of that name" ;;
+  esac
+  # err prints with echo -e: doubled backslashes show the value as it is.
+  err "APPS_DIR=${shown//\\/\\\\} ${reason}. Nothing was changed."
 }
 
 # ── Greenfield compose writers ───────────────────────────────────────────────
@@ -670,6 +701,45 @@ agent_relay_write_env() {
   fi
 }
 
+# ── In-container health wait ─────────────────────────────────────────────────
+# Wait for the relay container to answer /health: <port> <seconds> [<interval>],
+# an attempt, then a pause of <interval> seconds (default 1), until <seconds>
+# have passed on the clock. No attempt starts after that, so the wait ends at
+# most one attempt later.
+# A relay that accepts the connection and never answers, or never stops
+# sending, would hold an attempt forever. The limit is therefore inside the
+# container (`timeout` around wget; wget's own -T does not end a reply that
+# keeps arriving), because ending `docker exec` from the host leaves its process
+# running there. Where the host has `timeout`, it also ends a Docker client
+# that hangs.
+# INT is trapped for the wait, because Ctrl-C during an attempt is otherwise
+# lost: a host `timeout` runs the client in a process group of its own, and a
+# client that gets the signal can exit 0, which reads as an answer. With the
+# trap the installer exits 130 once the attempt ends. `timeout --foreground` is
+# not the remedy: it brings that false success back.
+# Returns 0 on the first answer, 1 when the time is up. Defined above the
+# source-only guard so tests can shim docker on PATH.
+agent_relay_wait_for_health() {
+  local port="$1" seconds="$2" interval="${3:-1}"
+  local start deadline
+  local -a probe_cmd=(docker exec agent-relay timeout 3 wget -qO- "http://127.0.0.1:${port}/health")
+
+  if command -v timeout >/dev/null 2>&1; then
+    probe_cmd=(timeout 5 "${probe_cmd[@]}")
+  fi
+
+  trap 'exit 130' INT
+  start=$(date +%s)
+  deadline=$(( start + seconds ))
+  while ! "${probe_cmd[@]}" >/dev/null 2>&1; do
+    sleep "$interval"
+    [ "$(date +%s)" -lt "$deadline" ] || { trap - INT; return 1; }
+  done
+  trap - INT
+  log "Health check passed (took $(( $(date +%s) - start ))s)"
+  return 0
+}
+
 # ── Public HTTPS route probe (warn only) ─────────────────────────────────────
 # The post-install /health probe runs `docker exec` inside the relay container,
 # which proves the relay answers itself but says nothing about the public route:
@@ -874,6 +944,7 @@ validate_value TRAEFIK_EMAIL       "$TRAEFIK_EMAIL"       '[A-Za-z0-9._%+-]+@[A-
 validate_value RELAY_PORT          "$RELAY_PORT"          '[0-9]+'
 validate_value PEBBLE_URL          "$PEBBLE_URL"          '[A-Za-z0-9._:/~?=&%-]+'
 agent_relay_validate_traefik_image
+agent_relay_validate_apps_dir
 
 case "$TRAEFIK_CA" in
   letsencrypt|staging|pebble|self-signed) ;;
@@ -1227,18 +1298,9 @@ log "agent-relay started (mode=${RELAY_MODE})"
 # successful to deploy-panel's wizard. Probe the container's /health
 # endpoint via `docker exec` (works in all three modes — existing-
 # traefik exposes the port internally only, so host curl wouldn't
-# reach it). ~15s ceiling covers the typical cold-start window.
+# reach it). 15s covers the typical cold-start window.
 info "Waiting for relay to answer /health…"
-health_ok=0
-for i in $(seq 1 15); do
-  if docker exec agent-relay wget -qO- "http://127.0.0.1:${RELAY_PORT}/health" >/dev/null 2>&1; then
-    health_ok=1
-    log "Health check passed (took ${i}s)"
-    break
-  fi
-  sleep 1
-done
-if [ "$health_ok" != "1" ]; then
+if ! agent_relay_wait_for_health "$RELAY_PORT" 15; then
   warn "Relay did not answer /health within 15s. Diagnostics:"
   docker ps --filter "name=agent-relay" --format '  {{.Names}}: {{.Status}}' >&2 || true
   echo "  --- last 20 log lines ---" >&2
