@@ -145,7 +145,7 @@ The same chain in words:
 | `src/config/yaml-error.ts` | reduces a js-yaml parse error to only its ` at line N, column M` position, so a `.relay.yml` or compose error shown to an API caller, in a pre-flight report or in a log never repeats the document text around it (those documents can hold secret values) | -- |
 | `src/config/relay.ts` | `.relay.yml` schema, parse, the working-tree loader and the loaders that read the committed file, and compose-file containment under `APPS_DIR` | `src/config/bounded-file.ts`, `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/config/yaml-error.ts` |
 | `src/config/committed-file.ts` | bounded read of a file from a commit object (`git rev-parse`, `git cat-file`), used for the `.relay.yml` a deploy or rollback acts on | `src/config/git-failure.ts`, `src/deploy/exec.ts`, `src/deploy/timeouts.ts` |
-| `src/config/git-failure.ts` | names why a read-only git call failed (kind plus a bounded, escaped excerpt of git's stderr) for error messages | `src/deploy/exec.ts`, `src/deploy/timeouts.ts` |
+| `src/config/git-failure.ts` | names why a read-only git call failed (kind plus a bounded, escaped excerpt of git's stderr) for error messages | `src/deploy/exec.ts` (a type only), `src/deploy/timeouts.ts` |
 | `src/config/version.ts` | the version and revision reported by the authenticated `/api/health` | -- |
 
 The call direction is one way: interface to surface to services to engine to
@@ -163,7 +163,9 @@ which the start-up reconcile uses (`recordInterrupted`) to record a deploy the
 relay died in; `history.ts` imports nothing from the engine, so no cycle forms.
 The third runs from config to exec:
 `src/config/committed-file.ts` uses `src/deploy/exec.ts` and
-`src/deploy/timeouts.ts` to read `.relay.yml` out of a commit with git.
+`src/deploy/timeouts.ts` to read `.relay.yml` out of a commit with git, and
+`src/config/git-failure.ts` takes its time bound from `src/deploy/timeouts.ts`
+(its `src/deploy/exec.ts` import is a type only).
 
 ## Data kept
 

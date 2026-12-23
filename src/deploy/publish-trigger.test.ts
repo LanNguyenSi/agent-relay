@@ -12,8 +12,11 @@ const WORKFLOW = ".github/workflows/publish.yml";
 
 type PushTrigger = { branches?: string[]; tags?: string[]; "paths-ignore"?: string[]; paths?: string[] };
 
+type BuildStep = { uses?: string; with?: Record<string, unknown> };
+
 type PublishWorkflow = {
   on: { push: PushTrigger; workflow_dispatch?: unknown };
+  jobs: Record<string, { steps: BuildStep[] }>;
   concurrency?: { group?: string; "cancel-in-progress"?: boolean };
 };
 
@@ -33,26 +36,65 @@ const matches = (pattern: string, file: string): boolean => {
 };
 const publishes = (file: string): boolean => (trigger().paths ?? []).some((pattern) => matches(pattern, file));
 
-// One file per COPY or ADD source taken from the build context (`--from=`
-// copies come from another stage). A directory is stood in for by a nested
-// file, so only a pattern that reaches the whole tree covers it.
-const contextInputs = (): string[] =>
-  readFileSync(resolve(root, "Dockerfile"), "utf8")
-    .replace(/\\\r?\n/g, " ")
+// The parser below reads only the Dockerfile forms it is sure about. Any other
+// form fails the test, so that no source is skipped without a sign.
+const unsupported = (what: string, line: string): never => {
+  throw new Error(`Dockerfile: ${what}, teach this test before using it: ${line}`);
+};
+const INSTRUCTIONS = /^(FROM|RUN|COPY|ADD|WORKDIR|ENV|ARG|EXPOSE|HEALTHCHECK|ENTRYPOINT|CMD)$/i;
+
+// The sources of every COPY or ADD from the build context (`--from=` of a
+// stage is not one of them).
+const contextSources = (): string[] => {
+  const text = readFileSync(resolve(root, "Dockerfile"), "utf8");
+  const directive = /^\s*#\s*(?:escape|syntax)\s*=.*$/im.exec(text);
+  if (directive) unsupported("parser directive", directive[0]);
+
+  const stages = new Set<string>();
+  // Docker drops comment and blank lines before it joins continued lines, and
+  // allows blanks after the backslash.
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*(#|$)/.test(line))
+    .join("\n")
+    .replace(/\\[ \t]*\n/g, " ")
     .split("\n")
-    .map((line) => /^\s*(?:COPY|ADD)\s+(.*)$/i.exec(line)?.[1].trim())
-    .filter((args): args is string => args !== undefined && !/(^|\s)--from=/.test(args))
-    .flatMap((args) => {
+    .flatMap((line) => {
+      const [, instruction, args = ""] = /^\s*(\S+)\s*(.*?)\s*$/.exec(line) ?? [];
+      if (!INSTRUCTIONS.test(instruction ?? "")) unsupported("unknown instruction", line);
+      if (args.includes("<<")) unsupported("heredoc", line);
+      if (/^RUN$/i.test(instruction) && /(^|\s)--mount\b/.test(args)) unsupported("RUN --mount", line);
+      if (/^FROM$/i.test(instruction)) {
+        const stage = /\sAS\s+(\S+)$/i.exec(args)?.[1];
+        if (stage) stages.add(stage.toLowerCase());
+      }
+      if (!/^(COPY|ADD)$/i.test(instruction)) return [];
+
+      const from = /(?:^|\s)--from=(\S+)/.exec(args)?.[1];
+      if (from !== undefined) {
+        return stages.has(from.toLowerCase()) ? [] : unsupported("--from that names no stage", line);
+      }
       const rest = args.replace(/^(?:--\S+\s+)*/, "");
       const words = rest.startsWith("[") ? (JSON.parse(rest) as string[]) : rest.split(/\s+/);
-      return words.slice(0, -1);
-    })
-    .map((source) => {
-      // `package-lock.json*` is the lockfile, optional for the build.
-      const path = source.replace(/^\.?\//, "").replace(/\*$/, "");
-      const isDirectory = path === "" || path.endsWith("/") || statSync(resolve(root, path)).isDirectory();
-      return isDirectory ? `${path.replace(/\/?$/, "/")}nested/file.ts` : path;
+      if (words.length < 2) unsupported("COPY or ADD without source and target", line);
+      const sources = words.slice(0, -1);
+      if (sources.some((source) => /\.\.|\$|:/.test(source))) unsupported("source with .., a variable or a URL", line);
+      return sources;
     });
+};
+
+// The files that stand in for the context sources. A directory is stood in for
+// by files directly in it, several levels down and with another extension, so
+// only a pattern that reaches the whole tree covers it.
+const contextInputs = (): string[] =>
+  contextSources().flatMap((source) => {
+    // `package-lock.json*` is the lockfile, optional for the build.
+    const path = source.replace(/^\.?\//, "").replace(/\*$/, "");
+    const isDirectory = path === "" || path.endsWith("/") || statSync(resolve(root, path)).isDirectory();
+    if (!isDirectory) return [path];
+    const directory = path.replace(/\/?$/, "/");
+    return ["file.ts", "nested/deeper/file.ts", "nested/deeper/file.json"].map((file) => directory + file);
+  });
 
 // What a change to the image can come from.
 const imageInputs = (): string[] => [...contextInputs(), "Dockerfile", ".dockerignore", WORKFLOW];
@@ -74,6 +116,16 @@ describe("publish workflow trigger", () => {
       expect(publishes(file)).toBe(false);
     },
   );
+
+  // Another context, Dockerfile or named context would be an image input that
+  // the Dockerfile checks above do not see.
+  it("builds from the repository root and its Dockerfile only", () => {
+    const builds = Object.values(workflow().jobs)
+      .flatMap((job) => job.steps)
+      .filter((step) => step.uses?.startsWith("docker/build-push-action@"))
+      .map((step) => [step.with?.context, step.with?.file, step.with?.["build-contexts"]]);
+    expect(builds).toEqual([[".", undefined, undefined]]);
+  });
 
   it("does not use paths-ignore next to the paths filter", () => {
     expect(trigger()["paths-ignore"]).toBeUndefined();
