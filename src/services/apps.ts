@@ -465,7 +465,7 @@ async function rollbackAppInner(
     // (`git_clean`/`git_remote_reachable` protect a `git pull`, which this
     // function never runs; the rest are non-critical signal) are never even
     // started, so this emergency-restore path isn't waiting on runExec calls
-    // (300s timeout each) that buy it nothing. `phase: "all"` stays explicit
+    // (30 s to 300 s each) that buy it nothing. `phase: "all"` stays explicit
     // so every phase bucket (pre-pull and post-pull) is visited —
     // `only` then narrows within that to just those three.
     const preflight = await runPreflightChecks({
