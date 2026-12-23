@@ -249,12 +249,15 @@ esac"
 
 @test "installer: a hanging docker ps or logs is ended after a failed health check, and without timeout on the host both run" {
   [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
-  local row
+  local row start
   for row in "present ps" "present logs" "absent none"; do
     echo "row: $row"
     : > "${LOG}/pids"
+    start="$(date +%s)"
     HOST_TIMEOUT="${row% *}" HANG="${row#* }" _install 1000
     [ "$status" -eq 1 ]
+    # Each call is ended after 5 s; the rest leaves room for a slow machine.
+    [ $(( $(date +%s) - start )) -lt 15 ]
     if [ "${row#* }" = "ps" ]; then
       [[ "$output" != *"agent-relay: Up 1 second"* ]]
     else

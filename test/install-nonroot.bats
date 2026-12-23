@@ -206,23 +206,23 @@ _install_with_apps_dir() {
   before="$(find "$FAKE_HOME" | sort)"
   local locale
   for locale in C C.UTF-8; do
-  for (( i = 0; i < ${#rows[@]}; i += 2 )); do
-    value="${rows[i]}" reason="${rows[i+1]}"
-    echo "row: $locale $(printf '%q' "$value")"
-    _install_with_apps_dir 1000 ok "$locale" "$value"
-    [ "$status" -ne 0 ]
-    [[ "$output" == *"APPS_DIR="*"$reason"* ]]
-    if [ "$reason" = "$ctrl" ]; then
-      # Shown quoted: the character itself does not reach the terminal.
-      [[ "$output" == *"APPS_DIR=\$'"* ]]
-      [[ "$output" != *"$value"* ]]
-    else
-      [[ "$output" == *"APPS_DIR='${value}'"* ]]
-    fi
-    [[ "$output" != *"Docker already installed"* ]]
-    [ "$(cat "${SHIM_DIR}/docker-calls")" = "info" ]
-    [ "$(find "$FAKE_HOME" | sort)" = "$before" ]
-  done
+    for (( i = 0; i < ${#rows[@]}; i += 2 )); do
+      value="${rows[i]}" reason="${rows[i+1]}"
+      echo "row: $locale $(printf '%q' "$value")"
+      _install_with_apps_dir 1000 ok "$locale" "$value"
+      [ "$status" -ne 0 ]
+      [[ "$output" == *"APPS_DIR="*"$reason"* ]]
+      if [ "$reason" = "$ctrl" ]; then
+        # Shown quoted: the character itself does not reach the terminal.
+        [[ "$output" == *"APPS_DIR=\$'"* ]]
+        [[ "$output" != *"$value"* ]]
+      else
+        [[ "$output" == *"APPS_DIR='${value}'"* ]]
+      fi
+      [[ "$output" != *"Docker already installed"* ]]
+      [ "$(cat "${SHIM_DIR}/docker-calls")" = "info" ]
+      [ "$(find "$FAKE_HOME" | sort)" = "$before" ]
+    done
   done
 
   # The default built from HOME is checked as well.
