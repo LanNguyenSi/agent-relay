@@ -229,7 +229,60 @@ describe("runPreflightChecks", () => {
     const check = report.checks.find((c) => c.name === "git_remote_reachable");
     expect(check?.passed).toBe(false);
     expect(check?.critical).toBe(false);
+    // A plain unreachable remote keeps this exact message (only a read that
+    // hits the time limit gets the timeout wording).
+    expect(check?.message).toBe("Cannot reach git remote");
   });
+
+  it("runs ls-remote with the shared read-query timeout and names the time limit on a timeout", async () => {
+    mockRunExec.mockImplementation(async (command, args) => {
+      if (command === "docker") return { stdout: "abc\n", stderr: "", exitCode: 0 };
+      if (command === "git" && args.includes("status")) return { stdout: "", stderr: "", exitCode: 0 };
+      if (command === "git" && args.includes("ls-remote")) {
+        // The remote accepted the connection but never answered.
+        return { stdout: "", stderr: "", exitCode: 1, killReason: "timeout" as const };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+
+    const report = await runPreflightChecks({ appDir: "/app", config: baseConfig });
+
+    const lsRemoteCall = mockRunExec.mock.calls.find(
+      ([cmd, callArgs]) => cmd === "git" && callArgs.includes("ls-remote"),
+    );
+    expect(lsRemoteCall?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
+
+    const check = report.checks.find((c) => c.name === "git_remote_reachable");
+    expect(check?.passed).toBe(false);
+    expect(check?.critical).toBe(false);
+    expect(check?.message).toContain("timed out after 30000 ms");
+    expect(check?.message).not.toBe("Cannot reach git remote");
+  });
+
+  // Same non-critical outcome as any unreachable remote: a non-forced deploy
+  // is blocked (report.passed false) before the pull; a forced one goes on.
+  it.each([
+    { force: false, expectedPassed: false },
+    { force: true, expectedPassed: true },
+  ])(
+    "a timed-out remote read gates the deploy like an unreachable remote when force is $force",
+    async ({ force, expectedPassed }) => {
+      mockRunExec.mockImplementation(async (command, args) => {
+        if (command === "docker") return { stdout: "abc\n", stderr: "", exitCode: 0 };
+        if (command === "git" && args.includes("status")) return { stdout: "", stderr: "", exitCode: 0 };
+        if (command === "git" && args.includes("ls-remote")) {
+          return { stdout: "", stderr: "", exitCode: 1, killReason: "timeout" as const };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      });
+
+      const report = await runPreflightChecks({ appDir: "/app", config: baseConfig, force });
+      const check = report.checks.find((c) => c.name === "git_remote_reachable");
+      expect(check?.passed).toBe(false);
+      expect(check?.critical).toBe(false);
+      expect(report.passed).toBe(expectedPassed);
+    },
+  );
 
   it("force flag ignores non-critical failures", async () => {
     // Traefik labels missing (non-critical) + git dirty (non-critical)

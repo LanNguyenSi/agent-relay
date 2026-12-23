@@ -7,6 +7,7 @@ import type { RelayConfig } from "../config/relay.js";
 import { readBoundedRegularFile } from "../config/bounded-file.js";
 import { yamlErrorPosition } from "../config/yaml-error.js";
 import { runExec } from "./exec.js";
+import { COMPOSE_QUERY_TIMEOUT_MS } from "./timeouts.js";
 import { checkComposeDrift, COMPOSE_DRIFT_CHECK_NAME } from "./compose-drift.js";
 import { env } from "../config/env.js";
 
@@ -50,7 +51,7 @@ export interface PreflightOptions {
    * regardless of `phase`'s pre-pull/post-pull bucketing. Unlike `force`
    * (which still RUNS every check for the given phase and only changes how
    * `passed` is computed), an omitted check here is never started at all —
-   * its `runExec` call (each bounded by exec.ts's 300s timeout) never
+   * its `runExec` call never
    * fires. Built for the rollback gate (see `ROLLBACK_CRITICAL_CHECKS`
    * below): a `git reset --hard` rollback is the emergency-restore path and
    * has no business waiting on `git ls-remote` / `docker compose ps` calls
@@ -185,7 +186,23 @@ async function checkGitClean(appDir: string): Promise<PreflightCheck> {
 }
 
 async function checkGitRemoteReachable(appDir: string): Promise<PreflightCheck> {
-  const result = await runExec("git", ["ls-remote", "--exit-code", "origin", "HEAD"], appDir);
+  const result = await runExec(
+    "git",
+    ["ls-remote", "--exit-code", "origin", "HEAD"],
+    appDir,
+    // Read-only: bounded by the shared 30 s so a remote that accepts the
+    // connection but never answers costs 30 s here, not the 300 s step
+    // default, before the pull is gated.
+    { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS },
+  );
+  if (result.killReason === "timeout") {
+    return {
+      name: "git_remote_reachable",
+      passed: false,
+      message: `Git remote read timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`,
+      critical: false,
+    };
+  }
   const reachable = result.exitCode === 0;
   return {
     name: "git_remote_reachable",
