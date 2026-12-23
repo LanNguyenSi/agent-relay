@@ -118,7 +118,20 @@ async function checkComposeFileExists(appDir: string, composeFile: string): Prom
 }
 
 async function checkContainersRunning(appDir: string, composeFile: string): Promise<PreflightCheck> {
-  const result = await runExec("docker", ["compose", "-f", composeFile, "ps", "--format", "json", "-q"], appDir);
+  const result = await runExec(
+    "docker",
+    ["compose", "-f", composeFile, "ps", "--format", "json", "-q"],
+    appDir,
+    { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS },
+  );
+  if (result.killReason === "timeout") {
+    return {
+      name: "containers_running",
+      passed: false,
+      message: `Container list read timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`,
+      critical: false,
+    };
+  }
   if (result.exitCode !== 0) {
     return { name: "containers_running", passed: false, message: "Failed to check containers: " + result.stderr, critical: false };
   }
@@ -172,7 +185,15 @@ async function checkHealthDefined(config: RelayConfig): Promise<PreflightCheck> 
 }
 
 async function checkGitClean(appDir: string): Promise<PreflightCheck> {
-  const result = await runExec("git", ["status", "--porcelain"], appDir);
+  const result = await runExec("git", ["status", "--porcelain"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  if (result.killReason === "timeout") {
+    return {
+      name: "git_clean",
+      passed: false,
+      message: `Git status read timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`,
+      critical: false,
+    };
+  }
   if (result.exitCode !== 0) {
     return { name: "git_clean", passed: false, message: "Failed to check git status: " + result.stderr, critical: false };
   }

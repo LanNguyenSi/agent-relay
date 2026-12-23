@@ -293,9 +293,12 @@ export async function deploy(
   try {
     const { appDir, config } = options;
     let branch = options.branch;
+    let branchUnread: string | undefined;
     if (!branch) {
-      const branchResult = await runExec("git", ["rev-parse", "--abbrev-ref", "HEAD"], appDir);
-      branch = branchResult.stdout.trim(); // no "main" fallback: the validated pull step rejects an unresolvable branch
+      const branchResult = await runExec("git", ["rev-parse", "--abbrev-ref", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+      // Text printed by a failed read is no branch name. No "main" fallback: the validated pull step rejects an empty one.
+      branch = branchResult.exitCode === 0 ? branchResult.stdout.trim() : "";
+      if (branchResult.killReason === "timeout") branchUnread = `Branch not read: git rev-parse timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`;
     }
     const steps: DeployStep[] = [];
     const start = Date.now();
@@ -303,7 +306,7 @@ export async function deploy(
     const commitBefore = await getCurrentCommit(appDir);
     const flowResult = config.command
       ? await customCommandDeploy(options, commitBefore, steps, start, marker)
-      : await defaultFlowDeploy(options, branch, commitBefore, steps, start, marker);
+      : await defaultFlowDeploy(options, branch, branchUnread, commitBefore, steps, start, marker);
     // Post-deploy maintenance hook: runs here, after the flow returned
     // success, rather than at the end of defaultFlowDeploy, so command-mode
     // apps (customCommandDeploy) are covered too. A blocked deploy, a
@@ -326,6 +329,7 @@ export async function deploy(
 async function defaultFlowDeploy(
   options: DeployOptions,
   branch: string,
+  branchUnread: string | undefined,
   commitBefore: string,
   steps: DeployStep[],
   start: number,
@@ -405,9 +409,10 @@ async function defaultFlowDeploy(
   }
 
   // Git pull (branch validated as argv builds: an invalid one fails this step, no pull runs)
-  const pullStep = await runStep("git pull", () =>
-    runExec("git", ["pull", "origin", validateBranch(branch)], appDir, stepExecOptions(prePullConfig)),
-  );
+  const pullStep = await runStep("git pull", async () => {
+    if (branchUnread) throw new Error(branchUnread);
+    return runExec("git", ["pull", "origin", validateBranch(branch)], appDir, stepExecOptions(prePullConfig));
+  });
   emit(pullStep);
   if (pullStep.status === "failure") {
     return result(false, commitBefore, commitBefore, steps, start);
@@ -655,11 +660,11 @@ async function runHealthCheck(
   let lastProbeService = "";
   let lastProbeDetail = "";
   let lastKnownServices: string[] = [];
-  // True when the LAST attempt was spent waiting on a service list that never
-  // answered: the daemon accepted the connection but never replied within the
-  // read-query limit, so nothing was probed that attempt. The failure text
-  // names the time limit rather than the (stale) result of an earlier probe.
-  let lastAttemptTimedOut = false;
+  // Set when the LAST attempt's service list was cut off by the time limit (a
+  // daemon that accepts the connection but never replies) or the output limit,
+  // so nothing was probed that attempt. The failure text names that limit
+  // rather than the (stale) result of an earlier probe.
+  let lastListCutOff: string | undefined;
 
   // Try each running service with node fetch, with retries for startup time
   const healthStep = await runStep(stepName, async () => {
@@ -678,14 +683,16 @@ async function runHealthCheck(
         // step default, and the retry loop can still try again.
         { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS },
       );
-      if (services.killReason === "timeout") {
-        // The list hit the limit: its partial output is untrusted (a cut-off
+      if (services.killReason) {
+        // The list hit a limit: its partial output is untrusted (a cut-off
         // service name must never be probed), so this attempt is spent
         // without probing anything; wait the normal pause and try again.
-        lastAttemptTimedOut = true;
+        lastListCutOff = services.killReason === "timeout"
+          ? `timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`
+          : "exceeded the output limit";
         continue;
       }
-      lastAttemptTimedOut = false;
+      lastListCutOff = undefined;
       const serviceList = services.stdout.trim().split("\n").filter(Boolean);
       if (serviceList.length > 0) lastKnownServices = serviceList;
 
@@ -720,12 +727,12 @@ async function runHealthCheck(
       }
     }
 
-    const failure = lastAttemptTimedOut
-      ? // The last attempt never got a service list at all, so an earlier
-        // attempt's probe result is not the last thing we saw: name the time
-        // limit as the cause instead of the stale probe detail or "no running
+    const failure = lastListCutOff
+      ? // The last attempt never got a whole service list, so an earlier
+        // attempt's probe result is not the last thing we saw: name the limit
+        // as the cause instead of the stale probe detail or "no running
         // service was reachable to probe".
-        `${failurePrefix}Health check failed: listing the running services timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`
+        `${failurePrefix}Health check failed: listing the running services ${lastListCutOff}`
       : `${failurePrefix}Health check failed: no service responded on ${healthPath} after ${maxRetries} attempts` +
         (lastProbeDetail
           ? ` — last probe (${lastProbeService}): ${lastProbeDetail}`
@@ -1055,9 +1062,11 @@ async function reloadCommittedConfig(
   return { step, config };
 }
 
+/** The checked-out commit, or "unknown" when it could not be read: a failed
+ * read can still have printed text ("HEAD" in a repository without commits). */
 async function getCurrentCommit(appDir: string): Promise<string> {
-  const r = await runExec("git", ["rev-parse", "HEAD"], appDir);
-  return r.stdout.trim() || "unknown";
+  const r = await runExec("git", ["rev-parse", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  return (r.exitCode === 0 && r.stdout.trim()) || "unknown";
 }
 
 function result(

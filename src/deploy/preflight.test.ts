@@ -259,6 +259,34 @@ describe("runPreflightChecks", () => {
     expect(check?.message).not.toBe("Cannot reach git remote");
   });
 
+  // The cut-off output (a changed file, a container id) must decide nothing.
+  it.each([
+    { name: "containers_running", command: "docker", sub: "ps", stdout: "abc123\n", exitCode: 130 },
+    { name: "containers_running", command: "docker", sub: "ps", stdout: "", exitCode: 1 },
+    { name: "git_clean", command: "git", sub: "status", stdout: " M app.js\n", exitCode: 1 },
+    { name: "git_clean", command: "git", sub: "status", stdout: "", exitCode: 1 },
+  ])(
+    "bounds the $command $sub read of $name and reports a timeout as not read (printed: '$stdout')",
+    async ({ name, command, sub, stdout, exitCode }) => {
+      mockRunExec.mockImplementation(async (cmd, args) => {
+        if (cmd === command && args.includes(sub)) {
+          return { stdout, stderr: "", exitCode, killReason: "timeout" as const };
+        }
+        return { stdout: "abc\n", stderr: "", exitCode: 0 };
+      });
+
+      const report = await runPreflightChecks({ appDir: "/app", config: baseConfig });
+
+      const call = mockRunExec.mock.calls.find(([cmd, args]) => cmd === command && args.includes(sub));
+      expect(call?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
+      const check = report.checks.find((c) => c.name === name);
+      expect(check?.passed).toBe(false);
+      expect(check?.critical).toBe(false);
+      expect(check?.message).toContain("timed out after 30000 ms");
+      expect(check?.message).not.toMatch(/no running containers|uncommitted|clean/i);
+    },
+  );
+
   // Same non-critical outcome as any unreachable remote: a non-forced deploy
   // is blocked (report.passed false) before the pull; a forced one goes on.
   it.each([

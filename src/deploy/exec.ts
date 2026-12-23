@@ -14,9 +14,18 @@ export const DEFAULT_STEP_TIMEOUT_MS = 300_000;
  * engine.ts). */
 export const DEFAULT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
+/** Default time between the SIGTERM of a limit and SIGKILL, the 10 s
+ * `docker stop` uses: time for a child to stop its own helpers in order. */
+const DEFAULT_KILL_GRACE_MS = 10_000;
+
 export interface ExecOptions {
   timeoutMs?: number;
   maxBufferBytes?: number;
+  /**
+   * How long a child gets to end after it was sent SIGTERM for its time or
+   * output limit, before it is sent SIGKILL. Default 10 s.
+   */
+  killGraceMs?: number;
 }
 
 export interface ExecResult {
@@ -39,7 +48,8 @@ export interface ExecResult {
    * Set when execFile ended the process, over its time limit or its buffer
    * cap. A time limit counts whatever the process then did with the signal:
    * one that handles SIGTERM and exits (docker compose exits 130) is a
-   * timeout too, also with exit 0, and `exitCode` is then never 0. Absent when
+   * timeout too, also with exit 0, and `exitCode` is then never 0. One that
+   * ignores the signal is killed after `killGraceMs`. Absent when
    * the process was seen to exit on its own or was signalled from outside.
    */
   killReason?: "timeout" | "maxbuffer";
@@ -53,12 +63,15 @@ export function runExec(
 ): Promise<ExecResult> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
   const maxBufferBytes = opts.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES;
+  const killGraceMs = opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
   return new Promise((resolve) => {
+    let killTimer: NodeJS.Timeout | undefined;
     const child = execFile(
       command,
       args,
       { cwd, timeout: timeoutMs, maxBuffer: maxBufferBytes },
       (error, stdout, stderr) => {
+        clearTimeout(killTimer);
         let killReason: "timeout" | "maxbuffer" | undefined;
         if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
           killReason = "maxbuffer";
@@ -96,6 +109,15 @@ export function runExec(
         });
       },
     );
+    // At either limit execFile sends SIGTERM once and then waits for the child,
+    // however long that takes. It sends it through `child.kill`, the one place
+    // that also sees the output limit, so the grace period starts here. SIGKILL
+    // goes to the direct child only and does nothing to one that has exited.
+    const kill = child.kill.bind(child);
+    child.kill = (signal) => {
+      killTimer ??= setTimeout(() => kill("SIGKILL"), killGraceMs);
+      return kill(signal);
+    };
   });
 }
 

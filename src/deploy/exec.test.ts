@@ -5,10 +5,12 @@
  * - exitCode mapping: numeric (N), success (0), string code→1 (ENOENT)
  * - spawn errors (ENOENT, EACCES) surface their error.message in stderr
  */
-import { describe, it, expect } from "vitest";
-import { mkdtemp, chmod, rm, writeFile } from "node:fs/promises";
+import { describe, it, expect, vi } from "vitest";
+import { access, mkdtemp, chmod, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// Not the global setTimeout, so fake timers leave it real.
+import { setTimeout as realDelay, setImmediate as nextTurn } from "node:timers/promises";
 import { runExec, runShell, DEFAULT_MAX_BUFFER_BYTES } from "./exec.js";
 
 const cwd = "/tmp";
@@ -212,10 +214,81 @@ describe("runExec: killReason is timeout only when the time limit ended the chil
     { child: "dies by the signal", script: "exec sleep 10", timeoutMs: 1000, killReason: "timeout", exitCode: 1 },
     { child: "exits 130 by itself before the limit", script: "exit 130", timeoutMs: 10_000, killReason: undefined, exitCode: 130 },
     { child: "is killed from outside", script: "kill -TERM $$", timeoutMs: 10_000, killReason: undefined, exitCode: 1 },
+    { child: "takes a moment after SIGTERM and exits 130", script: "trap 'kill $!; sleep 0.5; exit 130' TERM; sleep 10 & wait", timeoutMs: 1000, killReason: "timeout", exitCode: 130 },
     // Its background process keeps the pipes open until the limit passes.
     { child: "has exited by itself when the limit passes", script: "sleep 2 & exit 3", timeoutMs: 1000, killReason: undefined, exitCode: 3 },
   ])("a child that $child", async ({ script, timeoutMs, killReason, exitCode }) => {
     const result = await runExec("/bin/sh", ["-c", script], cwd, { timeoutMs });
     expect({ killReason: result.killReason, exitCode: result.exitCode }).toEqual({ killReason, exitCode });
+  });
+});
+
+// execFile only ever sends SIGTERM. A child that ignores it is left 4 s to
+// end by itself and then leaves a file behind: with SIGKILL the call returns
+// first and the file is never written.
+describe("runExec: a child that ignores SIGTERM is killed after the grace period", () => {
+  it.each([
+    { limit: "time limit", output: "", opts: { timeoutMs: 1000 }, killReason: "timeout" },
+    // More than the cap, in one write; the default time limit stays far off.
+    { limit: "output limit", output: "printf '%04096d' 0; ", opts: { maxBufferBytes: 1024 }, killReason: "maxbuffer" },
+  ])("at the $limit", async ({ output, opts, killReason }) => {
+    const dir = await mkdtemp(join(tmpdir(), "exec-sigkill-"));
+    try {
+      const survived = join(dir, "survived");
+      const script = `trap '' TERM; ${output}sleep 4; : > "$0"`;
+      const result = await runExec("/bin/sh", ["-c", script, survived], cwd, { ...opts, killGraceMs: 200 });
+      expect(result.killReason).toBe(killReason);
+      expect(result.exitCode).not.toBe(0);
+      await expect(access(survived)).rejects.toThrow("ENOENT");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("waits 10 s after the signal before SIGKILL when the call names no grace period", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "exec-sigkill-"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const survived = join(dir, "survived");
+      // The output limit, so the signal arrives only after the trap is set.
+      const script = `trap '' TERM; printf '%04096d' 0; sleep 4; : > "$0"`;
+      let settled = false;
+      const call = runExec("/bin/sh", ["-c", script, survived], cwd, { maxBufferBytes: 1024 }).finally(() => {
+        settled = true;
+      });
+      // The only faked timer is the grace period (execFile's own limit is not).
+      while (vi.getTimerCount() === 0 && !settled) await nextTurn();
+      await vi.advanceTimersByTimeAsync(9_999);
+      await realDelay(200);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await call).killReason).toBe("maxbuffer");
+      await expect(access(survived)).rejects.toThrow("ENOENT");
+    } finally {
+      vi.useRealTimers();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { after: "the time limit", script: "exec sleep 10", opts: { timeoutMs: 300 }, killReason: "timeout" },
+    // The child ignores SIGTERM, so execFile sends it a second time at the
+    // time limit; then it ends by itself.
+    {
+      after: "the output limit and then the time limit",
+      script: "trap '' TERM; printf '%04096d' 0; sleep 1",
+      opts: { timeoutMs: 300, maxBufferBytes: 1024 },
+      killReason: "maxbuffer",
+    },
+  ])("leaves no timer behind when the child ends within the grace period after $after", async ({ script, opts, killReason }) => {
+    // The grace period is the only timer faked here, so it is all that is counted.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const result = await runExec("/bin/sh", ["-c", script], cwd, opts);
+      expect(result.killReason).toBe(killReason);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
