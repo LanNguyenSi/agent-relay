@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **`.relay.yml` gained `health_retries` and `health_interval_seconds`.** The deploy health-check window is now tunable per app: attempts (integer 1-30) and seconds between attempts (integer 1-60), with the previous behaviour (5 attempts, 5 s) kept as the defaults, and schema error messages in the same style as `step_timeout_seconds`. The auto-rollback health check uses the same values from the pre-deploy config (see [docs/integration.md](docs/integration.md)).
 
+### Changed
+
+- **Only a change to something the image build reads publishes a new image.** The publish workflow lists the paths that start it (`Dockerfile`, `.dockerignore`, `package.json`, `package-lock.json`, `tsconfig.json`, `tsconfig.build.json`, `src/**` and the workflow file) instead of excluding documentation. A merge to `main` that touches no image input, such as a change to `install.sh` or `test/` only, no longer produces a `main-<sha>` image and no longer moves `:latest`. Release tags and the manual start publish as before. The module table and the picture in `docs/architecture.md` now name imports they had left out.
+
 ### Security
 
 - **The relay image names its Node base image by digest.** Both stages of the `Dockerfile` start from `node:22-alpine@sha256:...`, so the base of a published image no longer changes just because the tag moved. A base image update now reaches users in two steps: a commit with a new digest, then an image published from that commit. The digest fixes the base layers only: the packages `apk add` installs (git, docker-cli, tini and the others) still come from the Alpine package index at build time and can change without a new digest.

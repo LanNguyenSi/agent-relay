@@ -1,46 +1,146 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { load } from "js-yaml";
 import { describe, expect, it } from "vitest";
 
-// Pins the Publish workflow's push trigger: documentation-only pushes to main
-// must not publish a new :latest image, while image inputs and tag releases
-// still publish. GitHub glob semantics: `*` does not cross `/`, `**` does.
+// Pins the Publish workflow's push trigger: a push to main publishes a new
+// :latest image only when it changes something the image build reads, and tag
+// releases and manual starts still publish. The inputs are read from the
+// Dockerfile, so a new COPY without a matching path fails here.
 const root = resolve(__dirname, "../..");
+const WORKFLOW = ".github/workflows/publish.yml";
 
 type PushTrigger = { branches?: string[]; tags?: string[]; "paths-ignore"?: string[]; paths?: string[] };
 
+type BuildStep = { uses?: string; with?: Record<string, unknown> };
+
 type PublishWorkflow = {
   on: { push: PushTrigger; workflow_dispatch?: unknown };
+  jobs: Record<string, { steps: BuildStep[] }>;
   concurrency?: { group?: string; "cancel-in-progress"?: boolean };
 };
 
 const workflow = (): PublishWorkflow =>
-  load(readFileSync(resolve(root, ".github/workflows/publish.yml"), "utf8")) as PublishWorkflow;
+  load(readFileSync(resolve(root, WORKFLOW), "utf8")) as PublishWorkflow;
 
 const trigger = (): PushTrigger => workflow().on.push;
 
+// GitHub path filter globs, as far as the list uses them: `*` does not cross
+// `/`, `**` does. Everything else is literal.
+const matches = (pattern: string, file: string): boolean => {
+  const source = pattern
+    .split(/(\*\*|\*)/)
+    .map((part) => (part === "**" ? ".*" : part === "*" ? "[^/]*" : part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")))
+    .join("");
+  return new RegExp(`^${source}$`).test(file);
+};
+const publishes = (file: string): boolean => (trigger().paths ?? []).some((pattern) => matches(pattern, file));
+
+// The sources of every COPY from the build context. This does not parse
+// Dockerfile syntax: it accepts one plain form of each line and throws on the
+// rest, so no line that reads from the context is skipped without a sign.
+// Not seen: an ONBUILD COPY inside a base image. Every instruction stands on one line (no continuation, no heredoc, no
+// parser directive), RUN takes no flag (`--mount` can read the context), and
+// COPY takes unquoted plain paths, with at most `--from=` of an earlier stage.
+const contextSources = (dockerfile: string): string[] => {
+  const stages = new Set<string>();
+  return dockerfile
+    .split("\n")
+    .flatMap((line): string[] => {
+      const refuse = (): never => {
+        throw new Error(`Dockerfile line in a form this test does not read, teach it first: ${line}`);
+      };
+      if (/^#\s*\w+\s*=/.test(line)) return refuse();
+      if (line === "" || line.startsWith("#")) return [];
+      if (/\\\s*$|<</.test(line)) return refuse();
+      if (/^(WORKDIR|ARG|ENV|EXPOSE|HEALTHCHECK|ENTRYPOINT|CMD) |^RUN [a-z]/.test(line)) return [];
+      const stage = /^FROM [^\s$]+(?: AS ([a-z]+))?$/.exec(line);
+      if (stage) {
+        if (stage[1]) stages.add(stage[1]);
+        return [];
+      }
+      const copy = /^COPY (?:--from=([a-z]+) )?((?:[\w./][\w./*-]* )+)[\w./][\w./-]*$/.exec(line);
+      if (!copy || (copy[1] && !stages.has(copy[1]))) return refuse();
+      return copy[1] ? [] : copy[2].trim().split(" ");
+    });
+};
+
+// The files that stand in for the context sources. A directory is stood in for
+// by files directly in it, several levels down and with another extension, so
+// only a pattern that reaches the whole tree covers it.
+const contextInputs = (dockerfile = readFileSync(resolve(root, "Dockerfile"), "utf8")): string[] =>
+  contextSources(dockerfile).flatMap((source) => {
+    // The one wildcard in use: the lockfile, optional for the build.
+    const path = source === "package-lock.json*" ? "package-lock.json" : source;
+    if (/\*|\.\./.test(path)) throw new Error(`Dockerfile: COPY source with a wildcard or ..: ${source}`);
+    const absolute = resolve(root, path);
+    if (realpathSync(absolute) !== resolve(realpathSync(root), path)) {
+      throw new Error(`Dockerfile: COPY source behind a symlink: ${source}`);
+    }
+    if (!statSync(absolute).isDirectory()) return [path];
+    const directory = path.replace(/\/?$/, "/");
+    return ["file.ts", "nested/deeper/file.ts", "nested/deeper/file.json"].map((file) => directory + file);
+  });
+
+// What a change to the image can come from.
+const imageInputs = (): string[] => [...contextInputs(), "Dockerfile", ".dockerignore", WORKFLOW];
+
 describe("publish workflow trigger", () => {
-  it("ignores exactly the documentation-only paths", () => {
-    expect(trigger()["paths-ignore"]).toEqual(["docs/**", "*.md", "LICENSE"]);
+  it("starts a publish for every image input", () => {
+    expect(imageInputs().filter((file) => !publishes(file))).toEqual([]);
   });
 
-  it("does not use a positive paths filter next to paths-ignore", () => {
-    expect(trigger().paths).toBeUndefined();
+  it.each([
+    "# escape=`",
+    "ENV A=b\\\\",
+    "COPY src/ \\",
+    "RUN cat <<EOF",
+    "RUN --mount=type=bind,source=README.md,target=/r true",
+    'RUN --"mount"=type=bind,source=README.md,target=/r true',
+    "ONBUILD COPY README.md ./",
+    "ADD README.md ./",
+    "copy README.md ./",
+    'COPY src/."."/docs/ docs/',
+    "COPY src/../docs/ docs/",
+    "COPY Dockerfile* ./",
+    "COPY --from=docs . docs/",
+    "COPY README.md --from=builder",
+  ])("refuses the Dockerfile line %s instead of skipping it", (line) => {
+    expect(contextInputs("FROM node AS builder\nCOPY src/ src/\n")).toHaveLength(3);
+    expect(() => contextInputs(`FROM node AS builder\n${line}\nCOPY src/ src/\n`)).toThrow(/^Dockerfile/);
   });
 
-  it("keeps main and v* tag pushes as triggers", () => {
+  it("lists no path that covers none of the image inputs", () => {
+    const inputs = imageInputs();
+    const idle = (trigger().paths ?? []).filter((pattern) => !inputs.some((file) => matches(pattern, file)));
+    expect(idle).toEqual([]);
+  });
+
+  it.each(["install.sh", "test/install.test.sh", "docs/operations.md", "docs/okf/log.md", "README.md"])(
+    "does not publish for %s, which never reaches the image",
+    (file) => {
+      expect(publishes(file)).toBe(false);
+    },
+  );
+
+  // Another context, Dockerfile or named context would be an image input that
+  // the Dockerfile checks above do not see.
+  it("builds from the repository root and its Dockerfile only", () => {
+    const builds = Object.values(workflow().jobs)
+      .flatMap((job) => job.steps)
+      .filter((step) => step.uses?.startsWith("docker/build-push-action@"))
+      .map((step) => [step.with?.context, step.with?.file, step.with?.["build-contexts"]]);
+    expect(builds).toEqual([[".", undefined, undefined]]);
+  });
+
+  it("does not use paths-ignore next to the paths filter", () => {
+    expect(trigger()["paths-ignore"]).toBeUndefined();
+  });
+
+  it("keeps main and v* tag pushes and the manual start as triggers", () => {
     expect(trigger().branches).toEqual(["main"]);
     expect(trigger().tags).toEqual(["v*"]);
-  });
-
-  it("never ignores an image input", () => {
-    const ignore = trigger()["paths-ignore"] ?? [];
-    for (const pattern of ignore) {
-      expect(pattern.startsWith("src/")).toBe(false);
-      expect(["Dockerfile", "package.json", "package-lock.json", "tsconfig.json"]).not.toContain(pattern);
-      expect(pattern).not.toMatch(/^\*\*/);
-    }
+    expect(Object.keys(workflow().on)).toContain("workflow_dispatch");
   });
 });
 
