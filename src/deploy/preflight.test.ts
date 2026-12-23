@@ -920,7 +920,8 @@ describe("runPreflightChecks", () => {
         return { stdout: "", stderr: "", exitCode: 0 };
       });
 
-      const report = await runPreflightChecks({ appDir: "/app", config: baseConfig, phase: "pre-pull" });
+      // Forced, as every rollback runs it: only a critical failure still blocks.
+      const report = await runPreflightChecks({ appDir: "/app", config: baseConfig, phase: "pre-pull", force: true });
 
       const check = report.checks.find((c) => c.name === "apps_root_mount_congruence");
       expect(check?.passed).toBe(false);
@@ -965,12 +966,14 @@ describe("runPreflightChecks", () => {
         appDir: "/app",
         config: baseConfig,
         phase: "pre-pull",
+        force: true,
       });
 
       const check = report.checks.find((c) => c.name === "apps_root_mount_congruence");
       expect(check?.passed).toBe(false);
       expect(check?.message).toMatch(/permission denied/i);
       expect(check?.message).not.toMatch(/symlink/i);
+      expect(report.passed).toBe(false);
     });
   });
 

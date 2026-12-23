@@ -133,7 +133,7 @@ The same chain in words:
 | `src/services/upstream.ts` | read-only upstream state per app (`git ls-remote`, cached) | `src/deploy/exec.ts` |
 | `src/services/cpu.ts` | host CPU usage from `/proc/stat` | -- |
 | `src/services/branch-name.ts`, `src/services/deploy-id.ts` | leaf validators shared across layers | -- |
-| `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the on-disk deploy and rollback marker and its start-up reconcile, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config/relay.ts`, `src/services/history.ts`, `src/deploy/timeouts.ts`, `src/services/branch-name.ts`, `src/config/env.ts` |
+| `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the on-disk deploy and rollback marker and its start-up reconcile, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config/relay.ts`, `src/services/history.ts`, `src/deploy/timeouts.ts`, `src/services/branch-name.ts`, `src/config/git-failure.ts`, `src/config/env.ts` |
 | `src/deploy/preflight.ts` | the 9 pre-flight checks and which phases and `force` levels they gate | `src/deploy/compose-drift.ts`, `src/deploy/exec.ts`, `src/config` |
 | `src/deploy/compose-drift.ts` | the `compose_drift` check: the working-tree compose file against the blob at the checked-out commit, critical, not overridable by `force` | `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/deploy/exec.ts`, `src/config/bounded-file.ts`, `src/deploy/timeouts.ts`, `src/deploy/preflight.ts` (a type only) |
 | `src/deploy/exec.ts` | `runExec` (`execFile` argv) and `runShell` (`/bin/sh -c`), step timeout and output buffer budgets | -- |
