@@ -188,6 +188,8 @@ ${row#* }"
 # The whole installer, non-root and port-only, with shims for everything it
 # would change on the host. The clock shim moves 1 s per reading and the sleep
 # shim returns at once, so the 15 s window passes without waiting.
+# HANG=ps or HANG=logs makes that diagnostic call never return; HOST_TIMEOUT=absent
+# runs the installer on a PATH that holds no `timeout`.
 _install() {
   local refusals="$1" port="${2:-}" bin="${WORK}/install-bin"
   mkdir -p "$bin" "${WORK}/home"
@@ -204,15 +206,32 @@ exec /usr/bin/id "$@"'
   # write that would leave WORK.
   _shim "${bin}/mkdir" 'a=(); for x in "$@"; do [ "$x" = /apps ] || a+=("$x"); done
 exec /bin/mkdir "${a[@]}"'
+  local hang="echo \$\$ >> '${LOG}/pids'; exec /bin/sleep 60" ps_hang=: logs_hang=:
+  [ "${HANG:-}" != "ps" ] || ps_hang="$hang"
+  [ "${HANG:-}" != "logs" ] || logs_hang="$hang"
   _shim "${bin}/docker" "case \"\$1\" in
   --version) echo 'Docker version 24.0.0, build abc123' ;;
-  logs)      echo 'relay-log-line' ;;
+  ps)        [ \"\$2\" = --filter ] || exit 0
+             ${ps_hang}
+             echo '  agent-relay: Up 1 second' ;;
+  logs)      ${logs_hang}
+             echo 'relay-log-line' ;;
   exec)      echo \"\$*\" >> '${LOG}/docker'
              n=\$(( \$(cat '${LOG}/execs') + 1 )); echo \$n > '${LOG}/execs'
              [ \$n -gt ${refusals} ] || exit 1 ;;
 esac"
+  local path="${bin}:${PATH}" d
+  if [ "${HOST_TIMEOUT:-present}" = "present" ]; then
+    ln -sf "$TIMEOUT_BIN" "${bin}/timeout"
+  else
+    rm -f "${bin}/timeout"
+    mkdir -p "${WORK}/no-timeout"
+    for d in /usr/bin /bin /usr/sbin /sbin; do ln -s "$d"/* "${WORK}/no-timeout/" 2>/dev/null || true; done
+    rm -f "${WORK}/no-timeout/timeout"
+    path="${bin}:${WORK}/no-timeout"
+  fi
   run env -u RELAY_DOMAIN -u RELAY_BIND -u RELAY_REWRITE -u RELAY_FORCE_RECREATE -u TRAEFIK_EMAIL -u RELAY_PORT \
-    PATH="${bin}:${PATH}" HOME="${WORK}/home" RELAY_DIR="${WORK}/relay" APPS_DIR=/apps RELAY_MODE=port-only ${port:+RELAY_PORT="$port"} \
+    PATH="$path" HOME="${WORK}/home" RELAY_DIR="${WORK}/relay" APPS_DIR=/apps RELAY_MODE=port-only ${port:+RELAY_PORT="$port"} \
     "$TIMEOUT_BIN" -k 2 40 "$BASH" "$INSTALL_SH" 2>&1
 }
 
@@ -221,10 +240,37 @@ esac"
   _install 1000
   [ "$status" -eq 1 ]
   [[ "$output" == *"Relay did not answer /health within 15s. Diagnostics:"* ]]
+  [[ "$output" == *"agent-relay: Up 1 second"* ]]
   [[ "$output" == *"relay-log-line"* ]]
   [[ "$output" == *"Install finished but health check failed."* ]]
   [[ "$output" != *"agent-relay is ready"* ]]
   [ "$(cat "${LOG}/execs")" -eq 15 ]
+}
+
+@test "installer: a hanging docker ps or logs is ended after a failed health check, and without timeout on the host both run" {
+  [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
+  local row start
+  for row in "present ps" "present logs" "absent none"; do
+    echo "row: $row"
+    : > "${LOG}/pids"
+    start="$(date +%s)"
+    HOST_TIMEOUT="${row% *}" HANG="${row#* }" _install 1000
+    [ "$status" -eq 1 ]
+    # Each call is ended after 5 s; the rest leaves room for a slow machine.
+    [ $(( $(date +%s) - start )) -lt 15 ]
+    if [ "${row#* }" = "ps" ]; then
+      [[ "$output" != *"agent-relay: Up 1 second"* ]]
+    else
+      [[ "$output" == *"agent-relay: Up 1 second"* ]]
+    fi
+    if [ "${row#* }" = "logs" ]; then
+      [[ "$output" != *"relay-log-line"* ]]
+    else
+      [[ "$output" == *"relay-log-line"* ]]
+    fi
+    [[ "${output##*$'\n'}" == *"Install finished but health check failed. See logs above."* ]]
+    _no_probe_left
+  done
 }
 
 @test "installer: a refused connection is tried again after one second, and the answer completes the install" {

@@ -188,6 +188,10 @@ _install_with_apps_dir() {
     "$w/a"$'\010'"b" "$ctrl"
     "$w/a"$'\033'"b" "$ctrl"
     "$w/a"$'\037'"b" "$ctrl"
+    # U+0085, U+2028, U+2029
+    "$w/a"$'\302\205'"b" "$ctrl"
+    "$w/a"$'\342\200\250'"b" "$ctrl"
+    "$w/a"$'\342\200\251'"b" "$ctrl"
     "$w/a #b" "$hash"
     "$w/a"$'\t'"#b" "$hash"
     "$w/a\$x" "$dollar"
@@ -200,22 +204,25 @@ _install_with_apps_dir() {
     " $w/apps" "$begin"
   )
   before="$(find "$FAKE_HOME" | sort)"
-  for (( i = 0; i < ${#rows[@]}; i += 2 )); do
-    value="${rows[i]}" reason="${rows[i+1]}"
-    echo "row: $(printf '%q' "$value")"
-    _install_with_apps_dir 1000 ok C "$value"
-    [ "$status" -ne 0 ]
-    [[ "$output" == *"APPS_DIR="*"$reason"* ]]
-    if [ "$reason" = "$ctrl" ]; then
-      # Shown quoted: the character itself does not reach the terminal.
-      [[ "$output" == *"APPS_DIR=\$'"* ]]
-      [[ "$output" != *"$value"* ]]
-    else
-      [[ "$output" == *"APPS_DIR='${value}'"* ]]
-    fi
-    [[ "$output" != *"Docker already installed"* ]]
-    [ "$(cat "${SHIM_DIR}/docker-calls")" = "info" ]
-    [ "$(find "$FAKE_HOME" | sort)" = "$before" ]
+  local locale
+  for locale in C C.UTF-8; do
+    for (( i = 0; i < ${#rows[@]}; i += 2 )); do
+      value="${rows[i]}" reason="${rows[i+1]}"
+      echo "row: $locale $(printf '%q' "$value")"
+      _install_with_apps_dir 1000 ok "$locale" "$value"
+      [ "$status" -ne 0 ]
+      [[ "$output" == *"APPS_DIR="*"$reason"* ]]
+      if [ "$reason" = "$ctrl" ]; then
+        # Shown quoted: the character itself does not reach the terminal.
+        [[ "$output" == *"APPS_DIR=\$'"* ]]
+        [[ "$output" != *"$value"* ]]
+      else
+        [[ "$output" == *"APPS_DIR='${value}'"* ]]
+      fi
+      [[ "$output" != *"Docker already installed"* ]]
+      [ "$(cat "${SHIM_DIR}/docker-calls")" = "info" ]
+      [ "$(find "$FAKE_HOME" | sort)" = "$before" ]
+    done
   done
 
   # The default built from HOME is checked as well.
@@ -240,6 +247,9 @@ _install_with_apps_dir() {
     1000 C.UTF-8 "/srv/Ümlaut-ä"
     # An ideographic space is white space to a UTF-8 locale on Linux, not to YAML.
     1000 C.UTF-8 "/srv/a"$'\343\200\200'"#b"
+    # U+00C5, U+00E8, U+00A9, U+2026, U+2027: each shares bytes with U+0085, U+2028 or U+2029.
+    1000 C $'/srv/\303\205-\303\250-\302\251-\342\200\246-\342\200\247'
+    1000 C.UTF-8 $'/srv/\303\205-\303\250-\302\251-\342\200\246-\342\200\247'
     1000 C "/srv/it's"
     1000 C '/srv/a"b'
     1000 C '/srv/a\b'

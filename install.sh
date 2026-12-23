@@ -179,11 +179,14 @@ agent_relay_validate_traefik_image() {
 # what is refused and accepts every other path (spaces, quotes, brackets and
 # non-ASCII letters work), which is why it is not a validate_value allow list.
 # LC_ALL=C makes the patterns match bytes, whatever the caller's locale is.
+# U+0085, U+2028 and U+2029 also end a line for Docker Compose. Each is matched
+# as its whole UTF-8 byte sequence: in a bracket expression the single bytes
+# would refuse ordinary letters.
 agent_relay_validate_apps_dir() {
   local LC_ALL=C
   local shown="'${APPS_DIR}'" reason
   case "$APPS_DIR" in
-    *[$'\001'-$'\010'$'\012'-$'\037']*)
+    *[$'\001'-$'\010'$'\012'-$'\037']* | *$'\302\205'* | *$'\342\200\250'* | *$'\342\200\251'*)
       # Shell-quoted, so the message shows the character instead of sending it to the terminal.
       shown="$(printf '%q' "$APPS_DIR")"
       reason="contains a line break or another control character, which breaks the compose file" ;;
@@ -1302,9 +1305,15 @@ log "agent-relay started (mode=${RELAY_MODE})"
 info "Waiting for relay to answer /health…"
 if ! agent_relay_wait_for_health "$RELAY_PORT" 15; then
   warn "Relay did not answer /health within 15s. Diagnostics:"
-  docker ps --filter "name=agent-relay" --format '  {{.Names}}: {{.Status}}' >&2 || true
+  # A Docker that hangs must not keep a failed install from ending: each call
+  # gets the host limit of the health probe, where the host has `timeout`.
+  diag_cmd=(docker)
+  if command -v timeout >/dev/null 2>&1; then
+    diag_cmd=(timeout 5 "${diag_cmd[@]}")
+  fi
+  "${diag_cmd[@]}" ps --filter "name=agent-relay" --format '  {{.Names}}: {{.Status}}' >&2 || true
   echo "  --- last 20 log lines ---" >&2
-  docker logs --tail 20 agent-relay 2>&1 | sed 's/^/    /' >&2 || true
+  "${diag_cmd[@]}" logs --tail 20 agent-relay 2>&1 | sed 's/^/    /' >&2 || true
   err "Install finished but health check failed. See logs above."
 fi
 
