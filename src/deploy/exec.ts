@@ -40,7 +40,7 @@ export interface ExecResult {
    * cap. A time limit counts whatever the process then did with the signal:
    * one that handles SIGTERM and exits (docker compose exits 130) is a
    * timeout too, also with exit 0, and `exitCode` is then never 0. Absent when
-   * the process exited on its own or was signalled from outside.
+   * the process was seen to exit on its own or was signalled from outside.
    */
   killReason?: "timeout" | "maxbuffer";
 }
@@ -63,8 +63,8 @@ export function runExec(
         if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
           killReason = "maxbuffer";
         } else if (child.killed) {
-          // True only when execFile's own signal was sent to a still running
-          // child, which outside the buffer cap means the time limit. The
+          // True only when execFile's own signal reached a child not yet reaped
+          // (one that just ended counts too): outside the cap, the limit. The
           // child may have handled it and exited with a code, 0 included
           // (no `error` at all), so neither `error` nor its code can tell.
           // `error.killed` cannot either: it is also set for a child that had
