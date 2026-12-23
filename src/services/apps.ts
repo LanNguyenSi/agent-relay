@@ -270,10 +270,12 @@ export async function listApps(): Promise<Array<{ name: string; configured: bool
       try {
         const config = await loadRelayConfig(dir);
         const [commit, upstream] = await Promise.all([
-          runExec("git", ["rev-parse", "--short", "HEAD"], dir),
+          runExec("git", ["rev-parse", "--short", "HEAD"], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS }),
           getUpstreamWithin(dir),
         ]);
-        return { name, configured: true, health: config.health, commit: commit.stdout.trim() || "unknown", upstream };
+        // A failed read can still have printed text, which is no commit.
+        const shown = (commit.exitCode === 0 && commit.stdout.trim()) || "unknown";
+        return { name, configured: true, health: config.health, commit: shown, upstream };
       } catch {
         return { name, configured: false };
       }
@@ -296,7 +298,9 @@ export async function getAppDetail(name: string) {
   return {
     name,
     config,
-    commit: commit.stdout.trim(),
+    // Empty, not "unknown", when the read failed: a client compares this value
+    // with a rollback's commits, where only an empty string is no evidence.
+    commit: commit.exitCode === 0 ? commit.stdout.trim() : "",
     upstream,
     // A non-zero ps exit (a timeout kill included) keeps the existing contract
     // of null, which the panel renders as an unhealthy app, as for any failed
@@ -404,6 +408,17 @@ export async function rollbackApp(
   }
 }
 
+/**
+ * The checked-out commit for a rollback's record, or "" when it could not be
+ * read: never the text of a failed read, and never a placeholder a client could
+ * take for a commit. It does not stop the rollback, which can be what repairs a
+ * checkout whose HEAD is broken; the target lookup is the gate.
+ */
+async function readHeadCommit(dir: string): Promise<string> {
+  const read = await runExec("git", ["rev-parse", "HEAD"], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  return read.exitCode === 0 ? read.stdout.trim() : "";
+}
+
 async function rollbackAppInner(
   name: string,
   toCommit: string | undefined,
@@ -412,13 +427,20 @@ async function rollbackAppInner(
   const dir = await safeAppDir(name);
   const target = toCommit ? validateCommitRef(toCommit) : "HEAD~1";
 
-  const commitBefore = (await runExec("git", ["rev-parse", "HEAD"], dir)).stdout.trim();
+  const commitBefore = await readHeadCommit(dir);
 
   // Verify the target resolves to a commit BEFORE touching the tree, so an
   // unknown ref fails as before_reset with nothing modified. This also comes
   // before the marker is written: a rollback that cannot name its target never
   // starts to change anything and so leaves no marker.
-  const verify = await runExec("git", ["rev-parse", "--verify", `${target}^{commit}`], dir);
+  const verify = await runExec("git", ["rev-parse", "--verify", `${target}^{commit}`], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  // A lookup cut off at a limit says nothing about whether the commit exists.
+  if (verify.killReason) {
+    const limit = verify.killReason === "timeout"
+      ? `timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`
+      : "exceeded the output limit";
+    throw new Error(`Rollback failed: commit '${target}' not looked up: git rev-parse ${limit}`);
+  }
   if (verify.exitCode !== 0) {
     throw new Error(`Rollback failed: unknown commit '${target}': ` + capStepOutput(verify.stderr));
   }
@@ -476,7 +498,7 @@ async function rollbackAppInner(
       only: ROLLBACK_CRITICAL_CHECKS,
     });
     if (!preflight.passed) {
-      const commitAfter = (await runExec("git", ["rev-parse", "HEAD"], dir)).stdout.trim();
+      const commitAfter = await readHeadCommit(dir);
       return { success: false, blocked: true, preflight, commitBefore, commitAfter };
     }
 
@@ -486,7 +508,7 @@ async function rollbackAppInner(
     const up = await runExec("docker", ["compose", "-f", config.compose_file, "up", "-d"], dir, stepExecOptions(config));
     if (up.exitCode !== 0) throw new Error("Restart failed: " + capStepOutput(up.stderr));
 
-    const commitAfter = (await runExec("git", ["rev-parse", "HEAD"], dir)).stdout.trim();
+    const commitAfter = await readHeadCommit(dir);
     return { success: true, commitBefore, commitAfter };
   } finally {
     // remove() never throws, so it cannot mask the result or the error above.

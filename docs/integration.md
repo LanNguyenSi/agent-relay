@@ -97,6 +97,8 @@ List all apps in `APPS_DIR` with config status and current commit.
 }
 ```
 
+`commit` is the short sha of the checkout's `HEAD` (`git rev-parse --short HEAD`, under the 30 s read-query limit), and `unknown` when that read failed or was cut off.
+
 Each configured app carries an `upstream` object (see [Upstream info](#upstream-info)). The list never waits on a slow remote: after 6 s it reports `state: "unknown"` with reason `upstream check still pending, retry shortly` for apps whose lookup has not finished; the lookup keeps running and fills the cache for the next request.
 
 #### Upstream info
@@ -137,6 +139,8 @@ Detailed status for a single app: config, containers, recent deploys.
 }
 ```
 
+`commit` is read as in the list, but is an empty string, not `unknown`, when the read failed or was cut off.
+
 `upstream` is described under [Upstream info](#upstream-info). This endpoint waits at most 3 s for it and otherwise reports `state: "unknown"` (check pending, retry shortly).
 
 ### `POST /api/apps/:name/deploy`
@@ -168,9 +172,11 @@ Response is one of two `200` shapes:
 - Success: `{ "deploy": { "...": "..." }, "success": true, "commitBefore": "abc1234", "commitAfter": "def5678" }` — `deploy` is the recorded history entry (same shape as `GET /api/deploys` entries).
 - Blocked (a critical preflight check rejected the rollback): `{ "result": { "success": false, "blocked": true, "preflight": { "passed": false, "checks": [ "..." ] }, "commitBefore": "abc1234", "commitAfter": "def5678" } }`. The working tree has already been reset to the target commit at this point (`commitAfter` reflects that), but `compose build`/`up` never ran, so the running containers are unchanged. No `deploy` history entry is recorded for a blocked rollback, same as a blocked deploy.
 
+`commitBefore` and `commitAfter` are read with `git rev-parse HEAD` under the 30 s read-query limit. A read that fails or is cut off leaves an empty string (in either shape, the history entry and the rollback's marker file); it does not change the outcome, and does not stop a rollback, which can be what repairs a checkout whose `HEAD` is broken. Treat an empty value as no evidence about which commit is checked out.
+
 While a relay self-update runs, a rollback returns `409 { "error" }` and records no history entry.
 
-A rollback failure that isn't a blocked preflight (bad commit ref, `compose build`/`up` failure, …) still returns `400 { "error": "..." }`, not either shape above. The error body additionally carries `"phase": "before_reset" | "after_reset"`: `before_reset` means HEAD did not move and the working tree was not touched (unknown app, a commit ref that fails `git rev-parse --verify`); `after_reset` means a `git reset --hard` was attempted or succeeded, so a failure (the reset failing part-way, invalid `.relay.yml` at the target, `compose build`/`up` failure) can leave the working tree or the running app broken. The field is additive (also present on the `404` for a `.relay.yml` error); older relays omit it, and clients should treat a missing phase as `before_reset`.
+A rollback failure that isn't a blocked preflight (bad commit ref, `compose build`/`up` failure, …) still returns `400 { "error": "..." }`, not either shape above. The error body additionally carries `"phase": "before_reset" | "after_reset"`: `before_reset` means HEAD did not move and the working tree was not touched (unknown app, a commit ref that fails `git rev-parse --verify`, or a lookup of it cut off by the 30 s read-query limit or the output limit, in which case the message names the limit instead of calling the commit unknown); `after_reset` means a `git reset --hard` was attempted or succeeded, so a failure (the reset failing part-way, invalid `.relay.yml` at the target, `compose build`/`up` failure) can leave the working tree or the running app broken. The field is additive (also present on the `404` for a `.relay.yml` error); older relays omit it, and clients should treat a missing phase as `before_reset`.
 
 ### `GET /api/apps/:name/logs`
 
