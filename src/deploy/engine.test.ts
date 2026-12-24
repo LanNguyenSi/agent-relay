@@ -2948,14 +2948,16 @@ describe("deploy - health_retries from .relay.yml", () => {
     const timerDelays: number[] = [];
     vi.stubGlobal("setTimeout", (fn: () => void, delayMs?: number) => {
       timerDelays.push(delayMs ?? 0);
-      fn();
+      // Only the health retry pause fires at once; the marker write limit
+      // timers (10_000 ms) stay pending so the real file calls settle first.
+      if ((delayMs ?? 0) === 0) fn();
       return 0 as unknown as ReturnType<typeof setTimeout>;
     });
     try {
       const result = await deploy({ appDir: "/app", config });
       expect(result.success).toBe(false);
       expect(probeCount()).toBe(2);
-      expect(timerDelays).toEqual([0]);
+      expect(timerDelays.filter((d) => d !== 10_000)).toEqual([0]);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -3101,5 +3103,211 @@ describe("deploy: .relay.yml is re-read from the commit, never from the working 
     expect(new Set(composeFilesUsed())).toEqual(new Set(["pre-command.yml"]));
     expect(shellCommands()).toEqual(["./committed-deploy.sh"]);
     expect(mockLoadWorkingTreeConfig).not.toHaveBeenCalled();
+  });
+});
+
+// Marker and history writes that never settle: only setTimeout is faked
+// (captured, fired by hand); the file calls run for real and are held by
+// promises the test releases. Fresh engine/history modules per test so the
+// mocked fs/promises is the one they use.
+describe("marker and history write limit", () => {
+  function fakeWriteTimer() {
+    const timers: Array<{ fn: () => void; fired: boolean }> = [];
+    vi.stubGlobal("setTimeout", (fn: () => void) => {
+      const timer = { fn, fired: false };
+      timers.push(timer);
+      return timer as unknown as ReturnType<typeof setTimeout>;
+    });
+    vi.stubGlobal("clearTimeout", () => {});
+    return {
+      count: () => timers.length,
+      fireLatest() {
+        const timer = [...timers].reverse().find((t) => !t.fired)!;
+        timer.fired = true;
+        timer.fn();
+      },
+    };
+  }
+
+  async function until(predicate: () => boolean | Promise<boolean>): Promise<void> {
+    for (let i = 0; i < 100; i++) {
+      if (await predicate()) return;
+      await new Promise((r) => setImmediate(r));
+    }
+    throw new Error("condition not met");
+  }
+
+  function gate() {
+    let reached: () => void = () => {};
+    const reachedPromise = new Promise<void>((resolve) => { reached = resolve; });
+    let waiters: Array<() => void> = [];
+    return {
+      reachedPromise,
+      signal: () => reached(),
+      wait: () => new Promise<void>((resolve) => { waiters.push(resolve); }),
+      release: () => { const pending = waiters; waiters = []; pending.forEach((r) => r()); },
+    };
+  }
+
+  async function freshEngine() {
+    // The fresh env module reads APPS_DIR from process.env at load time.
+    process.env.APPS_DIR = appsDir;
+    vi.resetModules();
+    return import("./engine.js");
+  }
+
+  it("write at the limit warns, and a late-landing write leaves no marker behind after remove()", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const renameGate = gate();
+    let renameHeld = false;
+    vi.doMock("node:fs/promises", () => ({
+      ...actual,
+      rename: vi.fn(async (from: string, to: string) => {
+        if (!renameHeld && to.endsWith(".json")) {
+          renameHeld = true;
+          renameGate.signal();
+          await renameGate.wait();
+        }
+        await actual.rename(from, to);
+      }),
+    }));
+    const timer = fakeWriteTimer();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { createDeployMarker } = await freshEngine();
+      const marker = createDeployMarker("/srv/apps/my.app", "deploy");
+      const writing = marker.write("abc123", "pre_update", Date.now());
+      await renameGate.reachedPromise;
+      timer.fireLatest();
+      await writing;
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/could not write the deploy marker for my\.app.*timed out.*crash during it will not be recorded/));
+      const beforeRemove = timer.count();
+      const removing = marker.remove();
+      await until(() => timer.count() > beforeRemove);
+      timer.fireLatest();
+      await removing;
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/could not remove the deploy marker.*next start may record/));
+      // Let any removal already in flight finish before the write lands,
+      // so only a cleanup registered on the write's settlement can remove it.
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+      renameGate.release();
+      // The temp file disappears only when the late rename lands.
+      await until(async () => !(await readdir(appsDir)).some((n) => n.endsWith(".tmp")));
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+      expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([]);
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.unstubAllGlobals();
+      warn.mockRestore();
+      vi.resetModules();
+      process.env.APPS_DIR = originalAppsDir;
+    }
+  });
+
+  it("remove at the limit returns and warns the next start may record it as interrupted", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const rmGate = gate();
+    let rmHeld = false;
+    vi.doMock("node:fs/promises", () => ({
+      ...actual,
+      rm: vi.fn(async (path: string, opts?: unknown) => {
+        if (!rmHeld && String(path).includes(".relay-deploy-")) {
+          rmHeld = true;
+          rmGate.signal();
+          await rmGate.wait();
+        }
+        await (actual.rm as (p: string, o?: unknown) => Promise<unknown>)(path, opts);
+      }),
+    }));
+    const timer = fakeWriteTimer();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { createDeployMarker } = await freshEngine();
+      const marker = createDeployMarker("/srv/apps/my.app", "deploy");
+      await marker.write("abc123", "pre_update", Date.now());
+      const removing = marker.remove();
+      await rmGate.reachedPromise;
+      timer.fireLatest();
+      await removing;
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/could not remove the deploy marker.*timed out.*next start may record/));
+      rmGate.release();
+      await until(async () => (await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-")).length === 0);
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.unstubAllGlobals();
+      warn.mockRestore();
+      vi.resetModules();
+      process.env.APPS_DIR = originalAppsDir;
+    }
+  });
+
+  it("warns when the marker removal fails", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.doMock("node:fs/promises", () => ({
+      ...actual,
+      rm: vi.fn(async (path: string, opts?: unknown) => {
+        if (String(path).includes(".relay-deploy-")) {
+          throw Object.assign(new Error("EACCES: permission denied, rm"), { code: "EACCES" });
+        }
+        await (actual.rm as (p: string, o?: unknown) => Promise<unknown>)(path, opts);
+      }),
+    }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { createDeployMarker } = await freshEngine();
+      const marker = createDeployMarker("/srv/apps/my.app", "deploy");
+      await marker.write("abc123", "pre_update", Date.now());
+      await marker.remove();
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/could not remove the deploy marker for my\.app.*EACCES.*next start will record/));
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      warn.mockRestore();
+      vi.resetModules();
+      process.env.APPS_DIR = originalAppsDir;
+    }
+  });
+
+  it("reconcile at the history limit keeps the marker and still reconciles the later ones", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const renameGate = gate();
+    let renameHeld = false;
+    vi.doMock("node:fs/promises", () => ({
+      ...actual,
+      rename: vi.fn(async (from: string, to: string) => {
+        if (!renameHeld && to.endsWith(".relay-history.json")) {
+          renameHeld = true;
+          renameGate.signal();
+          await renameGate.wait();
+        }
+        await actual.rename(from, to);
+      }),
+    }));
+    const timer = fakeWriteTimer();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const startedAgo = new Date(Date.now() - 90_000).toISOString();
+    const markerContent = (app: string) =>
+      JSON.stringify({ app, commitBefore: "abc123", startedAt: startedAgo, phase: "pre_update" });
+    try {
+      await writeFile(join(appsDir, ".relay-deploy-a-stalled.1.json"), markerContent("a-stalled"));
+      await writeFile(join(appsDir, ".relay-deploy-b-later.2.json"), markerContent("b-later"));
+      const { reconcileInterruptedDeploys } = await freshEngine();
+      const reconciling = reconcileInterruptedDeploys();
+      await renameGate.reachedPromise;
+      timer.fireLatest();
+      renameGate.release();
+      expect(await reconciling).toBe(1);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining(".relay-deploy-a-stalled.1.json"));
+      const { getHistory } = await import("../services/history.js");
+      expect(await getHistory("b-later")).toHaveLength(1);
+      expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([".relay-deploy-a-stalled.1.json"]);
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.unstubAllGlobals();
+      error.mockRestore();
+      warn.mockRestore();
+      vi.resetModules();
+      process.env.APPS_DIR = originalAppsDir;
+    }
   });
 });

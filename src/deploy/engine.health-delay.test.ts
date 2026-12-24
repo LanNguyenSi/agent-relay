@@ -69,7 +69,9 @@ describe("health-check retry delay default", () => {
       "setTimeout",
       (fn: () => void, delayMs?: number) => {
         timerDelays.push(delayMs ?? 0);
-        fn();
+        // Only the health retry pause fires at once; the marker write limit
+        // timers (10_000 ms) stay pending so the real file calls settle first.
+        if ((delayMs ?? 0) !== 10_000) fn();
         return 0 as unknown as ReturnType<typeof setTimeout>;
       },
     );
@@ -101,7 +103,7 @@ describe("health-check retry delay default", () => {
 
     expect(result.success).toBe(true);
     expect(result.steps.find((s) => s.name === "health check")?.output).toContain("(attempt 2)");
-    expect(timerDelays).toEqual([HEALTH_CHECK_RETRY_DELAY_MS]);
+    expect(timerDelays.filter((d) => d !== 10_000)).toEqual([HEALTH_CHECK_RETRY_DELAY_MS]);
   });
 });
 
@@ -116,7 +118,7 @@ describe("health interval from .relay.yml", () => {
       "setTimeout",
       (fn: () => void, delayMs?: number) => {
         delays.push(delayMs ?? 0);
-        fn();
+        if ((delayMs ?? 0) !== 10_000) fn();
         return 0 as unknown as ReturnType<typeof setTimeout>;
       },
     );
@@ -163,7 +165,7 @@ describe("health interval from .relay.yml", () => {
 
     expect(result.success).toBe(true);
     expect(probes()).toBe(2);
-    expect(timerDelays).toEqual([9000]);
+    expect(timerDelays.filter((d) => d !== 10_000)).toEqual([9000]);
     expect(timerDelays).not.toEqual([HEALTH_CHECK_RETRY_DELAY_MS]);
   });
 
@@ -186,7 +188,7 @@ describe("health interval from .relay.yml", () => {
     expect(result.success).toBe(false);
     // 2 attempts -> exactly one inter-attempt pause, at the configured 4 s.
     expect(probes()).toBe(2);
-    expect(timerDelays).toEqual([4000]);
+    expect(timerDelays.filter((d) => d !== 10_000)).toEqual([4000]);
     expect(result.steps.find((s) => s.name === "health check")?.output).toContain("after 2 attempts");
   });
 });

@@ -667,3 +667,146 @@ describe("recordInterrupted — kind and markerId", () => {
     expect(disk.filter((r) => r.app === "race")).toHaveLength(1);
   });
 });
+
+// The write limit: a write that never settles must end the caller's wait, not
+// the write. Only setTimeout is faked (captured, fired by hand); the file
+// calls themselves run for real, so a held rename is released by the test.
+describe("history write limit", () => {
+  function fakeWriteTimer() {
+    const timers: Array<{ fn: () => void; fired: boolean }> = [];
+    vi.stubGlobal("setTimeout", (fn: () => void) => {
+      const timer = { fn, fired: false };
+      timers.push(timer);
+      return timer as unknown as ReturnType<typeof setTimeout>;
+    });
+    vi.stubGlobal("clearTimeout", () => {});
+    return {
+      count: () => timers.length,
+      fireLatest() {
+        const timer = [...timers].reverse().find((t) => !t.fired)!;
+        timer.fired = true;
+        timer.fn();
+      },
+    };
+  }
+
+  async function until(predicate: () => boolean | Promise<boolean>): Promise<void> {
+    for (let i = 0; i < 100; i++) {
+      if (await predicate()) return;
+      await new Promise((r) => setImmediate(r));
+    }
+    throw new Error("condition not met");
+  }
+
+  function holdRename() {
+    let reached: () => void = () => {};
+    const renameReached = new Promise<void>((resolve) => { reached = resolve; });
+    let release: () => void = () => {};
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let held = false;
+    return {
+      renameReached,
+      release: () => release(),
+      mock: async (actual: typeof import("node:fs/promises").rename, from: string, to: string) => {
+        if (!held && to.endsWith(".relay-history.json")) {
+          held = true;
+          reached();
+          await released;
+        }
+        await actual(from, to);
+      },
+    };
+  }
+
+  it("recordDeploy resolves with the record at the limit and warns the record is not on disk yet", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const hold = holdRename();
+    vi.doMock("node:fs/promises", () => ({ ...actual, rename: vi.fn((from: string, to: string) => hold.mock(actual.rename, from, to)) }));
+    const timer = fakeWriteTimer();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { recordDeploy, getHistory } = await freshHistory();
+      const pending = recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
+      await hold.renameReached;
+      timer.fireLatest();
+      const record = await pending;
+      expect(record.status).toBe("success");
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("not on disk yet"));
+      // The running relay serves it from memory even before the write lands.
+      expect(await getHistory("myapp")).toHaveLength(1);
+      hold.release();
+      await until(async () => {
+        try {
+          return (JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as unknown[]).length === 1;
+        } catch {
+          return false;
+        }
+      });
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.unstubAllGlobals();
+      warn.mockRestore();
+    }
+  });
+
+  it("two recordDeploy calls at the limit keep both records once the stalled write settles", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const hold = holdRename();
+    vi.doMock("node:fs/promises", () => ({ ...actual, rename: vi.fn((from: string, to: string) => hold.mock(actual.rename, from, to)) }));
+    const timer = fakeWriteTimer();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { recordDeploy } = await freshHistory();
+      const first = recordDeploy("first", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
+      await hold.renameReached;
+      const second = recordDeploy("second", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
+      await until(() => timer.count() >= 2);
+      timer.fireLatest();
+      timer.fireLatest();
+      await expect(first).resolves.toMatchObject({ app: "first" });
+      await expect(second).resolves.toMatchObject({ app: "second" });
+      hold.release();
+      await until(async () => {
+        try {
+          return (JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as unknown[]).length === 2;
+        } catch {
+          return false;
+        }
+      });
+      const disk = JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as Array<{ app: string }>;
+      expect(disk.map((r) => r.app)).toEqual(["second", "first"]);
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("recordInterrupted rejects at the limit, so the marker is kept for the next start", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const hold = holdRename();
+    vi.doMock("node:fs/promises", () => ({ ...actual, rename: vi.fn((from: string, to: string) => hold.mock(actual.rename, from, to)) }));
+    const timer = fakeWriteTimer();
+    try {
+      const { recordInterrupted } = await freshHistory();
+      const pending = recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", {
+        kind: "deploy",
+        markerId: "m-stalled",
+      });
+      await hold.renameReached;
+      timer.fireLatest();
+      await expect(pending).rejects.toThrow(/did not settle/);
+      hold.release();
+      await until(async () => {
+        try {
+          return (JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as unknown[]).length === 1;
+        } catch {
+          return false;
+        }
+      });
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.unstubAllGlobals();
+    }
+  });
+});

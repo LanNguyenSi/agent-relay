@@ -128,7 +128,7 @@ The same chain in words:
 | `src/api/body-limit.ts` | the request body caps: 1 MiB, plus the computed cap for the env PUT | -- |
 | `src/mcp/server.ts` | the 5 `relay_*` tools and their zod input schemas | `src/services`, `src/config/version.ts` |
 | `src/services/apps.ts` | app-name and path containment (`safeAppDir`), app listing and detail, deploy and rollback entrypoints, log fetch | `src/deploy/engine.ts`, `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config`, `src/deploy/timeouts.ts`, `src/services/upstream.ts`, `src/services/branch-name.ts` |
-| `src/services/history.ts` | the deploy history file, newest 100 records, atomic writes; also the `interrupted` record (with its `kind` and marker id) for a deploy or rollback the relay died in | `src/config/env.ts` |
+| `src/services/history.ts` | the deploy history file, newest 100 records, atomic writes; also the `interrupted` record (with its `kind` and marker id) for a deploy or rollback the relay died in | `src/config/env.ts`, `src/deploy/timeouts.ts` |
 | `src/services/env.ts` | read and write of each app's `.env` (flat `KEY=VALUE`) | `src/services/apps.ts` for containment, `src/config/bounded-file.ts` |
 | `src/services/upstream.ts` | read-only upstream state per app (`git ls-remote`, cached) | `src/deploy/exec.ts` |
 | `src/services/cpu.ts` | host CPU usage from `/proc/stat` | -- |
@@ -138,7 +138,7 @@ The same chain in words:
 | `src/deploy/compose-drift.ts` | the `compose_drift` check: the working-tree compose file against the blob at the checked-out commit, critical, not overridable by `force` | `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/deploy/exec.ts`, `src/config/bounded-file.ts`, `src/deploy/timeouts.ts`, `src/deploy/preflight.ts` (a type only) |
 | `src/deploy/exec.ts` | `runExec` (`execFile` argv) and `runShell` (`/bin/sh -c`), step timeout and output buffer budgets | -- |
 | `src/deploy/self-update.ts` | relay image update: validation, pull, state file, detached helper container | `src/deploy/engine.ts` (lock), `src/deploy/exec.ts`, `src/config/env.ts`, `src/config/version.ts` |
-| `src/deploy/timeouts.ts` | the 30 s bound for read-only compose and git queries | -- |
+| `src/deploy/timeouts.ts` | the 30 s bound for read-only compose and git queries, and the 10 s limit on waiting for a marker or history write to settle | -- |
 | `src/config/env.ts` | process env parsing (`PORT`, `AUTH_TOKEN`, `APPS_DIR`), fatal on invalid | -- |
 | `src/config/auth.ts` | constant-time bearer comparison, shared by both surfaces | `src/config/env.ts` |
 | `src/config/bounded-file.ts` | bounded read of an app-checkout file a deploy or a pre-flight check parses (`.relay.yml`, the compose file): opens with `O_NONBLOCK` and (unless configured to follow links) `O_NOFOLLOW`, then checks on the opened handle that it is a regular file (and, when asked, has a single hard link) and reads at most the cap plus one byte, so a symlink, FIFO, device node, hard link to another file or oversize file is refused with no window between check and use | -- |
@@ -188,7 +188,11 @@ the host apps directory). There is no database and no queue.
   caller-supplied deploy id. An `interrupted` entry additionally carries `kind`
   (`deploy` or `rollback`) and an internal `markerId`; neither field is present
   on an entry for an operation that ran to an outcome. Written atomically, read
-  once into memory at first use.
+  once into memory at first use. Callers wait at most 10 s for a write to
+  settle; a finished operation is reported with its outcome anyway and the
+  record is served from memory until the write lands, while a start-up
+  `interrupted` record counts as not recorded at the limit, so its marker
+  is kept for the next start.
 - `.relay-self-update.json`: the current or last relay image-update attempt and
   its outcome, reconciled at start-up.
 - `.relay-deploy-<app>.<uuid>.json`: one small marker per running deploy or
@@ -196,7 +200,12 @@ the host apps directory). There is no database and no queue.
   Written atomically before the operation's first change to the working tree (a
   deploy: after the pre-pull preflight has passed; a rollback: before `git reset
   --hard`, and not at all if the rollback fails before the reset), removed when
-  the operation ends by any path (success, failure, blocked, exception). A marker
+  the operation ends by any path (success, failure, blocked, exception).
+  Write and removal wait at most 10 s each: a write that does not settle in
+  time warns that a crash may not be recorded, a removal that does not settle
+  in time warns the next start may record the operation as interrupted and
+  releases the lock, and removal waits for the write to settle first so a
+  late-landing write is still cleaned up. A marker
   found at start-up belongs to an operation the previous process never finished:
   `createApp()` records it as an `interrupted` history entry (`triggeredBy:
   startup-reconcile`, `kind: "deploy"` or `"rollback"`), deletes it only once the
