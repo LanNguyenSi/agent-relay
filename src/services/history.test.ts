@@ -667,3 +667,192 @@ describe("recordInterrupted — kind and markerId", () => {
     expect(disk.filter((r) => r.app === "race")).toHaveLength(1);
   });
 });
+
+// The write limit: a write that never settles must end the caller's wait, not
+// the write. Only setTimeout is faked (captured, fired by hand); the file
+// calls themselves run for real, so a held rename is released by the test.
+describe("history write limit", () => {
+  function fakeWriteTimer() {
+    const timers: Array<{ fn: () => void; fired: boolean }> = [];
+    vi.stubGlobal("setTimeout", (fn: () => void) => {
+      const timer = { fn, fired: false };
+      timers.push(timer);
+      return timer as unknown as ReturnType<typeof setTimeout>;
+    });
+    vi.stubGlobal("clearTimeout", () => {});
+    return {
+      count: () => timers.length,
+      fireLatest() {
+        const timer = [...timers].reverse().find((t) => !t.fired)!;
+        timer.fired = true;
+        timer.fn();
+      },
+    };
+  }
+
+  async function until(predicate: () => boolean | Promise<boolean>): Promise<void> {
+    // Below the test timeout of 5000 ms, so this error is the one reported.
+    const deadline = Date.now() + 3000;
+    for (;;) {
+      if (await predicate()) return;
+      if (Date.now() >= deadline) throw new Error("condition not met within 3000 ms");
+      await new Promise((r) => setImmediate(r));
+    }
+  }
+
+  function holdRename() {
+    let reached: () => void = () => {};
+    const renameReached = new Promise<void>((resolve) => { reached = resolve; });
+    let release: () => void = () => {};
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    return {
+      renameReached,
+      release: () => release(),
+      mock: async (actual: typeof import("node:fs/promises").rename, from: string, to: string) => {
+        if (to.endsWith(".relay-history.json")) {
+          reached();
+          await released;
+        }
+        await actual(from, to);
+      },
+    };
+  }
+
+  it("recordDeploy resolves with the record at the limit and warns the record is not on disk yet", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const hold = holdRename();
+    vi.doMock("node:fs/promises", () => ({ ...actual, rename: vi.fn((from: string, to: string) => hold.mock(actual.rename, from, to)) }));
+    const timer = fakeWriteTimer();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { recordDeploy, getHistory } = await freshHistory();
+      const pending = recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
+      await hold.renameReached;
+      timer.fireLatest();
+      const record = await pending;
+      expect(record.status).toBe("success");
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("not on disk yet"));
+      // The running relay serves it from memory even before the write lands.
+      expect(await getHistory("myapp")).toHaveLength(1);
+      hold.release();
+      await until(async () => {
+        try {
+          return (JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as unknown[]).length === 1;
+        } catch {
+          return false;
+        }
+      });
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.unstubAllGlobals();
+      warn.mockRestore();
+    }
+  });
+
+  it("a recordDeploy issued after the first reached its limit still waits its own limit and both records land once", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const hold = holdRename();
+    const renameMock = vi.fn((from: string, to: string) => hold.mock(actual.rename, from, to));
+    const mkdir = vi.fn(actual.mkdir);
+    vi.doMock("node:fs/promises", () => ({ ...actual, mkdir, rename: renameMock }));
+    const timer = fakeWriteTimer();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { recordDeploy } = await freshHistory();
+      const first = recordDeploy("first", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
+      await hold.renameReached;
+      timer.fireLatest();
+      await expect(first).resolves.toMatchObject({ app: "first" });
+      const second = recordDeploy("second", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
+      await until(() => timer.count() >= 2);
+      timer.fireLatest();
+      await expect(second).resolves.toMatchObject({ app: "second" });
+      // The second write is queued behind the stalled first one. mkdir is the
+      // first file call of a write and waits for no other, so a write that
+      // was not queued would have made it by now.
+      expect(mkdir).toHaveBeenCalledTimes(1);
+      hold.release();
+      await until(async () => {
+        try {
+          return (JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as unknown[]).length === 2;
+        } catch {
+          return false;
+        }
+      });
+      const disk = JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as Array<{ app: string }>;
+      expect(disk.map((r) => r.app)).toEqual(["second", "first"]);
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("a history write that fails after its limit is logged and the record stays in memory only", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let reached: () => void = () => {};
+    const renameReached = new Promise<void>((resolve) => { reached = resolve; });
+    let release: () => void = () => {};
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let held = false;
+    vi.doMock("node:fs/promises", () => ({
+      ...actual,
+      rename: vi.fn(async (from: string, to: string) => {
+        if (!held && to.endsWith(".relay-history.json")) {
+          held = true;
+          reached();
+          await released;
+          throw Object.assign(new Error("EIO: input/output error, rename"), { code: "EIO" });
+        }
+        await actual.rename(from, to);
+      }),
+    }));
+    const timer = fakeWriteTimer();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { recordDeploy, getHistory } = await freshHistory();
+      const pending = recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
+      await renameReached;
+      timer.fireLatest();
+      await expect(pending).resolves.toMatchObject({ app: "myapp" });
+      release();
+      await until(() =>
+        warn.mock.calls.some(([msg]) => String(msg).includes("failed after the limit") && String(msg).includes("EIO: input/output error") && String(msg).includes("in memory only")),
+      );
+      expect(await getHistory("myapp")).toHaveLength(1);
+      await expect(readFile(join(tmpDir, ".relay-history.json"), "utf-8")).rejects.toThrow();
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.unstubAllGlobals();
+      warn.mockRestore();
+    }
+  });
+
+  it("recordInterrupted rejects at the limit, so the marker is kept for the next start", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const hold = holdRename();
+    vi.doMock("node:fs/promises", () => ({ ...actual, rename: vi.fn((from: string, to: string) => hold.mock(actual.rename, from, to)) }));
+    const timer = fakeWriteTimer();
+    try {
+      const { recordInterrupted } = await freshHistory();
+      const pending = recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", {
+        kind: "deploy",
+        markerId: "m-stalled",
+      });
+      await hold.renameReached;
+      timer.fireLatest();
+      await expect(pending).rejects.toThrow(/did not settle/);
+      hold.release();
+      await until(async () => {
+        try {
+          return (JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8")) as unknown[]).length === 1;
+        } catch {
+          return false;
+        }
+      });
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.unstubAllGlobals();
+    }
+  });
+});

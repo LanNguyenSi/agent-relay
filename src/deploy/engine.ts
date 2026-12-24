@@ -1,7 +1,7 @@
 import { loadHeadRelayConfig, RelayConfigError, type RelayConfig } from "../config/relay.js";
 import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } from "./preflight.js";
 import { runExec, runShell, type ExecOptions, type ExecResult } from "./exec.js";
-import { COMPOSE_QUERY_TIMEOUT_MS } from "./timeouts.js";
+import { APPS_DIR_WRITE_TIMEOUT_MS, COMPOSE_QUERY_TIMEOUT_MS, waitUpTo } from "./timeouts.js";
 import { validateBranch } from "../services/branch-name.js";
 import { boundedEscapedExcerpt } from "../config/git-failure.js";
 import { recordInterrupted } from "../services/history.js";
@@ -138,9 +138,21 @@ const DEPLOY_MARKER_SUFFIX = ".json";
 const MARKER_UUID_IN_NAME = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export interface DeployMarkerHandle {
-  /** Writes the marker atomically; a failure is a warning, never an error. */
+  /**
+   * Writes the marker atomically; a failure, or reaching the write limit
+   * without the write settling, is a warning, never an error. The write
+   * itself is not cancelled when the limit is reached: it may still land
+   * afterwards, and `remove()` waits for it before deleting the marker.
+   * Called once per handle.
+   */
   write(commitBefore: string, phase: DeployMarker["phase"], startMs: number): Promise<void>;
-  /** Removes the marker; never throws. */
+  /**
+   * Removes the marker; never throws. Waits for the write of this marker to
+   * settle first (up to the write limit), then removes it (up to the write
+   * limit again): a write that lands after its limit must not leave a
+   * marker of a finished operation behind, so a removal given up on the
+   * write is retried when the write settles.
+   */
   remove(): Promise<void>;
 }
 
@@ -148,34 +160,75 @@ export function createDeployMarker(appDir: string, kind: DeployMarkerKind): Depl
   const app = basename(appDir);
   const id = randomUUID();
   const path = join(env.APPS_DIR, `${DEPLOY_MARKER_PREFIX}${app}.${id}${DEPLOY_MARKER_SUFFIX}`);
+  // The write of this marker, kept so remove() can follow its settlement:
+  // deleting before the write has landed would leave the marker behind
+  // when the write lands afterwards. doWrite never rejects (a failure is
+  // a warning), so this promise only ever resolves.
+  let writePromise: Promise<void> | null = null;
+
+  async function doWrite(commitBefore: string, phase: DeployMarker["phase"], startMs: number): Promise<void> {
+    const marker: DeployMarker = { app, commitBefore, startedAt: new Date(startMs).toISOString(), phase, kind, id };
+    // Same atomic idiom as services/history.ts: a uniquely named temp file
+    // in the target's own directory, renamed over the target, so a crash
+    // mid-write never leaves a truncated marker for the next start to trip on.
+    const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      await mkdir(env.APPS_DIR, { recursive: true });
+      await writeFile(tmp, JSON.stringify(marker, null, 2), "utf-8");
+      await rename(tmp, path);
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => {});
+      console.warn(
+        `[relay] could not write the ${kind} marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
+          `a relay crash during this ${kind} is not recorded`,
+      );
+    }
+  }
+
+  async function attemptRemove(): Promise<void> {
+    try {
+      const result = await waitUpTo(rm(path, { force: true }));
+      if (result.timedOut) {
+        console.warn(
+          `[relay] could not remove the ${kind} marker for ${app}: timed out after ${APPS_DIR_WRITE_TIMEOUT_MS} ms; ` +
+            `the next start may record this ${kind} as interrupted`,
+        );
+      }
+    } catch (err) {
+      console.warn(
+        `[relay] could not remove the ${kind} marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
+          `the next start will record this ${kind} as interrupted`,
+      );
+    }
+  }
+
   return {
     async write(commitBefore, phase, startMs) {
-      const marker: DeployMarker = { app, commitBefore, startedAt: new Date(startMs).toISOString(), phase, kind, id };
-      // Same atomic idiom as services/history.ts: a uniquely named temp file
-      // in the target's own directory, renamed over the target, so a crash
-      // mid-write never leaves a truncated marker for the next start to trip on.
-      const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-      try {
-        await mkdir(env.APPS_DIR, { recursive: true });
-        await writeFile(tmp, JSON.stringify(marker, null, 2), "utf-8");
-        await rename(tmp, path);
-      } catch (err) {
-        await rm(tmp, { force: true }).catch(() => {});
+      if (writePromise === null) writePromise = doWrite(commitBefore, phase, startMs);
+      const result = await waitUpTo(writePromise);
+      if (result.timedOut) {
         console.warn(
-          `[relay] could not write the ${kind} marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
-            `the ${kind} continues, but a relay crash during it will not be recorded`,
+          `[relay] could not write the ${kind} marker for ${app}: timed out after ${APPS_DIR_WRITE_TIMEOUT_MS} ms; ` +
+            `the ${kind} continues, but a relay crash during it may not be recorded`,
         );
       }
     },
     async remove() {
-      try {
-        await rm(path, { force: true });
-      } catch (err) {
-        console.warn(
-          `[relay] could not remove the ${kind} marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
-            `the next start will record this ${kind} as interrupted`,
-        );
+      if (writePromise !== null) {
+        const result = await waitUpTo(writePromise);
+        if (result.timedOut) {
+          console.warn(
+            `[relay] could not remove the ${kind} marker for ${app}: timed out after ${APPS_DIR_WRITE_TIMEOUT_MS} ms ` +
+              `waiting for its write; the next start may record this ${kind} as interrupted`,
+          );
+          // The removal is given up on, not the marker: once the write
+          // settles, remove whatever it left behind so a finished
+          // operation does not stay marked in a relay that goes on running.
+          void writePromise.then(attemptRemove, attemptRemove);
+          return;
+        }
       }
+      await attemptRemove();
     },
   };
 }
@@ -266,7 +319,16 @@ export async function reconcileInterruptedDeploys(): Promise<number> {
       // now is the marker safe to delete. A marker whose entry could not be
       // written stays for the next start, and an entry whose id is already in
       // the history is not recorded a second time (see history.ts append).
-      await rm(path, { force: true });
+      // The delete waits at most the write limit: a stalled delete must not
+      // stop the later markers, and the entry is already in the history, so
+      // a marker left behind is not recorded a second time at the next start.
+      const removal = await waitUpTo(rm(path, { force: true }));
+      if (removal.timedOut) {
+        console.warn(
+          `[relay] could not remove deploy marker ${path} within ${APPS_DIR_WRITE_TIMEOUT_MS} ms; ` +
+            `its interrupted entry is already in the history, so the next start does not record it a second time`,
+        );
+      }
       console.warn(
         `[relay] ${marker.kind} of ${marker.app} started at ${marker.startedAt} (phase ${marker.phase}) never finished: ` +
           "the relay stopped during it; recorded as interrupted, check the app and its working tree",

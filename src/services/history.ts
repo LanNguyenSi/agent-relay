@@ -2,6 +2,7 @@ import { readFile, writeFile, mkdir, rename, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, dirname } from "node:path";
 import { env } from "../config/env.js";
+import { APPS_DIR_WRITE_TIMEOUT_MS, waitUpTo } from "../deploy/timeouts.js";
 
 /**
  * recordDeploy only reads these four fields off whatever deploy/rollback
@@ -108,6 +109,44 @@ function save(): Promise<void> {
   return write;
 }
 
+/**
+ * Waits for a queued write up to the write limit, without cancelling it: the
+ * queue moves on only when the write settles, so a later caller still waits
+ * behind it and the file ends up holding every record. Reaching the limit
+ * means different things by record kind. A finished deploy or rollback
+ * resolves with its record anyway (the record is already in the in-memory
+ * list the running relay serves; the write lands whenever it settles,
+ * unless it then fails, which is logged and leaves the record in memory
+ * only until the next history write succeeds) and only warns that it is
+ * not on disk yet. An `interrupted` record rejects,
+ * exactly as a failed write does: the start-up reconcile deletes the marker
+ * only when the call resolves, so a timeout must count as "not recorded"
+ * and keep the marker for the next start. A write that fails instead of
+ * stalling rejects here as it always did.
+ */
+async function awaitSave(app: string, interrupted: boolean): Promise<void> {
+  const write = save();
+  const result = await waitUpTo(write);
+  if (result.timedOut) {
+    // The caller is done waiting, but the write is not: if it then fails,
+    // nobody else would see it. Log that failure on the same promise, so
+    // the record is not lost at a restart without a trace.
+    void write.catch((err) => {
+      console.warn(
+        `[relay] history write for ${app} failed after the limit: ${err instanceof Error ? err.message : String(err)}; ` +
+          `the record is in memory only until the next history write succeeds`,
+      );
+    });
+    if (interrupted) {
+      throw new Error(`history write for ${app} did not settle within ${APPS_DIR_WRITE_TIMEOUT_MS} ms`);
+    }
+    console.warn(
+      `[relay] history write for ${app} did not settle within ${APPS_DIR_WRITE_TIMEOUT_MS} ms; ` +
+        `the record is not on disk yet, but the operation's outcome is still reported`,
+    );
+  }
+}
+
 async function writeNow(): Promise<void> {
   if (!records) return;
   const path = historyPath();
@@ -154,7 +193,7 @@ async function append(fields: AppendFields, deployId?: string): Promise<DeployRe
       // save, so an entry that is only in memory becomes durable before the
       // caller deletes the marker it stands for (a marker is deleted only once
       // its entry is on disk).
-      await save();
+      await awaitSave(fields.app, fields.status === "interrupted");
       return existing;
     }
   }
@@ -169,7 +208,7 @@ async function append(fields: AppendFields, deployId?: string): Promise<DeployRe
   list.unshift(record);
   if (list.length > MAX_RECORDS) list.length = MAX_RECORDS;
 
-  await save();
+  await awaitSave(fields.app, fields.status === "interrupted");
   return record;
 }
 

@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-24T09:53:00Z, Bounded waiting for marker and history writes checked against the five docs: the two that describe the marker life-cycle now name a removal that has not settled, the others make no claim about it. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, health-check-reality.md.
+
 - 2026-12-23T16:25:30Z, re-stamp of `deploy-failure-surfaces.md` after a CHANGELOG entry on hono 4.13.28; the entries the page relies on are unchanged.
 - 2026-12-23T15:59:07Z, re-stamp of `apps-dir-contract.md`, `deploy-failure-surfaces.md`, `health-check-reality.md` after the installer refuses three more line ends in `APPS_DIR` and limits its diagnostic calls after a failed health check. The cited block of `install.sh` moved; the `/apps` rules, the changelog lines on blocked deploys and the container health check of a deploy did not change.
 - 2026-12-23T15:49:33Z, re-stamp of `apps-dir-contract.md`, `deploy-failure-surfaces.md`, `deploy-phase-model.md`, `exec-trust-boundary.md`, `health-check-reality.md`, `path-containment-idiom.md` after a deploy stops at `read commit` whenever its starting commit cannot be read, not only at a limit, a rollback, the app list and the app detail no longer pass on the text of a failed commit read, and the image lookup of the pre-flight got the 30 s limit. The failure page says so; line citations moved on three pages.
