@@ -115,16 +115,28 @@ function save(): Promise<void> {
  * behind it and the file ends up holding every record. Reaching the limit
  * means different things by record kind. A finished deploy or rollback
  * resolves with its record anyway (the record is already in the in-memory
- * list the running relay serves; the write lands whenever it settles) and
- * only warns that it is not on disk yet. An `interrupted` record rejects,
+ * list the running relay serves; the write lands whenever it settles,
+ * unless it then fails, which is logged and leaves the record in memory
+ * only until the next history write succeeds) and only warns that it is
+ * not on disk yet. An `interrupted` record rejects,
  * exactly as a failed write does: the start-up reconcile deletes the marker
  * only when the call resolves, so a timeout must count as "not recorded"
  * and keep the marker for the next start. A write that fails instead of
  * stalling rejects here as it always did.
  */
 async function awaitSave(app: string, interrupted: boolean): Promise<void> {
-  const result = await waitUpTo(save());
+  const write = save();
+  const result = await waitUpTo(write);
   if (result.timedOut) {
+    // The caller is done waiting, but the write is not: if it then fails,
+    // nobody else would see it. Log that failure on the same promise, so
+    // the record is not lost at a restart without a trace.
+    void write.catch((err) => {
+      console.warn(
+        `[relay] history write for ${app} failed after the limit: ${err instanceof Error ? err.message : String(err)}; ` +
+          `the record is in memory only until the next history write succeeds`,
+      );
+    });
     if (interrupted) {
       throw new Error(`history write for ${app} did not settle within ${APPS_DIR_WRITE_TIMEOUT_MS} ms`);
     }

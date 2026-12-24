@@ -143,6 +143,7 @@ export interface DeployMarkerHandle {
    * without the write settling, is a warning, never an error. The write
    * itself is not cancelled when the limit is reached: it may still land
    * afterwards, and `remove()` waits for it before deleting the marker.
+   * Called once per handle.
    */
   write(commitBefore: string, phase: DeployMarker["phase"], startMs: number): Promise<void>;
   /**
@@ -164,7 +165,6 @@ export function createDeployMarker(appDir: string, kind: DeployMarkerKind): Depl
   // when the write lands afterwards. doWrite never rejects (a failure is
   // a warning), so this promise only ever resolves.
   let writePromise: Promise<void> | null = null;
-  let writeTimedOut = false;
 
   async function doWrite(commitBefore: string, phase: DeployMarker["phase"], startMs: number): Promise<void> {
     const marker: DeployMarker = { app, commitBefore, startedAt: new Date(startMs).toISOString(), phase, kind, id };
@@ -178,12 +178,10 @@ export function createDeployMarker(appDir: string, kind: DeployMarkerKind): Depl
       await rename(tmp, path);
     } catch (err) {
       await rm(tmp, { force: true }).catch(() => {});
-      if (!writeTimedOut) {
-        console.warn(
-          `[relay] could not write the ${kind} marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
-            `the ${kind} continues, but a relay crash during it will not be recorded`,
-        );
-      }
+      console.warn(
+        `[relay] could not write the ${kind} marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
+          `the ${kind} continues, but a relay crash during it will not be recorded`,
+      );
     }
   }
 
@@ -209,10 +207,9 @@ export function createDeployMarker(appDir: string, kind: DeployMarkerKind): Depl
       if (writePromise === null) writePromise = doWrite(commitBefore, phase, startMs);
       const result = await waitUpTo(writePromise);
       if (result.timedOut) {
-        writeTimedOut = true;
         console.warn(
           `[relay] could not write the ${kind} marker for ${app}: timed out after ${APPS_DIR_WRITE_TIMEOUT_MS} ms; ` +
-            `the ${kind} continues, but a relay crash during it will not be recorded`,
+            `the ${kind} continues, but a relay crash during it may not be recorded`,
         );
       }
     },
@@ -322,7 +319,16 @@ export async function reconcileInterruptedDeploys(): Promise<number> {
       // now is the marker safe to delete. A marker whose entry could not be
       // written stays for the next start, and an entry whose id is already in
       // the history is not recorded a second time (see history.ts append).
-      await rm(path, { force: true });
+      // The delete waits at most the write limit: a stalled delete must not
+      // stop the later markers, and the entry is already in the history, so
+      // a marker left behind is not recorded a second time at the next start.
+      const removal = await waitUpTo(rm(path, { force: true }));
+      if (removal.timedOut) {
+        console.warn(
+          `[relay] could not remove deploy marker ${path} within ${APPS_DIR_WRITE_TIMEOUT_MS} ms; ` +
+            `its interrupted entry is already in the history, so the next start does not record it a second time`,
+        );
+      }
       console.warn(
         `[relay] ${marker.kind} of ${marker.app} started at ${marker.startedAt} (phase ${marker.phase}) never finished: ` +
           "the relay stopped during it; recorded as interrupted, check the app and its working tree",

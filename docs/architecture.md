@@ -190,7 +190,9 @@ the host apps directory). There is no database and no queue.
   on an entry for an operation that ran to an outcome. Written atomically, read
   once into memory at first use. Callers wait at most 10 s for a write to
   settle; a finished operation is reported with its outcome anyway and the
-  record is served from memory until the write lands, while a start-up
+  record is served from memory until the write lands (a write that then
+  fails is logged and leaves the record in memory only until the next
+  history write succeeds), while a start-up
   `interrupted` record counts as not recorded at the limit, so its marker
   is kept for the next start.
 - `.relay-self-update.json`: the current or last relay image-update attempt and
