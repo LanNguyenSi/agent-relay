@@ -84,7 +84,7 @@ export function createMcpServer(): McpServer {
           return ok(result);
         }
         await recordDeploy(app, result, "mcp");
-        return ok({ ...result, message: `Rolled back to ${result.commitAfter}` });
+        return ok({ ...result, message: result.commitAfter ? `Rolled back to ${result.commitAfter}` : "Rolled back, but the new commit could not be read" });
       } catch (e) {
         return err(e instanceof Error ? e.message : String(e));
       }

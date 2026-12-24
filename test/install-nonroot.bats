@@ -176,6 +176,7 @@ _install_with_apps_dir() {
   [ "$(id -u)" != "0" ] || skip "runs the whole installer; not as root"
   local w="${FAKE_HOME}/w" i value reason before
   local colon="contains a colon" ctrl="contains a line break or another control character"
+  local utf8="is not valid UTF-8"
   local hash="has white space before '#'" dollar="before a letter, '_', '{' or" begin="does not begin with '/' or '.'"
   mkdir -p "$w"
   cd "$w"
@@ -192,6 +193,12 @@ _install_with_apps_dir() {
     "$w/a"$'\302\205'"b" "$ctrl"
     "$w/a"$'\342\200\250'"b" "$ctrl"
     "$w/a"$'\342\200\251'"b" "$ctrl"
+    # Stray byte, cut-off sequence, overlong form, encoded surrogate.
+    "$w/a"$'\377'"b" "$utf8"
+    "$w/a"$'\303'"b" "$utf8"
+    "$w/a"$'\342\200'"b" "$utf8"
+    "$w/a"$'\300\257'"b" "$utf8"
+    "$w/a"$'\355\240\200'"b" "$utf8"
     "$w/a #b" "$hash"
     "$w/a"$'\t'"#b" "$hash"
     "$w/a\$x" "$dollar"
@@ -216,6 +223,10 @@ _install_with_apps_dir() {
         # Shown quoted: the character itself does not reach the terminal.
         [[ "$output" == *"APPS_DIR=\$'"* ]]
         [[ "$output" != *"$value"* ]]
+      elif [ "$reason" = "$utf8" ]; then
+        # Shown shell-quoted: assert the quoted form, not the raw bytes,
+        # whose comparison against the output differs per locale.
+        [[ "$output" == *"APPS_DIR=\$'"* ]]
       else
         [[ "$output" == *"APPS_DIR='${value}'"* ]]
       fi
@@ -250,6 +261,10 @@ _install_with_apps_dir() {
     # U+00C5, U+00E8, U+00A9, U+2026, U+2027: each shares bytes with U+0085, U+2028 or U+2029.
     1000 C $'/srv/\303\205-\303\250-\302\251-\342\200\246-\342\200\247'
     1000 C.UTF-8 $'/srv/\303\205-\303\250-\302\251-\342\200\246-\342\200\247'
+    # Valid UTF-8 at the sequence boundaries: U+0080, U+07FF, U+FFFF, U+10FFFF.
+    1000 C $'/srv/\302\200-\337\277-\357\277\277-\364\217\277\277'
+    1000 C.UTF-8 $'/srv/\302\200-\337\277-\357\277\277-\364\217\277\277'
+    1000 C $'/srv/a\360\237\230\200b'
     1000 C "/srv/it's"
     1000 C '/srv/a"b'
     1000 C '/srv/a\b'

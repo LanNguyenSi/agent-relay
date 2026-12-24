@@ -181,10 +181,46 @@ agent_relay_validate_traefik_image() {
 # LC_ALL=C makes the patterns match bytes, whatever the caller's locale is.
 # U+0085, U+2028 and U+2029 also end a line for Docker Compose. Each is matched
 # as its whole UTF-8 byte sequence: in a bracket expression the single bytes
-# would refuse ordinary letters.
+# would refuse ordinary letters. Bytes that are not valid UTF-8 are refused
+# first, by walking the bytes under LC_ALL=C: the second byte of a sequence
+# has a range of its own, so a cut-off sequence, an overlong form or an
+# encoded surrogate is refused, not only a stray continuation byte. bash 3.2
+# prints a byte above 0x7F as a negative number, hence the mask.
 agent_relay_validate_apps_dir() {
   local LC_ALL=C
   local shown="'${APPS_DIR}'" reason
+  local rest="$APPS_DIR" code n low high i b utf8_ok=1
+  while [ -n "$rest" ] && [ "$utf8_ok" -eq 1 ]; do
+    code=$(($(printf '%d' "'${rest:0:1}") & 255))
+    if [ "$code" -lt 128 ]; then
+      rest="${rest:1}"
+      continue
+    fi
+    if [ "$code" -ge 194 ] && [ "$code" -le 223 ]; then n=1; low=128; high=191
+    elif [ "$code" -eq 224 ]; then n=2; low=160; high=191
+    elif [ "$code" -ge 225 ] && [ "$code" -le 236 ]; then n=2; low=128; high=191
+    elif [ "$code" -eq 237 ]; then n=2; low=128; high=159
+    elif [ "$code" -ge 238 ] && [ "$code" -le 239 ]; then n=2; low=128; high=191
+    elif [ "$code" -eq 240 ]; then n=3; low=144; high=191
+    elif [ "$code" -ge 241 ] && [ "$code" -le 243 ]; then n=3; low=128; high=191
+    elif [ "$code" -eq 244 ]; then n=3; low=128; high=143
+    else utf8_ok=0; break; fi
+    rest="${rest:1}"
+    i=0
+    while [ "$i" -lt "$n" ] && [ "$utf8_ok" -eq 1 ]; do
+      if [ -z "$rest" ]; then utf8_ok=0; break; fi
+      b=$(($(printf '%d' "'${rest:0:1}") & 255))
+      if [ "$i" -eq 0 ]; then
+        if [ "$b" -lt "$low" ] || [ "$b" -gt "$high" ]; then utf8_ok=0; break; fi
+      elif [ "$b" -lt 128 ] || [ "$b" -gt 191 ]; then utf8_ok=0; break; fi
+      rest="${rest:1}"
+      i=$((i + 1))
+    done
+  done
+  if [ "$utf8_ok" -ne 1 ]; then
+    shown="$(printf '%q' "$APPS_DIR")"
+    err "APPS_DIR=${shown//\\/\\\\} is not valid UTF-8, which Docker Compose cannot read back from the generated file. Nothing was changed."
+  fi
   case "$APPS_DIR" in
     *[$'\001'-$'\010'$'\012'-$'\037']* | *$'\302\205'* | *$'\342\200\250'* | *$'\342\200\251'*)
       # Shell-quoted, so the message shows the character instead of sending it to the terminal.

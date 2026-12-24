@@ -271,8 +271,21 @@ describe("relay_rollback", () => {
     const raw = await callTool("relay_rollback", { app: "myapp", to_commit: "HEAD~1" });
     const result = parseResult(raw) as typeof rollbackResult & { message: string };
 
-    expect(result.message).toContain("bbb");
+    expect(result.message).toBe("Rolled back to bbb");
     expect(mockRollbackApp).toHaveBeenCalledWith("myapp", "HEAD~1");
+    expect(mockRecordDeploy).toHaveBeenCalledWith("myapp", rollbackResult, "mcp");
+    expect(raw.isError).toBeUndefined();
+  });
+
+  it("says the new commit could not be read when commitAfter is empty, still a success with the same fields", async () => {
+    const rollbackResult = { success: true, commitBefore: "aaa", commitAfter: "" };
+    mockRollbackApp.mockResolvedValue(rollbackResult as never);
+    mockRecordDeploy.mockResolvedValue({ id: "d-1" } as never);
+
+    const raw = await callTool("relay_rollback", { app: "myapp" });
+    const result = parseResult(raw) as typeof rollbackResult & { message: string };
+
+    expect(result).toEqual({ ...rollbackResult, message: "Rolled back, but the new commit could not be read" });
     expect(mockRecordDeploy).toHaveBeenCalledWith("myapp", rollbackResult, "mcp");
     expect(raw.isError).toBeUndefined();
   });
