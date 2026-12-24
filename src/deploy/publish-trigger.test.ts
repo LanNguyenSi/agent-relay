@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { load } from "js-yaml";
 import { describe, expect, it } from "vitest";
@@ -12,7 +12,7 @@ const WORKFLOW = ".github/workflows/publish.yml";
 
 type PushTrigger = { branches?: string[]; tags?: string[]; "paths-ignore"?: string[]; paths?: string[] };
 
-type BuildStep = { uses?: string; with?: Record<string, unknown> };
+type BuildStep = { uses?: string; with?: Record<string, unknown>; run?: string; name?: string };
 
 type PublishWorkflow = {
   on: { push: PushTrigger; workflow_dispatch?: unknown };
@@ -131,6 +131,49 @@ describe("publish workflow trigger", () => {
       .filter((step) => step.uses?.startsWith("docker/build-push-action@"))
       .map((step) => [step.with?.context, step.with?.file, step.with?.["build-contexts"]]);
     expect(builds).toEqual([[".", undefined, undefined]]);
+  });
+
+  // A Dockerfile.dockerignore next to the Dockerfile replaces .dockerignore
+  // for the build, so its presence is an image input the trigger does not
+  // list and the build would read without a path filter for it.
+  it("has no Dockerfile.dockerignore shadowing .dockerignore", () => {
+    expect(existsSync(resolve(root, "Dockerfile.dockerignore"))).toBe(false);
+  });
+
+  // The build step's whole input set is pinned: a new key (file, target,
+  // build-contexts, ...) or a changed value, including a second build
+  // argument, is an input the trigger paths above do not see.
+  it("pins the build step's inputs and build arguments", () => {
+    const builds = Object.values(workflow().jobs)
+      .flatMap((job) => job.steps)
+      .filter((step) => step.uses?.startsWith("docker/build-push-action@"));
+    expect(builds).toHaveLength(1);
+    expect(builds[0].with).toEqual({
+      context: ".",
+      push: true,
+      tags: "${{ steps.meta.outputs.tags }}",
+      labels: "${{ steps.meta.outputs.labels }}",
+      "build-args": "RELAY_REVISION=${{ github.sha }}",
+      platforms: "linux/amd64",
+      "cache-from": "type=gha",
+      "cache-to": "type=gha,mode=max",
+    });
+  });
+
+  // One publish job, with exactly its six steps: an added step is a new
+  // input the trigger and the build pins above do not describe. Action
+  // names only, not versions: Renovate moves the version behind `@`.
+  it("has exactly one publish job with its six steps", () => {
+    const jobs = workflow().jobs;
+    expect(Object.keys(jobs)).toEqual(["build-and-push"]);
+    expect(jobs["build-and-push"].steps.map((step) => (step.uses ? step.uses.split("@")[0] : "run"))).toEqual([
+      "actions/checkout",
+      "docker/setup-buildx-action",
+      "docker/login-action",
+      "docker/metadata-action",
+      "docker/build-push-action",
+      "run",
+    ]);
   });
 
   it("does not use paths-ignore next to the paths filter", () => {

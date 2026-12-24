@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-24T10:53:03Z, The UTF-8 check of the installer, the rollback text without a commit and the new changelog lines checked against the three docs: no claim changed, the install.sh reference follows. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, health-check-reality.md.
+
 - 2026-12-24T09:53:00Z, Bounded waiting for marker and history writes checked against the five docs: the two that describe the marker life-cycle now name a removal that has not settled, the others make no claim about it. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, health-check-reality.md.
 
 - 2026-12-23T16:25:30Z, re-stamp of `deploy-failure-surfaces.md` after a CHANGELOG entry on hono 4.13.28; the entries the page relies on are unchanged.
