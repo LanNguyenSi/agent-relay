@@ -180,7 +180,7 @@ export function createDeployMarker(appDir: string, kind: DeployMarkerKind): Depl
       await rm(tmp, { force: true }).catch(() => {});
       console.warn(
         `[relay] could not write the ${kind} marker for ${app}: ${err instanceof Error ? err.message : String(err)}; ` +
-          `the ${kind} continues, but a relay crash during it will not be recorded`,
+          `a relay crash during this ${kind} is not recorded`,
       );
     }
   }

@@ -691,10 +691,11 @@ describe("history write limit", () => {
   }
 
   async function until(predicate: () => boolean | Promise<boolean>): Promise<void> {
-    const deadline = Date.now() + 5000;
+    // Below the test timeout of 5000 ms, so this error is the one reported.
+    const deadline = Date.now() + 3000;
     for (;;) {
       if (await predicate()) return;
-      if (Date.now() >= deadline) throw new Error("condition not met within 5000 ms");
+      if (Date.now() >= deadline) throw new Error("condition not met within 3000 ms");
       await new Promise((r) => setImmediate(r));
     }
   }
@@ -752,7 +753,8 @@ describe("history write limit", () => {
     const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
     const hold = holdRename();
     const renameMock = vi.fn((from: string, to: string) => hold.mock(actual.rename, from, to));
-    vi.doMock("node:fs/promises", () => ({ ...actual, rename: renameMock }));
+    const mkdir = vi.fn(actual.mkdir);
+    vi.doMock("node:fs/promises", () => ({ ...actual, mkdir, rename: renameMock }));
     const timer = fakeWriteTimer();
     vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -765,11 +767,10 @@ describe("history write limit", () => {
       await until(() => timer.count() >= 2);
       timer.fireLatest();
       await expect(second).resolves.toMatchObject({ app: "second" });
-      // The second write is queued behind the stalled first one: no second
-      // rename may start until the first write settles. Give a wrongly
-      // unqueued write enough turns to reach its rename, then check.
-      for (let i = 0; i < 200; i++) await new Promise((r) => setImmediate(r));
-      expect(renameMock).toHaveBeenCalledTimes(1);
+      // The second write is queued behind the stalled first one. mkdir is the
+      // first file call of a write and waits for no other, so a write that
+      // was not queued would have made it by now.
+      expect(mkdir).toHaveBeenCalledTimes(1);
       hold.release();
       await until(async () => {
         try {

@@ -3131,10 +3131,11 @@ describe("marker and history write limit", () => {
   }
 
   async function until(predicate: () => boolean | Promise<boolean>): Promise<void> {
-    const deadline = Date.now() + 5000;
+    // Below the test timeout of 5000 ms, so this error is the one reported.
+    const deadline = Date.now() + 3000;
     for (;;) {
       if (await predicate()) return;
-      if (Date.now() >= deadline) throw new Error("condition not met within 5000 ms");
+      if (Date.now() >= deadline) throw new Error("condition not met within 3000 ms");
       await new Promise((r) => setImmediate(r));
     }
   }
@@ -3162,8 +3163,10 @@ describe("marker and history write limit", () => {
     const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
     const renameGate = gate();
     let renameHeld = false;
+    const rm = vi.fn(actual.rm);
     vi.doMock("node:fs/promises", () => ({
       ...actual,
+      rm,
       rename: vi.fn(async (from: string, to: string) => {
         if (!renameHeld && to.endsWith(".json")) {
           renameHeld = true;
@@ -3189,14 +3192,14 @@ describe("marker and history write limit", () => {
       timer.fireLatest();
       await removing;
       expect(warn).toHaveBeenCalledWith(expect.stringMatching(/could not remove the deploy marker.*next start may record/));
-      // Let any removal already in flight finish before the write lands,
-      // so only a cleanup registered on the write's settlement can remove it.
-      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+      // No removal has started yet: it follows the write's settlement, or the
+      // late write would leave the marker behind.
+      expect(rm).not.toHaveBeenCalled();
       renameGate.release();
-      // The temp file disappears only when the late rename lands.
-      await until(async () => !(await readdir(appsDir)).some((n) => n.endsWith(".tmp")));
-      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
-      expect((await readdir(appsDir)).filter((n) => n.startsWith(".relay-deploy-"))).toEqual([]);
+      // The temp file has the same prefix, so this holds only once the late
+      // rename has landed and the marker is removed again.
+      await until(async () => !(await readdir(appsDir)).some((n) => n.startsWith(".relay-deploy-")));
+      expect(rm).toHaveBeenCalledTimes(1);
     } finally {
       vi.doUnmock("node:fs/promises");
       vi.unstubAllGlobals();
@@ -3341,7 +3344,7 @@ describe("marker and history write limit", () => {
       expect(warn).toHaveBeenCalledWith(expect.stringMatching(/timed out.*crash during it may not be recorded/));
       renameGate.release();
       await until(() =>
-        warn.mock.calls.some(([msg]) => String(msg).includes("EIO: input/output error") && String(msg).includes("will not be recorded")),
+        warn.mock.calls.some(([msg]) => String(msg).includes("EIO: input/output error") && String(msg).includes("a relay crash during this deploy is not recorded")),
       );
       await marker.remove();
     } finally {
