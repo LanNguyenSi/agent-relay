@@ -1,4 +1,9 @@
 // The one place in src/ that starts git and builds its arguments.
+// Enforced by the `no-restricted-syntax` rule in eslint.config.mjs, which
+// exempts this file; the rule sees only a program, an argument-list entry or a
+// command written directly in a `runExec` or `runShell` call as a string or
+// template literal, not variables, aliases of the function, member calls or a
+// direct `execFile`.
 //
 // A directory of an app checkout can be a repository of its own, with its own
 // configuration, as a submodule is, naming programs that git starts when it
