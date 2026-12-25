@@ -121,9 +121,10 @@ describe("POST deploy / rollback — non-object body", () => {
 
   const nonObjectBodies = [
     ["null", "null"],
-    ["number", "42"],
-    ["string", JSON.stringify("main")],
-    ["array", JSON.stringify([])],
+    ["a number", "42"],
+    ["a string", JSON.stringify("main")],
+    ["an empty array", JSON.stringify([])],
+    ["a non-empty array", JSON.stringify(["main"])],
     ["true", "true"],
     ["false", "false"],
   ] as const;
@@ -133,7 +134,7 @@ describe("POST deploy / rollback — non-object body", () => {
     ["streaming", "?stream=true"],
   ] as const) {
     for (const [shape, raw] of nonObjectBodies) {
-      it(`rejects a ${shape} deploy body with 400 (${label})`, async () => {
+      it(`rejects a deploy body of ${shape} with 400 (${label})`, async () => {
         const deploy = vi.spyOn(apps, "deployApp");
         const deployStreaming = vi.spyOn(apps, "deployAppStreaming");
         const rollback = vi.spyOn(apps, "rollbackApp");
@@ -158,7 +159,7 @@ describe("POST deploy / rollback — non-object body", () => {
   }
 
   for (const [shape, raw] of nonObjectBodies) {
-    it(`rejects a ${shape} rollback body with 400`, async () => {
+    it(`rejects a rollback body of ${shape} with 400`, async () => {
       const deploy = vi.spyOn(apps, "deployApp");
       const deployStreaming = vi.spyOn(apps, "deployAppStreaming");
       const rollback = vi.spyOn(apps, "rollbackApp");
@@ -180,19 +181,27 @@ describe("POST deploy / rollback — non-object body", () => {
     });
   }
 
-  it("deploys with no body, as if branch and force were absent", async () => {
-    const ok = { success: true, steps: [], durationMs: 1, commitBefore: "a", commitAfter: "b" };
-    const deploy = vi.spyOn(apps, "deployApp").mockResolvedValue(ok as never);
-    const res = await request("/apps/demo/deploy", { method: "POST" });
-    expect(res.status).toBe(200);
-    expect(deploy).toHaveBeenCalledWith("demo", { branch: undefined, force: undefined });
-  });
+  // A missing body and a body that is not valid JSON both read as an empty object.
+  const emptyObjectBodies = [
+    ["no body", {}],
+    ["a body that is not valid JSON", { headers: { "Content-Type": "application/json" }, body: "{" }],
+  ] as const;
 
-  it("rolls back with no body, as if to_commit were absent", async () => {
-    const ok = { success: true, commitBefore: "a", commitAfter: "b" };
-    const rollback = vi.spyOn(apps, "rollbackApp").mockResolvedValue(ok as never);
-    const res = await request("/apps/demo/rollback", { method: "POST" });
-    expect(res.status).toBe(200);
-    expect(rollback).toHaveBeenCalledWith("demo", undefined);
-  });
+  for (const [label, init] of emptyObjectBodies) {
+    it(`deploys with ${label}, as if branch and force were absent`, async () => {
+      const ok = { success: true, steps: [], durationMs: 1, commitBefore: "a", commitAfter: "b" };
+      const deploy = vi.spyOn(apps, "deployApp").mockResolvedValue(ok as never);
+      const res = await request("/apps/demo/deploy", { method: "POST", ...init });
+      expect(res.status).toBe(200);
+      expect(deploy).toHaveBeenCalledWith("demo", { branch: undefined, force: undefined });
+    });
+
+    it(`rolls back with ${label}, as if to_commit were absent`, async () => {
+      const ok = { success: true, commitBefore: "a", commitAfter: "b" };
+      const rollback = vi.spyOn(apps, "rollbackApp").mockResolvedValue(ok as never);
+      const res = await request("/apps/demo/rollback", { method: "POST", ...init });
+      expect(res.status).toBe(200);
+      expect(rollback).toHaveBeenCalledWith("demo", undefined);
+    });
+  }
 });
