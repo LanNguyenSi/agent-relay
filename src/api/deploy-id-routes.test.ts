@@ -311,8 +311,12 @@ describe("history write failure", () => {
         expect(res.status).toBe(200);
         const text = await res.text();
         expect(text).not.toContain("event: error");
-        // Every block counts except the empty tail and heartbeat comments (": ping").
-        const events = text.split("\n\n").filter((block) => block !== "" && !block.startsWith(":"));
+        // Comment lines (the ": ping" heartbeat) are not part of an event; every
+        // block that holds anything else counts.
+        const events = text
+          .split("\n\n")
+          .map((block) => block.split("\n").filter((line) => !line.startsWith(":")).join("\n"))
+          .filter((block) => block !== "");
         expect(events).toHaveLength(1);
         expect(events[0]!.split("\n")[0]).toBe("event: done");
         const data = JSON.parse(events[0]!.split("\n").find((l) => l.startsWith("data:"))!.slice(6)) as Record<string, unknown>;
