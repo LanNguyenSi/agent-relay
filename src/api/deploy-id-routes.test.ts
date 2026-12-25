@@ -312,8 +312,9 @@ describe("history write failure", () => {
         const text = await res.text();
         expect(text).not.toContain("event: error");
         // Comment lines (the ": ping" heartbeat) are not part of an event; every
-        // block that holds anything else counts.
+        // block that holds anything else counts, whichever line ending frames it.
         const events = text
+          .replace(/\r\n?/g, "\n")
           .split("\n\n")
           .map((block) => block.split("\n").filter((line) => !line.startsWith(":")).join("\n"))
           .filter((block) => block !== "");
