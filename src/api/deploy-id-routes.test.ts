@@ -230,7 +230,14 @@ describe("history write failure", () => {
       new Request("http://test/apps/demo", { headers: { Authorization: authHeader } }),
     );
     const body = (await res.json()) as { app: { recentDeploys: Array<Record<string, unknown>> } };
-    return body.app.recentDeploys[0]!;
+    const entry = body.app.recentDeploys[0]!;
+    // The rows below take id and createdAt from this entry, so pin them
+    // independently: each row is the first record on a fresh APPS_DIR
+    // (beforeEach resets the modules), and createdAt is an ISO timestamp.
+    expect(entry.id).toBe("d-1");
+    expect(entry.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(new Date(entry.createdAt as string).toISOString()).toBe(entry.createdAt);
+    return entry;
   }
 
   async function callMcp(tool: string, args: Record<string, unknown>, success: boolean) {
@@ -279,7 +286,7 @@ describe("history write failure", () => {
         const res = await post("/apps/demo/deploy", {}, deployIdHeader);
         expect(res.status).toBe(200);
         const body = (await res.json()) as Record<string, unknown>;
-        // id and createdAt are not knowable here: they must be the served entry's.
+        // id and createdAt are read from the served entry, which servedEntry checks itself.
         const served = await servedEntry();
         expect(body.deploy).toEqual(served);
         expect(body).toEqual({
@@ -304,12 +311,19 @@ describe("history write failure", () => {
         expect(res.status).toBe(200);
         const text = await res.text();
         expect(text).not.toContain("event: error");
-        const done = text
+        // Comment lines (the ": ping" heartbeat) are not part of an event; every
+        // block that holds anything else counts, whichever line ending frames it.
+        const events = text
+          .replace(/\r\n?/g, "\n")
           .split("\n\n")
-          .find((block) => block.startsWith("event: done"));
-        expect(done).toBeDefined();
-        const data = JSON.parse(done!.split("\n").find((l) => l.startsWith("data:"))!.slice(6)) as Record<string, unknown>;
+          .map((block) => block.split("\n").filter((line) => !line.startsWith(":")).join("\n"))
+          .filter((block) => block !== "");
+        expect(events).toHaveLength(1);
+        expect(events[0]!.split("\n")[0]).toBe("event: done");
+        const data = JSON.parse(events[0]!.split("\n").find((l) => l.startsWith("data:"))!.slice(6)) as Record<string, unknown>;
         expect(data).toEqual({ ...deployOutcome(success), historyWarning });
+        // The served entry carries the outcome and the header's deploy id.
+        expect(await servedEntry()).toMatchObject({ status: success ? "success" : "failed", deployId: "lost-1" });
       } else if (surface === "rollback") {
         vi.spyOn(apps, "rollbackApp").mockResolvedValue({
           success: true,
