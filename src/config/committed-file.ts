@@ -25,8 +25,8 @@ import { boundedEscapedExcerpt, classifyGitFailure, type GitFailure } from "./gi
 //    refused without being read.
 //  - The read itself is bounded too (`maxBufferBytes`), and both calls carry
 //    the shared read-only query timeout.
-//  - git runs under `LC_ALL=C` (through `env`, because runExec passes the
-//    relay's own environment on and has no option for another one), so its
+//  - git runs under `LC_ALL=C` (through `env`, because runExec builds every
+//    child's environment itself and has no option to set a variable), so its
 //    messages are the untranslated ones that git-failure.ts classifies. The
 //    exit status and the kill reason still decide before any message is read.
 //  - A committed symlink is not followed: its object holds the link text, and

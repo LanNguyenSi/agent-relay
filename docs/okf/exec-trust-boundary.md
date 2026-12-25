@@ -3,7 +3,7 @@ type: invariant
 title: Exec trust boundary — runExec vs runShell, plus the config.health residual
 description: docker/git calls go through execFile-backed runExec everywhere; .relay.yml's command/pre_update/post_update go through shell-backed runShell, plus two fixed constant-command pipelines in GET /api/system with no external input. A same-tier residual uses a different mechanism, config.health string-interpolated into a node -e JS snippet run via docker compose exec (engine.ts); docs/security.md documents it as a fourth executable input, and this doc adds where it sits in the code.
 tags: [security, trust-boundary, exec, shell, health-check]
-timestamp: 2026-12-24T09:53:00Z
+timestamp: 2026-12-25T09:03:45Z
 sources:
   - src/deploy/exec.ts
   - src/deploy/engine.ts
@@ -14,10 +14,10 @@ sources:
 
 # Exec trust boundary — runExec vs runShell, plus the config.health residual
 
-`src/deploy/exec.ts` exposes two ways to run a subprocess (`exec.ts:58-144#", command], cwd, opts);"`), and which one a call site uses is the whole ballgame for shell-injection exposure:
+`src/deploy/exec.ts` exposes two ways to run a subprocess (`exec.ts:61-147#", command], cwd, opts);"`), and which one a call site uses is the whole ballgame for shell-injection exposure:
 
-- **`runExec(command, args, cwd, opts?)`** — `execFile` with a discrete argument array (`exec.ts:58-121#"return kill(signal);"`). Each element is passed to the OS as a literal argv entry; there is no shell to break out of. The optional `opts` (`ExecOptions`: `timeoutMs`, `maxBufferBytes`, `killGraceMs`) overrides the exec-level timeout, the per-stream buffer cap and the wait between the SIGTERM of either limit and SIGKILL per call; it carries no bearing on the trust boundary below, since it only tunes how long the call may run and how much output it may buffer, not what gets executed.
-- **`runShell(command, cwd, opts?)`** — `runExec("/bin/sh", ["-c", command], cwd, opts)` (`exec.ts:138-144#", command], cwd, opts);"`): the entire `command` string is handed to `/bin/sh -c`, so anything shell-metacharacter-shaped in it executes. The JSDoc states the trust boundary explicitly and names two allowed sources of `command`: `.relay.yml` fields under operator control (`pre_update`, `post_update`, `command`), and fixed command strings chosen by the code itself with no caller-, request- or config-derived part in them (`GET /api/system`'s two pipelines, below). Never call this for user-supplied or network-derived input.
+- **`runExec(command, args, cwd, opts?)`** — `execFile` with a discrete argument array (`exec.ts:61-124#"return kill(signal);"`). Each element is passed to the OS as a literal argv entry; there is no shell to break out of. The optional `opts` (`ExecOptions`: `timeoutMs`, `maxBufferBytes`, `killGraceMs`) overrides the exec-level timeout, the per-stream buffer cap and the wait between the SIGTERM of either limit and SIGKILL per call; it carries no bearing on the trust boundary below, since it only tunes how long the call may run and how much output it may buffer, not what gets executed.
+- **`runShell(command, cwd, opts?)`** — `runExec("/bin/sh", ["-c", command], cwd, opts)` (`exec.ts:141-147#", command], cwd, opts);"`): the entire `command` string is handed to `/bin/sh -c`, so anything shell-metacharacter-shaped in it executes. The JSDoc states the trust boundary explicitly and names two allowed sources of `command`: `.relay.yml` fields under operator control (`pre_update`, `post_update`, `command`), and fixed command strings chosen by the code itself with no caller-, request- or config-derived part in them (`GET /api/system`'s two pipelines, below). Never call this for user-supplied or network-derived input.
 
 ## Where each is actually used
 

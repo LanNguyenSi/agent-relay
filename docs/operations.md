@@ -236,6 +236,37 @@ For the repository's dev `docker-compose.yml` (no `container_name`), run `docker
 | `RELAY_REVISION` | No | `"unknown"` | Build commit SHA reported as `revision` on `GET /api/health` only: the public liveness probe answers `status` alone, so an anonymous caller does not learn the build. Baked into the published GHCR image at build time (`ARG RELAY_REVISION=""` / `ENV RELAY_REVISION=$RELAY_REVISION` in `Dockerfile`, set from `github.sha` by `.github/workflows/publish.yml`); local or development runs without `RELAY_REVISION` (or with an empty/whitespace value) report `revision: "unknown"` |
 | `RELAY_BUILD_CACHE_KEEP` | No | `168h` | Docker build cache retention window applied after a successful deploy (`docker builder prune -f --filter until=<value>`). Digits followed by `h` or `m` only (e.g. `90m`, `168h`); an empty value counts as unset, an invalid value logs a warning and uses the default. See [Disk and build cache](#disk-and-build-cache) |
 
+### Environment of hooks, git and docker
+
+The variables above configure the relay process. A process the relay starts (hooks, `command`, `git`, `docker`) gets only these names from the relay's environment, matched exactly:
+
+| Group | Names |
+|-------|-------|
+| Process and locale | `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TZ`, `TERM`, `LANG`, `LANGUAGE`, `LC_ALL`, `LC_CTYPE`, `LC_NUMERIC`, `LC_TIME`, `LC_COLLATE`, `LC_MONETARY`, `LC_MESSAGES`, `LC_PAPER`, `LC_NAME`, `LC_ADDRESS`, `LC_TELEPHONE`, `LC_MEASUREMENT`, `LC_IDENTIFICATION`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `SSL_CERT_FILE`, `SSL_CERT_DIR` |
+| Proxy | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY`, `http_proxy`, `https_proxy`, `no_proxy`, `all_proxy` |
+| SSH and git | `SSH_AUTH_SOCK`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_ASKPASS`, `GIT_TERMINAL_PROMPT`, `GIT_ALLOW_PROTOCOL`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL` |
+| Docker | `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`, `DOCKER_TLS`, `DOCKER_TLS_VERIFY`, `DOCKER_API_VERSION`, `DOCKER_BUILDKIT`, `DOCKER_DEFAULT_PLATFORM`, `DOCKER_AUTH_CONFIG` |
+| Build | `BUILDKIT_HOST`, `BUILDKIT_PROGRESS`, `BUILDX_BUILDER`, `BUILDX_CONFIG`, `COMPOSE_PARALLEL_LIMIT`, `COMPOSE_BAKE`, `COMPOSE_PROGRESS`, `COMPOSE_ANSI` |
+
+Every other variable is dropped. That includes, on purpose: `AUTH_TOKEN`, `PORT`, `APPS_DIR` and every other line kept in the relay's `.env`; `RELAY_*` (`RELAY_BUILD_CACHE_KEEP` still applies, the relay reads it itself) and `NODE_*`; `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`, which would redirect every git call; `COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, `COMPOSE_PROFILES` and `COMPOSE_ENV_FILES`, which are per-app settings (a relay-wide value would win over the app's own `.env`). There is no setting that passes further names through.
+
+**Upgrading.** A variable that a hook, a build or a compose file took from the relay's `.env` no longer reaches it. To see which names that file holds beyond the three relay variables (the command prints names, not values, for `KEY=VALUE` lines):
+
+```bash
+grep -vE '^[[:space:]]*(#|$)' "$RELAY_DIR/.env" | sed 's/=.*//' \
+  | grep -vxE '[[:space:]]*(export[[:space:]]+)?(AUTH_TOKEN|APPS_DIR|PORT)[[:space:]]*'
+```
+
+The command reads only the relay's `.env` file. A variable set in the `environment:` block of the relay's compose file, or in the shell of a relay started without a container, reached the children too; `docker exec agent-relay node -e 'console.log(Object.keys(process.env).join(" "))'` lists the names, without values, that the running relay container has.
+
+For each name that is not in the table, copy the line into the `.env` of the app that needs it (`APPS_DIR/<app>/.env`), where `docker compose` reads it for interpolation and builds. Copy, do not move: the relay's own compose project reads the relay's `.env`, so every `COMPOSE_*` line and every name the relay's compose file references has to stay there, and a line that stays does no harm, because children no longer receive it from the relay. A hook does not load the app's `.env` by itself: have it read the value from there, or set the value in the hook command. A copy there does not help for a git client setting such as `GIT_SSL_NO_VERIFY`, because git does not read that file. Put git settings in git config (`GIT_CONFIG_GLOBAL` and the numbered `GIT_CONFIG_*` variables are passed on) and docker client settings in the docker config.
+
+Of the four dropped `COMPOSE_*` names, `COMPOSE_PROJECT_NAME` and `COMPOSE_PROFILES` take effect from an app's `.env`. `COMPOSE_FILE` and `COMPOSE_ENV_FILES` do not: the relay passes the compose file with `-f`, so an app's compose file is chosen with `compose_file` in `.relay.yml`, and `docker compose` takes `COMPOSE_ENV_FILES` only from its environment, so the values of such a file go into the app's `.env`. `COMPOSE_PROJECT_NAME` needs its copy before the first deploy with this version: if the relay's environment sets it, **copy** it into the `.env` of each affected app. When the project name changes, `docker compose up` starts a second project beside the running one, with new, empty named volumes.
+
+An app that relied on the relay's `AUTH_TOKEN`, `PORT` or `APPS_DIR` without a value of its own no longer gets one: `${AUTH_TOKEN}` renders blank with only a `docker compose` warning, and a bare `- AUTH_TOKEN` entry stays unset. The command above leaves out these three names, so before upgrading, search the compose files of your apps for them and set each in that app's `.env`.
+
+On a host where an app compose file referenced `AUTH_TOKEN`, `PORT` or `APPS_DIR`, or where a hook or custom command may have recorded or forwarded its environment, also rotate the relay token (see "Rotating the token" below and [docs/security.md](security.md#environment-of-the-processes-the-relay-starts)).
+
 ## Runtime state and troubleshooting
 
 - **Deploy history**: `.relay-history.json` in `APPS_DIR` (on an installer host, the host `APPS_DIR`), newest 100 entries across all apps. The relay reads the file once and keeps it in memory, so edit it by hand only while the relay is stopped. Each write is atomic: the relay writes a uniquely named temp file next to it and renames that over the file, so a crash or kill mid-write leaves the previous file intact (a leftover temp file is removed best effort). A file that cannot be parsed is treated as empty and overwritten by the next deploy record, so back it up before editing it. A caller waits at most 10 s for a history write to settle; reaching that limit ends the wait, not the write, which still lands whenever it settles unless it then fails (writes stay queued one after another, so a write that settles loses or doubles no record; a write that fails after the limit is logged and leaves its record in memory only until the next history write succeeds). A finished deploy or rollback is reported with its outcome as usual and only logs a warning that the record is not on disk yet; the record is in the history the running relay serves in the meantime. The first read of the file has no such limit.

@@ -292,3 +292,53 @@ describe("runExec: a child that ignores SIGTERM is killed after the grace period
     }
   });
 });
+
+// The two lists docs/operations.md gives operators.
+describe("runExec: the child's environment", () => {
+  const passedOn = [
+    "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "TERM",
+    "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY",
+    "LC_MESSAGES", "LC_PAPER", "LC_NAME", "LC_ADDRESS", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION",
+    "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "SSH_AUTH_SOCK", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_ASKPASS", "GIT_TERMINAL_PROMPT",
+    "GIT_ALLOW_PROTOCOL", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_12", "GIT_CONFIG_VALUE_12",
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+    "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS", "DOCKER_TLS_VERIFY",
+    "DOCKER_API_VERSION", "DOCKER_BUILDKIT", "DOCKER_DEFAULT_PLATFORM", "DOCKER_AUTH_CONFIG",
+    "BUILDKIT_HOST", "BUILDKIT_PROGRESS", "BUILDX_BUILDER", "BUILDX_CONFIG",
+    "COMPOSE_PARALLEL_LIMIT", "COMPOSE_BAKE", "COMPOSE_PROGRESS", "COMPOSE_ANSI",
+  ];
+  const leftOut = [
+    "AUTH_TOKEN", "PORT", "APPS_DIR", "OPERATOR_SETTING", "RELAY_BUILD_CACHE_KEEP", "NODE_OPTIONS",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+    "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PROFILES", "COMPOSE_ENV_FILES",
+    // Near misses of listed names: no prefix, suffix or case-insensitive match.
+    "GIT_TOKEN", "DOCKER_PASSWORD", "LC_OPERATOR", "GIT_CONFIG_KEY_", "GIT_CONFIG_KEY_1_X", "MY_PATH",
+    "USER_PASSWORD", "DOCKER_CONFIG_JSON", "X_GIT_CONFIG_KEY_0", "docker_host",
+  ];
+
+  it("has the listed variables of the relay process and no other", async () => {
+    const saved = { ...process.env };
+    const expected: Record<string, string> = { PATH: saved.PATH! };
+    for (const name of passedOn) expected[name] = `value of ${name}`;
+    for (const name of Object.keys(process.env)) delete process.env[name];
+    try {
+      Object.assign(process.env, expected);
+      for (const name of leftOut) process.env[name] = `value of ${name}`;
+
+      const result = await runExec("env", [], cwd);
+
+      const seen = result.stdout.trimEnd().split("\n").map((line) => {
+        const eq = line.indexOf("=");
+        return [line.slice(0, eq), line.slice(eq + 1)];
+      });
+      expect(Object.fromEntries(seen)).toEqual(expected);
+    } finally {
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.assign(process.env, saved);
+    }
+  });
+});

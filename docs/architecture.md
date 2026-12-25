@@ -105,7 +105,8 @@ The same chain in words:
   checks and `src/deploy/exec.ts` for every command.
 - `src/deploy/exec.ts` is the only place commands leave the process: `git` runs
   against the app's own checkout, `docker compose` against the daemon through
-  the mounted socket.
+  the mounted socket. Each command gets the environment `src/deploy/child-env.ts`
+  builds from an allowlist, not the relay's own.
 - `src/deploy/self-update.ts` is a side path from `POST /api/self-update` that
   updates the relay's own image through the same exec helper.
 - The API surface also calls the exec helper directly for the two fixed host-metric
@@ -136,7 +137,8 @@ The same chain in words:
 | `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the on-disk deploy and rollback marker and its start-up reconcile, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/config/relay.ts`, `src/services/history.ts`, `src/deploy/timeouts.ts`, `src/services/branch-name.ts`, `src/config/git-failure.ts`, `src/config/env.ts` |
 | `src/deploy/preflight.ts` | the 9 pre-flight checks and which phases and `force` levels they gate | `src/deploy/compose-drift.ts`, `src/deploy/exec.ts`, `src/config` |
 | `src/deploy/compose-drift.ts` | the `compose_drift` check: the working-tree compose file against the blob at the checked-out commit, critical, not overridable by `force` | `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/deploy/exec.ts`, `src/config/bounded-file.ts`, `src/deploy/timeouts.ts`, `src/deploy/preflight.ts` (a type only) |
-| `src/deploy/exec.ts` | `runExec` (`execFile` argv) and `runShell` (`/bin/sh -c`), step timeout and output buffer budgets | -- |
+| `src/deploy/exec.ts` | `runExec` (`execFile` argv) and `runShell` (`/bin/sh -c`), step timeout and output buffer budgets | `src/deploy/child-env.ts` |
+| `src/deploy/child-env.ts` | the allowlist of variables a child process gets from the relay's environment | -- |
 | `src/deploy/self-update.ts` | relay image update: validation, pull, state file, detached helper container | `src/deploy/engine.ts` (lock), `src/deploy/exec.ts`, `src/config/env.ts`, `src/config/version.ts` |
 | `src/deploy/timeouts.ts` | the 30 s bound for read-only compose and git queries, and the 10 s limit on waiting for a marker or history write to settle | -- |
 | `src/config/env.ts` | process env parsing (`PORT`, `AUTH_TOKEN`, `APPS_DIR`), fatal on invalid | -- |
