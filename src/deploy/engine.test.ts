@@ -638,6 +638,9 @@ describe("deploy — default flow", () => {
         ([cmd]) => cmd === "make db-generate",
       );
       expect(preUpdateCall?.[2]).toEqual({ timeoutMs: 900_000 });
+
+      const pullCall = mockRunExec.mock.calls.find(([cmd, args]) => cmd === "git" && args.includes("pull"));
+      expect(pullCall?.[3]).toEqual({ timeoutMs: 900_000 });
     });
 
     it("passes {} (no timeout override) at those same call sites when step_timeout_seconds is absent", async () => {
@@ -2919,16 +2922,33 @@ describe("deploy - branch validation of the auto-detected branch", () => {
 
   // The pull step's own two reads of the checkout: which branch it is on before
   // the pull, and where HEAD is after it.
+  // A failed or cut-off read can still have printed a name.
+  const branchRead = {
+    read: "--symbolic-full-name",
+    pulls: 0,
+    commitAfter: HEAD,
+    output: /checked-out branch could not be read/,
+  };
   it.each([
-    { what: "the checked-out branch", read: "--symbolic-full-name", pulls: 0, output: /checked-out branch could not be read/ },
-    { what: "HEAD after the pull", read: "HEAD", pulls: 1, output: /Commit not read: git rev-parse exited with status 128/ },
-  ])("fails the git pull step when $what cannot be read", async ({ read, pulls, output }) => {
+    { what: "the checked-out branch (git fails)", ...branchRead, answer: { stdout: "refs/heads/main\n", stderr: "fatal", exitCode: 128 } },
+    {
+      what: "the checked-out branch (the read is cut off)",
+      ...branchRead,
+      answer: { stdout: "refs/heads/main\n", stderr: "", exitCode: 1, killReason: "timeout" as const },
+    },
+    {
+      what: "HEAD after the pull",
+      read: "HEAD",
+      pulls: 1,
+      commitAfter: "unknown",
+      output: /Commit not read: git rev-parse exited with status 128/,
+      answer: { stdout: "", stderr: "fatal: bad HEAD", exitCode: 128 },
+    },
+  ])("fails the git pull step when $what cannot be read", async ({ read, pulls, commitAfter, output, answer }) => {
     const base = mockRunExec.getMockImplementation()!;
     mockRunExec.mockImplementation(async (command, args, cwd, opts) => {
       const after = read !== "HEAD" || gitPullCalls().length > 0;
-      if (args[0] === "rev-parse" && args.at(-1) === "HEAD" && args.includes(read) && after) {
-        return { stdout: "", stderr: "fatal: bad HEAD", exitCode: 128 };
-      }
+      if (args[0] === "rev-parse" && args.at(-1) === "HEAD" && args.includes(read) && after) return answer;
       return base(command, args, cwd, opts);
     });
 
@@ -2936,8 +2956,11 @@ describe("deploy - branch validation of the auto-detected branch", () => {
     const result = await deploy({ appDir: "/app", config: baseConfig, branch: "main" });
 
     expect(result.success).toBe(false);
+    expect(result.commitAfter).toBe(commitAfter);
     expect(result.steps.at(-1)).toMatchObject({ name: "git pull", status: "failure", output: expect.stringMatching(output) });
     expect(gitPullCalls()).toHaveLength(pulls);
+    const branchReads = mockRunExec.mock.calls.filter(([, args]) => args.includes("--symbolic-full-name"));
+    expect(branchReads.map((call) => call[3])).toEqual([{ timeoutMs: 30_000 }]); // COMPOSE_QUERY_TIMEOUT_MS
   });
 });
 

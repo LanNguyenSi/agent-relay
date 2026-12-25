@@ -91,7 +91,8 @@ export async function lsRemoteBranch(appDir: string, branch: string): Promise<Re
     return { remoteHead: null, checkedAt: null, reason: `git ls-remote failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`, expiresAt };
   }
   for (const line of res.stdout.split("\n")) {
-    const [sha, name] = line.trim().split(/\s+/);
+    // Split at the tab only: a ref name may hold white space outside ASCII.
+    const [sha, name] = line.split("\t");
     if (name === ref) {
       // A deploy hands this value to git, so only a full commit id passes.
       if (sha && SHA.test(sha)) return { remoteHead: sha, checkedAt: new Date().toISOString(), expiresAt };
@@ -131,7 +132,7 @@ export async function getUpstream(appDir: string): Promise<UpstreamInfo> {
     // The deploy engine pulls the checkout's current branch, read the same way
     // (the engine rejects an empty or detached result).
     const b = await runGit("rev-parse", ["--symbolic-full-name", "HEAD"], appDir, local);
-    const branch = b.exitCode === 0 ? headBranch(b.stdout.trim()) : "";
+    const branch = b.exitCode === 0 ? headBranch(b.stdout.replace(/\n$/, "")) : "";
     const d = await runGit("rev-parse", ["HEAD"], appDir, local);
     const deployedRaw = d.exitCode === 0 ? d.stdout.trim() : "";
     const deployedCommit = SHA.test(deployedRaw) ? deployedRaw : null;

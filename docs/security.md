@@ -32,10 +32,11 @@ A deploy moves the branch that is checked out forward to a branch of `origin`; i
 
 The step fails, and neither a post-pull pre-flight nor a build, a `post_update` command or an auto-rollback follows, when:
 
-- the branch is gone from `origin`, or the lookup fails or takes longer than 5 s. Nothing is pulled by name instead.
+- the branch is gone from `origin`, or the lookup fails or takes longer than 5 s (counted from its start; it can wait behind other lookups first). Nothing is pulled by name instead.
 - git cannot fast-forward: the checkout has commits the branch lacks, or a requested `branch` does not descend from the checkout.
 - the branch's commit is behind the checkout, whether the branch was requested or is the checked-out one. The message points to the rollback. A branch at the commit already checked out is a normal deploy.
 - the checked-out branch has `=` in its name, because its `mergeOptions` cannot be emptied then.
+- the branch name or the checkout cannot be read, git refuses the pull for another reason (for example local changes in the way), or HEAD cannot be read afterwards or is not on that commit (for example after a git hook of the checkout committed). The result's `commitAfter` names what is checked out then, or `unknown`.
 
 The `pre_update` commands of the commit that was checked out run before this step, also when it then fails. A `branch` in a deploy request has to name a branch on `origin`: a value starting with `refs/`, or a name `origin` has no branch of, is refused with `400` before any hook. A lookup that fails or times out at that point does not refuse with `400`; the pull step looks the branch up again.
 

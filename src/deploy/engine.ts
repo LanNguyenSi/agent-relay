@@ -363,7 +363,7 @@ export async function deploy(
       // The full name: the abbreviated one reads `heads/<name>` when a tag has the branch's name.
       const branchResult = await runGit("rev-parse", ["--symbolic-full-name", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
       // Text printed by a failed read is no branch name. No "main" fallback: the validated pull step rejects an empty one.
-      branch = branchResult.exitCode === 0 ? headBranch(branchResult.stdout.trim()) : "";
+      branch = branchResult.exitCode === 0 ? headBranch(branchResult.stdout.replace(/\n$/, "")) : "";
       if (branchResult.killReason === "timeout") branchUnread = `Branch not read: git rev-parse timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`;
     }
     const steps: DeployStep[] = [];
@@ -487,7 +487,8 @@ async function defaultFlowDeploy(
   });
   emit(pullStep);
   if (pullStep.status === "failure") {
-    return result(false, commitBefore, commitBefore, steps, start);
+    // HEAD can have moved (a git hook of the checkout): report what is checked out.
+    return result(false, commitBefore, await getCurrentCommit(appDir), steps, start);
   }
 
   // Re-load .relay.yml from the freshly-pulled commit. Anything below
@@ -1119,7 +1120,7 @@ async function fastForwardToBranch(appDir: string, branch: string, options: Exec
   if (target === null) throw new Error(`${reason}; nothing was pulled`);
 
   const head = await runGit("rev-parse", ["--symbolic-full-name", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
-  const checkedOut = head.exitCode === 0 ? headBranch(head.stdout.trim()) : "";
+  const checkedOut = head.exitCode === 0 ? headBranch(head.stdout.replace(/\n$/, "")) : "";
   if (!checkedOut) throw new Error("The checked-out branch could not be read; nothing was pulled");
 
   const pulled = await runFastForwardPull(target, checkedOut, appDir, options);

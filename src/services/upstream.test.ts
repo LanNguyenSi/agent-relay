@@ -121,8 +121,11 @@ describe("getUpstream state decision", () => {
   // ls-remote for it. `--prune` uses only characters the previous regex allowed
   // (letters and dashes), so it pins the leading-alnum rule specifically: the
   // old pattern accepted it, the new one rejects it.
-  it("is unknown (not a valid branch name) when the checkout branch starts with a dash", async () => {
-    const calls = stubGit({ branch: "--prune" });
+  it.each([
+    { what: "starts with a dash", branch: "--prune" },
+    { what: "ends in a non-ASCII space", branch: "main\u00a0" },
+  ])("is unknown (not a valid branch name) when the checkout branch $what", async ({ branch }) => {
+    const calls = stubGit({ branch });
     const u = await getUpstream("/apps/x");
     expect(u).toMatchObject({ state: "unknown", branch: null });
     expect(u.reason).toMatch(/not a valid branch name/);
