@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-25T08:37:24Z, The env API stores values literally (double quotes with escapes for `$`, quotes, backslashes and line breaks) and refuses NUL, unpaired surrogates and a file over 1 MiB; `CHANGELOG.md` gained the entry with its upgrade note. `deploy-failure-surfaces.md` read against the change: it makes no claim about the env file, and its citation of the PR #45 bullet in `CHANGELOG.md` holds. Re-stamped: deploy-failure-surfaces.md.
+
 - 2026-12-24T10:53:03Z, The UTF-8 check of the installer, the rollback text without a commit and the new changelog lines checked against the three docs: no claim changed, the install.sh reference follows. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, health-check-reality.md.
 
 - 2026-12-24T09:53:00Z, Bounded waiting for marker and history writes checked against the five docs: the two that describe the marker life-cycle now name a removal that has not settled, the others make no claim about it. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, health-check-reality.md.
