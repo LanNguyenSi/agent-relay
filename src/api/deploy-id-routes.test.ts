@@ -211,14 +211,26 @@ describe("history write failure", () => {
   }
 
   function deployOutcome(success: boolean) {
-    return { success, commitBefore: "aaa", commitAfter: success ? "bbb" : "aaa", durationMs: 5, steps: [] };
+    return {
+      success,
+      commitBefore: "aaa",
+      commitAfter: success ? "bbb" : "aaa",
+      durationMs: 5,
+      steps: [{ name: "build", status: success ? "success" : "failure", output: "build output", durationMs: 3 }],
+    };
   }
 
-  function expectWarning(warning: unknown) {
-    expect(typeof warning).toBe("string");
-    expect(warning as string).toContain("demo");
-    expect(warning as string).toContain("EISDIR");
-    expect(warning as string).not.toContain(tmpDir);
+  const historyWarning = "history entry for demo was not saved (EISDIR)";
+  const deployIdHeader = { "X-Deploy-Id": "lost-1" };
+
+  // The entry the relay still serves after the write was rejected.
+  async function servedEntry() {
+    vi.spyOn(apps, "getAppDetail").mockResolvedValue({ name: "demo" } as never);
+    const res = await api.fetch(
+      new Request("http://test/apps/demo", { headers: { Authorization: authHeader } }),
+    );
+    const body = (await res.json()) as { app: { recentDeploys: Array<Record<string, unknown>> } };
+    return body.app.recentDeploys[0]!;
   }
 
   async function callMcp(tool: string, args: Record<string, unknown>, success: boolean) {
@@ -264,28 +276,31 @@ describe("history write failure", () => {
     try {
       if (surface === "plain deploy") {
         vi.spyOn(apps, "deployApp").mockResolvedValue(deployOutcome(success) as never);
-        const res = await post("/apps/demo/deploy", {});
+        const res = await post("/apps/demo/deploy", {}, deployIdHeader);
         expect(res.status).toBe(200);
         const body = (await res.json()) as Record<string, unknown>;
+        // id and createdAt are not knowable here: they must be the served entry's.
+        const served = await servedEntry();
+        expect(body.deploy).toEqual(served);
         expect(body).toEqual({
           deploy: {
-            id: expect.any(String),
+            id: served.id,
             app: "demo",
             status: success ? "success" : "failed",
             commitBefore: "aaa",
             commitAfter: success ? "bbb" : "aaa",
             durationMs: 5,
             triggeredBy: "api",
-            createdAt: expect.any(String),
+            createdAt: served.createdAt,
+            deployId: "lost-1",
           },
           result: deployOutcome(success),
-          historyWarning: expect.any(String),
+          historyWarning,
         });
-        expectWarning(body.historyWarning);
       } else if (surface === "stream deploy") {
         vi.spyOn(apps, "deployAppStreaming").mockResolvedValue(deployOutcome(success) as never);
         vi.spyOn(apps, "safeAppDir").mockResolvedValue(tmpDir);
-        const res = await post("/apps/demo/deploy?stream=true", {});
+        const res = await post("/apps/demo/deploy?stream=true", {}, deployIdHeader);
         expect(res.status).toBe(200);
         const text = await res.text();
         expect(text).not.toContain("event: error");
@@ -294,39 +309,40 @@ describe("history write failure", () => {
           .find((block) => block.startsWith("event: done"));
         expect(done).toBeDefined();
         const data = JSON.parse(done!.split("\n").find((l) => l.startsWith("data:"))!.slice(6)) as Record<string, unknown>;
-        expect(data).toEqual({ ...deployOutcome(success), historyWarning: expect.any(String) });
-        expectWarning(data.historyWarning);
+        expect(data).toEqual({ ...deployOutcome(success), historyWarning });
       } else if (surface === "rollback") {
         vi.spyOn(apps, "rollbackApp").mockResolvedValue({
           success: true,
           commitBefore: "bbb",
           commitAfter: "aaa",
         } as never);
-        const res = await post("/apps/demo/rollback", {});
+        const res = await post("/apps/demo/rollback", {}, deployIdHeader);
         expect(res.status).toBe(200);
         const body = (await res.json()) as Record<string, unknown>;
+        const served = await servedEntry();
+        expect(body.deploy).toEqual(served);
         expect(body).toEqual({
           deploy: {
-            id: expect.any(String),
+            id: served.id,
             app: "demo",
             status: "success",
             commitBefore: "bbb",
             commitAfter: "aaa",
+            // 0 is the one default-valued leaf: a rollback outcome carries no duration.
             durationMs: 0,
             triggeredBy: "api",
-            createdAt: expect.any(String),
+            createdAt: served.createdAt,
+            deployId: "lost-1",
           },
           success: true,
           commitBefore: "bbb",
           commitAfter: "aaa",
-          historyWarning: expect.any(String),
+          historyWarning,
         });
-        expectWarning(body.historyWarning);
       } else if (surface === "relay_deploy") {
         const { raw, parsed } = await callMcp(surface, { app: "demo" }, success);
         expect(raw.isError).toBeUndefined();
-        expect(parsed).toEqual({ ...deployOutcome(success), historyWarning: expect.any(String) });
-        expectWarning(parsed.historyWarning);
+        expect(parsed).toEqual({ ...deployOutcome(success), historyWarning });
       } else {
         const { raw, parsed } = await callMcp(surface, { app: "demo" }, success);
         expect(raw.isError).toBeUndefined();
@@ -335,9 +351,8 @@ describe("history write failure", () => {
           commitBefore: "bbb",
           commitAfter: "aaa",
           message: "Rolled back to aaa",
-          historyWarning: expect.any(String),
+          historyWarning,
         });
-        expectWarning(parsed.historyWarning);
       }
     } finally {
       warn.mockRestore();
