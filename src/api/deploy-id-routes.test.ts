@@ -286,7 +286,7 @@ describe("history write failure", () => {
         const res = await post("/apps/demo/deploy", {}, deployIdHeader);
         expect(res.status).toBe(200);
         const body = (await res.json()) as Record<string, unknown>;
-        // id and createdAt are not knowable here: they must be the served entry's.
+        // id and createdAt are read from the served entry, which servedEntry checks itself.
         const served = await servedEntry();
         expect(body.deploy).toEqual(served);
         expect(body).toEqual({
@@ -311,14 +311,14 @@ describe("history write failure", () => {
         expect(res.status).toBe(200);
         const text = await res.text();
         expect(text).not.toContain("event: error");
-        // Heartbeat comment lines (": ping") are not events.
-        const events = text.split("\n\n").filter((block) => block.startsWith("event:"));
+        // Every block counts except the empty tail and heartbeat comments (": ping").
+        const events = text.split("\n\n").filter((block) => block !== "" && !block.startsWith(":"));
         expect(events).toHaveLength(1);
         expect(events[0]!.split("\n")[0]).toBe("event: done");
         const data = JSON.parse(events[0]!.split("\n").find((l) => l.startsWith("data:"))!.slice(6)) as Record<string, unknown>;
         expect(data).toEqual({ ...deployOutcome(success), historyWarning });
-        // The stream recorded the header's deploy id in the served entry.
-        expect((await servedEntry()).deployId).toBe("lost-1");
+        // The served entry carries the outcome and the header's deploy id.
+        expect(await servedEntry()).toMatchObject({ status: success ? "success" : "failed", deployId: "lost-1" });
       } else if (surface === "rollback") {
         vi.spyOn(apps, "rollbackApp").mockResolvedValue({
           success: true,
