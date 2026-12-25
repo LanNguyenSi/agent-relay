@@ -5,9 +5,11 @@
  * returns in `recentDeploys`, not just what the route passes along.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 
 vi.mock("../config/relay.js", async () => {
   const actual = await vi.importActual<typeof import("../config/relay.js")>("../config/relay.js");
@@ -196,5 +198,116 @@ describe("rollback with a deploy id", () => {
     const res = await post("/apps/demo/rollback", { deployId: "a" }, { "X-Deploy-Id": "b" });
     expect(res.status).toBe(400);
     expect(rollback).not.toHaveBeenCalled();
+  });
+});
+
+// A directory named like the history file makes the rename in the atomic
+// write fail with EISDIR on every attempt, without mocks or privileges.
+// The operation itself still ran to an outcome, so the answer must keep
+// that outcome and only add a historyWarning naming the app and EISDIR.
+describe("history write failure", () => {
+  function blockHistoryWrites() {
+    return mkdir(join(tmpDir, ".relay-history.json"));
+  }
+
+  function deployOutcome(success: boolean) {
+    return { success, commitBefore: "aaa", commitAfter: success ? "bbb" : "aaa", durationMs: 5, steps: [] };
+  }
+
+  function expectWarning(warning: unknown) {
+    expect(typeof warning).toBe("string");
+    expect(warning as string).toContain("demo");
+    expect(warning as string).toContain("EISDIR");
+    expect(warning as string).not.toContain(tmpDir);
+  }
+
+  async function callMcp(tool: string, args: Record<string, unknown>, success: boolean) {
+    vi.resetModules();
+    const { createMcpServer } = await import("../mcp/server.js");
+    const freshApps = await import("../services/apps.js");
+    if (tool === "relay_deploy") {
+      vi.spyOn(freshApps, "deployApp").mockResolvedValue(deployOutcome(success) as never);
+    } else {
+      vi.spyOn(freshApps, "rollbackApp").mockResolvedValue({
+        success: true,
+        commitBefore: "bbb",
+        commitAfter: "aaa",
+      } as never);
+    }
+    const server = createMcpServer();
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.0" });
+    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    try {
+      const raw = (await client.callTool({ name: tool, arguments: args })) as {
+        content?: Array<{ text: string }>;
+        isError?: boolean;
+      };
+      return { raw, parsed: JSON.parse(raw.content![0]!.text) as Record<string, unknown> };
+    } finally {
+      await client.close();
+    }
+  }
+
+  it.each([
+    ["plain deploy", "success", true],
+    ["plain deploy", "failed", false],
+    ["stream deploy", "success", true],
+    ["stream deploy", "failed", false],
+    ["rollback", "success", true],
+    ["relay_deploy", "success", true],
+    ["relay_deploy", "failed", false],
+    ["relay_rollback", "success", true],
+  ] as const)("answers %s (%s) with its outcome and a historyWarning when the history write fails", async (surface, _label, success) => {
+    await blockHistoryWrites();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      if (surface === "plain deploy") {
+        vi.spyOn(apps, "deployApp").mockResolvedValue(deployOutcome(success) as never);
+        const res = await post("/apps/demo/deploy", {});
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { deploy: Record<string, unknown>; result: { success: boolean }; historyWarning?: string };
+        expect(body.result.success).toBe(success);
+        expect(body.deploy.status).toBe(success ? "success" : "failed");
+        expect("historyWarning" in body.deploy).toBe(false);
+        expectWarning(body.historyWarning);
+      } else if (surface === "stream deploy") {
+        vi.spyOn(apps, "deployAppStreaming").mockResolvedValue(deployOutcome(success) as never);
+        vi.spyOn(apps, "safeAppDir").mockResolvedValue(tmpDir);
+        const res = await post("/apps/demo/deploy?stream=true", {});
+        expect(res.status).toBe(200);
+        const text = await res.text();
+        expect(text).not.toContain("event: error");
+        const done = text
+          .split("\n\n")
+          .find((block) => block.startsWith("event: done"));
+        expect(done).toBeDefined();
+        const data = JSON.parse(done!.split("\n").find((l) => l.startsWith("data:"))!.slice(6)) as {
+          success: boolean;
+          historyWarning?: string;
+        };
+        expect(data.success).toBe(success);
+        expectWarning(data.historyWarning);
+      } else if (surface === "rollback") {
+        vi.spyOn(apps, "rollbackApp").mockResolvedValue({
+          success: true,
+          commitBefore: "bbb",
+          commitAfter: "aaa",
+        } as never);
+        const res = await post("/apps/demo/rollback", {});
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { deploy: unknown; success: boolean; historyWarning?: string };
+        expect(body.success).toBe(true);
+        expect(body.deploy).toBeDefined();
+        expectWarning(body.historyWarning);
+      } else {
+        const { raw, parsed } = await callMcp(surface, { app: "demo" }, success);
+        expect(raw.isError).toBeUndefined();
+        expect(parsed.success).toBe(success);
+        expectWarning(parsed.historyWarning);
+      }
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

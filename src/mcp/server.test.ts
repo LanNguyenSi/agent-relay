@@ -129,7 +129,7 @@ describe("relay_deploy", () => {
   it("returns ok result and calls recordDeploy on success", async () => {
     const successResult = { success: true, commitBefore: "aaa", commitAfter: "bbb", durationMs: 10, steps: [] };
     mockDeployApp.mockResolvedValue(successResult as never);
-    const fakeRecord = { id: "d-1" };
+    const fakeRecord = { record: { id: "d-1" } };
     mockRecordDeploy.mockResolvedValue(fakeRecord as never);
 
     const raw = await callTool("relay_deploy", { app: "myapp", branch: "main" });
@@ -138,6 +138,21 @@ describe("relay_deploy", () => {
     expect(result).toEqual(successResult);
     expect(mockRecordDeploy).toHaveBeenCalledOnce();
     expect(mockRecordDeploy).toHaveBeenCalledWith("myapp", successResult, "mcp");
+    expect(raw.isError).toBeUndefined();
+  });
+
+  it("adds historyWarning to the ok result when the history write is lost, keeping success", async () => {
+    const successResult = { success: true, commitBefore: "aaa", commitAfter: "bbb", durationMs: 10, steps: [] };
+    mockDeployApp.mockResolvedValue(successResult as never);
+    mockRecordDeploy.mockResolvedValue({
+      record: { id: "d-1" },
+      historyWarning: "history entry for myapp was not saved (ENOSPC)",
+    } as never);
+
+    const raw = await callTool("relay_deploy", { app: "myapp" });
+    const result = parseResult(raw) as typeof successResult & { historyWarning: string };
+
+    expect(result).toEqual({ ...successResult, historyWarning: "history entry for myapp was not saved (ENOSPC)" });
     expect(raw.isError).toBeUndefined();
   });
 
@@ -266,7 +281,7 @@ describe("relay_rollback", () => {
   it("returns ok and calls recordDeploy on success", async () => {
     const rollbackResult = { success: true, commitBefore: "aaa", commitAfter: "bbb" };
     mockRollbackApp.mockResolvedValue(rollbackResult as never);
-    mockRecordDeploy.mockResolvedValue({ id: "d-1" } as never);
+    mockRecordDeploy.mockResolvedValue({ record: { id: "d-1" } } as never);
 
     const raw = await callTool("relay_rollback", { app: "myapp", to_commit: "HEAD~1" });
     const result = parseResult(raw) as typeof rollbackResult & { message: string };
@@ -277,10 +292,29 @@ describe("relay_rollback", () => {
     expect(raw.isError).toBeUndefined();
   });
 
+  it("adds historyWarning to the ok result when the history write is lost, keeping success", async () => {
+    const rollbackResult = { success: true, commitBefore: "aaa", commitAfter: "bbb" };
+    mockRollbackApp.mockResolvedValue(rollbackResult as never);
+    mockRecordDeploy.mockResolvedValue({
+      record: { id: "d-1" },
+      historyWarning: "history entry for myapp was not saved (ENOSPC)",
+    } as never);
+
+    const raw = await callTool("relay_rollback", { app: "myapp" });
+    const result = parseResult(raw) as typeof rollbackResult & { message: string; historyWarning: string };
+
+    expect(result).toEqual({
+      ...rollbackResult,
+      message: "Rolled back to bbb",
+      historyWarning: "history entry for myapp was not saved (ENOSPC)",
+    });
+    expect(raw.isError).toBeUndefined();
+  });
+
   it("says the new commit could not be read when commitAfter is empty, still a success with the same fields", async () => {
     const rollbackResult = { success: true, commitBefore: "aaa", commitAfter: "" };
     mockRollbackApp.mockResolvedValue(rollbackResult as never);
-    mockRecordDeploy.mockResolvedValue({ id: "d-1" } as never);
+    mockRecordDeploy.mockResolvedValue({ record: { id: "d-1" } } as never);
 
     const raw = await callTool("relay_rollback", { app: "myapp" });
     const result = parseResult(raw) as typeof rollbackResult & { message: string };
@@ -329,7 +363,7 @@ describe("relay_rollback", () => {
 
   it("COMMIT_REF schema: accepts valid hex SHA (4-40 chars)", async () => {
     mockRollbackApp.mockResolvedValue({ success: true, commitBefore: "aaa", commitAfter: "bbb" } as never);
-    mockRecordDeploy.mockResolvedValue({ id: "d-1" } as never);
+    mockRecordDeploy.mockResolvedValue({ record: { id: "d-1" } } as never);
 
     await callTool("relay_rollback", { app: "x", to_commit: "abcd1234" });
     expect(mockRollbackApp).toHaveBeenCalledWith("x", "abcd1234");
@@ -346,7 +380,7 @@ describe("relay_rollback", () => {
 
   it("COMMIT_REF schema: accepts HEAD~N pattern", async () => {
     mockRollbackApp.mockResolvedValue({ success: true, commitBefore: "aaa", commitAfter: "bbb" } as never);
-    mockRecordDeploy.mockResolvedValue({ id: "d-1" } as never);
+    mockRecordDeploy.mockResolvedValue({ record: { id: "d-1" } } as never);
 
     for (const ref of ["HEAD~1", "HEAD~10", "HEAD~100"]) {
       await callTool("relay_rollback", { app: "x", to_commit: ref });

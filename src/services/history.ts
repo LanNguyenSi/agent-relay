@@ -180,7 +180,7 @@ type AppendFields = Pick<
   "app" | "status" | "commitBefore" | "commitAfter" | "durationMs" | "triggeredBy" | "kind" | "markerId"
 >;
 
-async function append(fields: AppendFields, deployId?: string): Promise<DeployRecord> {
+async function prepareAppend(fields: AppendFields, deployId?: string): Promise<DeployRecord> {
   const list = await load();
 
   if (fields.markerId !== undefined) {
@@ -189,11 +189,7 @@ async function append(fields: AppendFields, deployId?: string): Promise<DeployRe
       // At most one entry per marker id. The entry may have been loaded from
       // disk at a later start (the previous process recorded it and died before
       // deleting the marker) or left in the in-memory list by an earlier append
-      // whose write then failed. Either way, do not add a second; but still
-      // save, so an entry that is only in memory becomes durable before the
-      // caller deletes the marker it stands for (a marker is deleted only once
-      // its entry is on disk).
-      await awaitSave(fields.app, fields.status === "interrupted");
+      // whose write then failed. Either way, do not add a second.
       return existing;
     }
   }
@@ -207,17 +203,26 @@ async function append(fields: AppendFields, deployId?: string): Promise<DeployRe
 
   list.unshift(record);
   if (list.length > MAX_RECORDS) list.length = MAX_RECORDS;
+  return record;
+}
 
+async function append(fields: AppendFields, deployId?: string): Promise<DeployRecord> {
+  const record = await prepareAppend(fields, deployId);
   await awaitSave(fields.app, fields.status === "interrupted");
   return record;
+}
+
+export interface RecordDeployResult {
+  record: DeployRecord;
+  historyWarning?: string;
 }
 
 export async function recordDeploy(
   app: string,
   result: DeployOutcome, triggeredBy: string,
   deployId?: string,
-): Promise<DeployRecord> {
-  return append(
+): Promise<RecordDeployResult> {
+  const record = await prepareAppend(
     {
       app,
       status: result.success ? "success" : "failed",
@@ -228,6 +233,26 @@ export async function recordDeploy(
     },
     deployId,
   );
+  try {
+    await awaitSave(app, false);
+    return { record };
+  } catch (err) {
+    // The operation already ran to its outcome, so a failed history write
+    // must not change that outcome: report the lost entry to the caller
+    // instead of rejecting. The record stays in the in-memory list and is
+    // written by the next successful write. recordInterrupted keeps
+    // rejecting via append, because the start-up reconcile deletes a marker
+    // only when the entry is on disk. The 10 s limit never reaches here:
+    // awaitSave resolves on it for a finished operation.
+    const code = (err as { code?: unknown } | null)?.code;
+    const historyWarning =
+      `history entry for ${app} was not saved (${typeof code === "string" ? code : "unknown error"})`;
+    console.warn(
+      `[relay] history write for ${app} failed: ${err instanceof Error ? err.message : String(err)}; ` +
+        `the record is in memory only until the next history write succeeds`,
+    );
+    return { record, historyWarning };
+  }
 }
 
 /**

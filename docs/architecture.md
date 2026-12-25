@@ -194,7 +194,9 @@ the host apps directory). There is no database and no queue.
   settle; a finished operation is reported with its outcome anyway and the
   record is served from memory until the write lands (a write that then
   fails is logged and leaves the record in memory only until the next
-  history write succeeds), while a start-up
+  history write succeeds; a write that fails outright likewise keeps the
+  outcome and adds a `historyWarning` naming the app and the error code to
+  the answer, without storing the warning), while a start-up
   `interrupted` record counts as not recorded at the limit, so its marker
   is kept for the next start.
 - `.relay-self-update.json`: the current or last relay image-update attempt and

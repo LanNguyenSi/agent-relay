@@ -253,8 +253,8 @@ api.post("/apps/:name/deploy", async (c) => {
             if ("blocked" in result && result.blocked) {
               send("blocked", result.preflight);
             } else {
-              await recordDeploy(name, result, "api", ...deployIdArg);
-              send("done", result);
+              const { historyWarning } = await recordDeploy(name, result, "api", ...deployIdArg);
+              send("done", historyWarning ? { ...result, historyWarning } : result);
             }
           } catch (err) {
             send("error", { message: err instanceof Error ? err.message : String(err) });
@@ -296,8 +296,8 @@ api.post("/apps/:name/deploy", async (c) => {
       // on `body.result.blocked` instead of two divergent top-level shapes.
       return c.json({ result });
     }
-    const record = await recordDeploy(name, result, "api", ...deployIdArg);
-    return c.json({ deploy: record, result });
+    const { record, historyWarning } = await recordDeploy(name, result, "api", ...deployIdArg);
+    return c.json(historyWarning ? { deploy: record, result, historyWarning } : { deploy: record, result });
   } catch (err) {
     if (err instanceof RelayConfigError) return c.json({ error: err.message }, 404);
     if (err instanceof apps.UnknownBranchError) return c.json({ error: err.message }, 400);
@@ -324,8 +324,8 @@ api.post("/apps/:name/rollback", async (c) => {
       // {error, 400} shape a build/up/git failure below still throws into.
       return c.json({ result });
     }
-    const record = await recordDeploy(name, result, "api", ...deployIdArg);
-    return c.json({ deploy: record, ...result });
+    const { record, historyWarning } = await recordDeploy(name, result, "api", ...deployIdArg);
+    return c.json(historyWarning ? { deploy: record, ...result, historyWarning } : { deploy: record, ...result });
   } catch (err) {
     // `phase` is additive (absent when untagged) and serialised BEFORE `error`.
     const phase = apps.rollbackPhaseOf(err);

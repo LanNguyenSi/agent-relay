@@ -68,7 +68,7 @@ describe("stream deploy heartbeat", () => {
     resetOperationLockForTests();
     setSseHeartbeatIntervalForTests(INTERVAL_MS);
     mockLoadRelayConfig.mockResolvedValue({ compose_file: "docker-compose.yml" } as never);
-    mockRecordDeploy.mockResolvedValue({ id: "d-1" } as never);
+    mockRecordDeploy.mockResolvedValue({ record: { id: "d-1" } } as never);
   });
 
   afterEach(() => {

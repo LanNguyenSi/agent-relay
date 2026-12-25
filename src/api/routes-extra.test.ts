@@ -117,7 +117,7 @@ describe("POST /api/apps/:name/deploy?stream=true — SSE streaming", () => {
       onStep?.({ name: "compose build", status: "success", output: "", durationMs: 20 } as never);
       return successResult;
     });
-    mockRecordDeploy.mockResolvedValue({ id: "d-1" } as never);
+    mockRecordDeploy.mockResolvedValue({ record: { id: "d-1" } } as never);
 
     const res = await request("/apps/demo/deploy?stream=true", {
       method: "POST",
@@ -228,7 +228,7 @@ describe("POST /api/apps/:name/deploy?stream=true — SSE streaming", () => {
       durationMs: 0,
       steps: [],
     } as never);
-    mockRecordDeploy.mockResolvedValue({ id: "d-1" } as never);
+    mockRecordDeploy.mockResolvedValue({ record: { id: "d-1" } } as never);
 
     const res = await request("/apps/demo/deploy?stream=true", {
       method: "POST",
@@ -402,7 +402,7 @@ describe("POST /api/apps/:name/rollback — error mapping", () => {
   it("calls recordDeploy and returns 200 on success", async () => {
     const rollbackResult = { success: true, commitBefore: "old", commitAfter: "new" };
     mockRollbackApp.mockResolvedValue(rollbackResult as never);
-    mockRecordDeploy.mockResolvedValue({ id: "d-5" } as never);
+    mockRecordDeploy.mockResolvedValue({ record: { id: "d-5" } } as never);
 
     const res = await request("/apps/myapp/rollback", {
       method: "POST",

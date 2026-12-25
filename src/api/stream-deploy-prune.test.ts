@@ -115,7 +115,7 @@ describe("POST /apps/:name/deploy - build cache prune step", () => {
     mockRunShell.mockResolvedValue({ stdout: "ok", stderr: "", exitCode: 0 });
     mockLoadRelayConfig.mockResolvedValue(cfg);
     mockRunPreflightChecks.mockResolvedValue({ passed: true, checks: [] } as never);
-    mockRecordDeploy.mockResolvedValue({ id: "d1" } as never);
+    mockRecordDeploy.mockResolvedValue({ record: { id: "d1" } } as never);
   });
 
   afterEach(async () => {
