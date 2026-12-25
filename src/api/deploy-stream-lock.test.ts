@@ -111,7 +111,7 @@ describe("stream deploy operation lock (check-then-act race)", () => {
     resetOperationLockForTests();
     testReleases = [];
     mockLoadRelayConfig.mockResolvedValue({ compose_file: "docker-compose.yml" } as never);
-    mockRecordDeploy.mockResolvedValue({ id: "d-1" } as never);
+    mockRecordDeploy.mockResolvedValue({ record: { id: "d-1" } } as never);
   });
 
   afterEach(() => {
@@ -206,20 +206,23 @@ describe("stream deploy operation lock (check-then-act race)", () => {
     expect(isOperationLocked()).toBe(false);
   });
 
-  it("releases the lock when recordDeploy rejects inside the stream, so a self-update can start right after", async () => {
+  it("releases the lock when the history write is lost inside the stream, sending done with a historyWarning", async () => {
     vi.spyOn(apps, "deployAppStreaming").mockResolvedValue(OK_RESULT as never);
-    mockRecordDeploy.mockRejectedValueOnce(new Error("history disk full"));
+    mockRecordDeploy.mockResolvedValueOnce({
+      record: { id: "d-1" },
+      historyWarning: "history entry for demo was not saved (ENOSPC)",
+    } as never);
 
     const res = await streamDeploy();
     expect(res.status).toBe(200);
     const text = await res.text();
-    expect(text).toContain("event: error");
-    expect(text).toContain("history disk full");
-    expect(text).not.toContain("event: done");
+    expect(text).toContain("event: done");
+    expect(text).toContain("historyWarning");
+    expect(text).not.toContain("event: error");
     expect(mockRecordDeploy).toHaveBeenCalledTimes(1);
 
-    // The failure surfaced as an SSE `error` event through the same finally:
-    // no leaked lock, and an exclusive acquire succeeds immediately.
+    // The stream ended through the same finally: no leaked lock, and an
+    // exclusive acquire succeeds immediately.
     expect(isOperationLocked()).toBe(false);
     testReleases.push(acquireOperationLock("self-update", RELAY_IMAGE));
     expect(isOperationLocked()).toBe(true);

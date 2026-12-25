@@ -52,7 +52,7 @@ describe("recordDeploy — corrupt JSON file", () => {
     await writeFile(join(tmpDir, ".relay-history.json"), "not json!!!");
 
     const { recordDeploy, getHistory } = await freshHistory();
-    const record = await recordDeploy("myapp", { success: false, commitBefore: "a", commitAfter: "a", durationMs: 0 }, "test");
+    const { record } = await recordDeploy("myapp", { success: false, commitBefore: "a", commitAfter: "a", durationMs: 0 }, "test");
 
     expect(record.id).toBe("d-1");
     const list = await getHistory();
@@ -72,7 +72,7 @@ describe("id-counter recovery", () => {
     await writeFile(join(tmpDir, ".relay-history.json"), JSON.stringify(existing));
 
     const { recordDeploy } = await freshHistory();
-    const record = await recordDeploy("myapp", { success: true, commitBefore: "b", commitAfter: "c", durationMs: 5 }, "test");
+    const { record } = await recordDeploy("myapp", { success: true, commitBefore: "b", commitAfter: "c", durationMs: 5 }, "test");
 
     // Counter should resume after 42, so next id is d-43.
     expect(record.id).toBe("d-43");
@@ -86,7 +86,7 @@ describe("id-counter recovery", () => {
 
     const { recordDeploy } = await freshHistory();
     // counter should be 0 (no valid numeric id found), so next id is d-1
-    const record = await recordDeploy("myapp", { success: true, commitBefore: "b", commitAfter: "c", durationMs: 5 }, "test");
+    const { record } = await recordDeploy("myapp", { success: true, commitBefore: "b", commitAfter: "c", durationMs: 5 }, "test");
     expect(record.id).toBe("d-1");
   });
 });
@@ -143,7 +143,7 @@ describe("MAX_RECORDS=100 cap", () => {
     await writeFile(join(tmpDir, ".relay-history.json"), JSON.stringify(existing));
 
     const { recordDeploy, getHistory } = await freshHistory();
-    const newRecord = await recordDeploy("myapp", { success: true, commitBefore: "b", commitAfter: "newest", durationMs: 1 }, "ci");
+    const { record: newRecord } = await recordDeploy("myapp", { success: true, commitBefore: "b", commitAfter: "newest", durationMs: 1 }, "ci");
 
     const list = await getHistory();
     expect(list).toHaveLength(100);
@@ -196,7 +196,9 @@ describe("recordDeploy return value", () => {
   it("returns a record with all required fields", async () => {
     const { recordDeploy } = await freshHistory();
     const result = { success: true, commitBefore: "aaa", commitAfter: "bbb", durationMs: 42 };
-    const record = await recordDeploy("myapp", result, "api");
+    const outcome = await recordDeploy("myapp", result, "api");
+    const { record } = outcome;
+    expect("historyWarning" in outcome).toBe(false);
 
     expect(record).toMatchObject({
       id: expect.stringMatching(/^d-\d+$/),
@@ -212,7 +214,7 @@ describe("recordDeploy return value", () => {
 
   it("sets status=failed when result.success is falsy", async () => {
     const { recordDeploy } = await freshHistory();
-    const record = await recordDeploy("myapp", { success: false, commitBefore: "a", commitAfter: "a", durationMs: 0 }, "mcp");
+    const { record } = await recordDeploy("myapp", { success: false, commitBefore: "a", commitAfter: "a", durationMs: 0 }, "mcp");
     expect(record.status).toBe("failed");
   });
 });
@@ -222,14 +224,14 @@ describe("recordDeploy return value", () => {
 describe("recordDeploy — deployId", () => {
   it("persists and returns the id via getHistory", async () => {
     const { recordDeploy, getHistory } = await freshHistory();
-    const rec = await recordDeploy("myapp", { success: true }, "api", "panel-1");
+    const { record: rec } = await recordDeploy("myapp", { success: true }, "api", "panel-1");
     expect(rec.deployId).toBe("panel-1");
     expect((await getHistory("myapp"))[0]!.deployId).toBe("panel-1");
   });
 
   it("omits the field entirely when no id is given", async () => {
     const { recordDeploy } = await freshHistory();
-    const rec = await recordDeploy("myapp", { success: true }, "api");
+    const { record: rec } = await recordDeploy("myapp", { success: true }, "api");
     expect("deployId" in rec).toBe(false);
   });
 
@@ -286,7 +288,7 @@ describe("save: atomic write", () => {
   // The failure that matters is the one between the temp write and the rename,
   // so the rename is the call injected to fail (a real EACCES would need root
   // or an immutable file, neither of which a test can portably create).
-  it("leaves the previous file intact and no temp file behind when the rename fails", async () => {
+  it("leaves the previous file intact and no temp file behind when the rename fails, reporting the lost entry as a warning", async () => {
     const historyFile = join(tmpDir, ".relay-history.json");
     const existing = [
       { id: "d-1", app: "a", status: "success", commitBefore: "x", commitAfter: "y", durationMs: 1, triggeredBy: "ci", createdAt: "2026-01-01T00:00:00.000Z" },
@@ -300,19 +302,69 @@ describe("save: atomic write", () => {
         throw Object.assign(new Error("EACCES: permission denied, rename"), { code: "EACCES" });
       }),
     }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const { recordDeploy } = await freshHistory();
-      await expect(
-        recordDeploy("myapp", { success: true, commitBefore: "b", commitAfter: "c", durationMs: 1 }, "ci"),
-      ).rejects.toThrow("EACCES: permission denied, rename");
+      const { recordDeploy, getHistory } = await freshHistory();
+      const outcome = await recordDeploy("myapp", { success: true, commitBefore: "b", commitAfter: "c", durationMs: 1 }, "ci");
+      expect(outcome.record).toMatchObject({ app: "myapp", status: "success" });
+      expect(outcome.historyWarning).toContain("myapp");
+      expect(outcome.historyWarning).toContain("EACCES");
+      expect(outcome.historyWarning).not.toContain(tmpDir);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("EACCES: permission denied, rename"));
+      // The record stays in the in-memory list even though the write failed.
+      expect(await getHistory("myapp")).toHaveLength(1);
     } finally {
       vi.doUnmock("node:fs/promises");
+      warn.mockRestore();
     }
 
     // The old content survives verbatim, which is the whole point.
     expect(JSON.parse(await readFile(historyFile, "utf-8"))).toEqual(existing);
     // The half-written temp file is removed best effort.
     expect((await readdir(tmpDir)).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("reports an error without a code as unknown error, without leaking a path, when the rename fails", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.doMock("node:fs/promises", () => ({
+      ...actual,
+      rename: vi.fn(async () => {
+        throw new Error(`rename failed for ${join(tmpDir, ".relay-history.json.1.tmp")}`);
+      }),
+    }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { recordDeploy } = await freshHistory();
+      const outcome = await recordDeploy("myapp", { success: true, commitBefore: "b", commitAfter: "c", durationMs: 1 }, "ci");
+      expect(outcome.historyWarning).toContain("myapp");
+      expect(outcome.historyWarning).toContain("unknown error");
+      expect(outcome.historyWarning).not.toContain(tmpDir);
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      warn.mockRestore();
+    }
+  });
+
+  it("keeps the warning out of the stored record when a later write succeeds", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const rename = vi
+      .fn(actual.rename)
+      .mockRejectedValueOnce(Object.assign(new Error("EACCES: permission denied, rename"), { code: "EACCES" }));
+    vi.doMock("node:fs/promises", () => ({ ...actual, rename }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { recordDeploy } = await freshHistory();
+      const first = await recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "ci");
+      expect(first.historyWarning).toContain("EACCES");
+      const second = await recordDeploy("myapp", { success: false, commitBefore: "b", commitAfter: "b", durationMs: 1 }, "ci");
+      expect("historyWarning" in second).toBe(false);
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      warn.mockRestore();
+    }
+    const disk = await readFile(join(tmpDir, ".relay-history.json"), "utf-8");
+    expect(disk).not.toContain("historyWarning");
+    expect(JSON.parse(disk)).toHaveLength(2);
   });
 
   it("leaves no temp file behind after a successful save", async () => {
@@ -454,7 +506,7 @@ describe("recordInterrupted", () => {
 
     const { recordInterrupted, recordDeploy, getHistory } = await freshHistory();
     const interrupted = await recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile");
-    const deployed = await recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "ci");
+    const { record: deployed } = await recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "ci");
 
     expect(interrupted.id).toBe("d-101");
     expect(deployed.id).toBe("d-102");
@@ -500,7 +552,7 @@ describe("recordInterrupted — kind and markerId", () => {
   // record carries neither kind nor markerId, only interrupted entries do.
   it("recordDeploy entries carry no kind and no markerId", async () => {
     const { recordDeploy, getHistory } = await freshHistory();
-    const record = await recordDeploy(
+    const { record } = await recordDeploy(
       "myapp",
       { success: true, commitBefore: "a", commitAfter: "b", durationMs: 5 },
       "api",
@@ -729,8 +781,10 @@ describe("history write limit", () => {
       const pending = recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
       await hold.renameReached;
       timer.fireLatest();
-      const record = await pending;
+      const outcome = await pending;
+      const { record } = outcome;
       expect(record.status).toBe("success");
+      expect("historyWarning" in outcome).toBe(false);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("not on disk yet"));
       // The running relay serves it from memory even before the write lands.
       expect(await getHistory("myapp")).toHaveLength(1);
@@ -762,11 +816,11 @@ describe("history write limit", () => {
       const first = recordDeploy("first", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
       await hold.renameReached;
       timer.fireLatest();
-      await expect(first).resolves.toMatchObject({ app: "first" });
+      await expect(first).resolves.toMatchObject({ record: { app: "first" } });
       const second = recordDeploy("second", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
       await until(() => timer.count() >= 2);
       timer.fireLatest();
-      await expect(second).resolves.toMatchObject({ app: "second" });
+      await expect(second).resolves.toMatchObject({ record: { app: "second" } });
       // The second write is queued behind the stalled first one. mkdir is the
       // first file call of a write and waits for no other, so a write that
       // was not queued would have made it by now.
@@ -814,7 +868,7 @@ describe("history write limit", () => {
       const pending = recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 }, "api");
       await renameReached;
       timer.fireLatest();
-      await expect(pending).resolves.toMatchObject({ app: "myapp" });
+      await expect(pending).resolves.toMatchObject({ record: { app: "myapp" } });
       release();
       await until(() =>
         warn.mock.calls.some(([msg]) => String(msg).includes("failed after the limit") && String(msg).includes("EIO: input/output error") && String(msg).includes("in memory only")),

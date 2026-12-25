@@ -38,8 +38,8 @@ export function createMcpServer(): McpServer {
         if ("blocked" in result && result.blocked) {
           return ok(result);
         }
-        await recordDeploy(app, result, "mcp");
-        return ok(result);
+        const { historyWarning } = await recordDeploy(app, result, "mcp");
+        return ok(historyWarning ? { ...result, historyWarning } : result);
       } catch (e) {
         return err(e instanceof Error ? e.message : String(e));
       }
@@ -83,8 +83,12 @@ export function createMcpServer(): McpServer {
           // build/up/git failure below still throws into.
           return ok(result);
         }
-        await recordDeploy(app, result, "mcp");
-        return ok({ ...result, message: result.commitAfter ? `Rolled back to ${result.commitAfter}` : "Rolled back, but the new commit could not be read" });
+        const { historyWarning } = await recordDeploy(app, result, "mcp");
+        return ok({
+          ...result,
+          message: result.commitAfter ? `Rolled back to ${result.commitAfter}` : "Rolled back, but the new commit could not be read",
+          ...(historyWarning ? { historyWarning } : {}),
+        });
       } catch (e) {
         return err(e instanceof Error ? e.message : String(e));
       }

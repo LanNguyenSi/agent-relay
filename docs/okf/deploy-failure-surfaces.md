@@ -3,7 +3,7 @@ type: invariant
 title: Deploy failure propagation across three surfaces — blocked vs failed vs success
 description: SSE has a dedicated `blocked` event, non-streaming HTTP wraps a blocked result under `{ result }` (PR #45), and MCP returns a plain ok(result) — all three agree that a BLOCKED deploy never calls recordDeploy and so never enters deploy history. `rollbackApp` (PR #73) now returns the same `blocked` shape as a deploy, gated on preflight after `git reset --hard`, and both rollback callers follow the identical wrap/skip-recordDeploy pattern. PR #58 resolves app config before opening the SSE stream so an unknown app is a real 404, not a mid-stream error event.
 tags: [deploy, sse, mcp, api, history, blocked, rollback]
-timestamp: 2026-12-25T09:23:54Z
+timestamp: 2026-12-25T09:30:27Z
 sources:
   - src/api/routes.ts
   - src/mcp/server.ts
@@ -44,3 +44,7 @@ Before PR #58 ("resolve config before opening SSE deploy stream so RelayConfigEr
 ## Optional deploy id on recorded entries
 
 The deploy and rollback routes accept an optional caller-supplied `deployId` (`X-Deploy-Id` header or body field), resolved by `resolveDeployId` before the stream opens or any deploy starts (`src/api/routes.ts`), so an invalid or mismatched id is a plain JSON `400` on the deploy (plain and stream) and rollback HTTP routes and never reaches `recordDeploy`. It is stored only on entries `recordDeploy` writes, so it does not change the blocked-never-recorded invariant above: a blocked deploy still has no entry and therefore no `deployId`. The MCP tools take no id.
+
+## A history write that fails adds `historyWarning` and leaves the outcome as it is
+
+When the history file cannot be written after a deploy or a rollback has finished, `recordDeploy` does not reject: it returns the record together with a `historyWarning` string that names the app and the error code (`src/services/history.ts:256#"return { record, historyWarning };"`). All five call sites pass it on: the plain deploy answer and the rollback answer add a top-level `historyWarning`, and the SSE `done` data and both MCP results carry it next to the outcome fields. `success` and the status code stay those of the operation. The record stays in memory and reaches the file with the next successful write. `recordInterrupted` still rejects, because the start-up reconcile removes a marker only when its entry is on disk.

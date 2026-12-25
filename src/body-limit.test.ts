@@ -104,7 +104,7 @@ function post(
 beforeEach(() => {
   vi.clearAllMocks();
   mockDeployApp.mockResolvedValue({ success: true, commitBefore: "a", commitAfter: "b", durationMs: 0, steps: [] } as never);
-  mockRecordDeploy.mockResolvedValue({ id: "d-1" } as never);
+  mockRecordDeploy.mockResolvedValue({ record: { id: "d-1" } } as never);
 });
 
 describe("bodyLimit on /api", () => {
