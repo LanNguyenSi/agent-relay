@@ -609,17 +609,22 @@ describe("rollbackApp — preflight gate", () => {
     expect(rollbackPhaseOf(err)).toBe("after_reset");
   });
 
-  it("tags a target whose lookup fails as phase before_reset and never runs the reset", async () => {
+  // A git failure says nothing about the commit either: for a hex value, no
+  // match is an empty answer and not an error.
+  it.each([
+    { subcommand: "rev-parse" },
+    { subcommand: "cat-file" },
+  ])("reports a failed $subcommand target lookup as not looked up, before_reset, with no reset", async ({ subcommand }) => {
     mockRunExec.mockImplementation(async (cmd, args) => {
-      if (cmd === "git" && args[1] === "--disambiguate=abc1234") {
-        return { stdout: "", stderr: "bad revision", exitCode: 128 };
+      if (cmd === "git" && args[0] === subcommand && args[1] !== "HEAD") {
+        return { stdout: "", stderr: "bad object", exitCode: 128 };
       }
       return gitAnswer(args);
     });
 
     const err = await rollbackApp("myapp", "abc1234").catch((e: unknown) => e);
 
-    expect((err as Error).message).toContain("Rollback failed: unknown commit 'abc1234'");
+    expect((err as Error).message).toBe(`Rollback failed: commit 'abc1234' not looked up: git ${subcommand} failed: bad object`);
     expect(rollbackPhaseOf(err)).toBe("before_reset");
     expect(mockRunExec.mock.calls.find(([cmd, args]) => cmd === "git" && args[0] === "reset")).toBeUndefined();
   });
@@ -698,21 +703,18 @@ describe("rollbackApp — preflight gate", () => {
     );
   }
 
-  it("caps the target lookup stderr in the unknown-commit message", async () => {
+  it.each([
+    { message: "unknown-commit", target: "HEAD~1", query: "--verify", prefix: "Rollback failed: unknown commit 'HEAD~1': " },
+    { message: "failed-lookup", target: "abc1234", query: "--disambiguate=abc1234", prefix: "Rollback failed: commit 'abc1234' not looked up: git rev-parse failed: " },
+  ])("caps the target lookup stderr in the $message message", async ({ target, query, prefix }) => {
     mockRunExec.mockImplementation(async (cmd, args) => {
-      if (cmd === "git" && args[1] === "--disambiguate=abc1234") {
-        return { stdout: "", stderr: LONG_STDERR, exitCode: 128 };
-      }
+      if (cmd === "git" && args[1] === query) return { stdout: "", stderr: LONG_STDERR, exitCode: 128 };
       return gitAnswer(args);
     });
 
-    const err = await rollbackApp("myapp", "abc1234").catch((e: unknown) => e);
+    const err = await rollbackApp("myapp", target).catch((e: unknown) => e);
 
-    expectCappedMessage(
-      (err as Error).message,
-      `Rollback failed: unknown commit 'abc1234': `,
-      LONG_STDERR,
-    );
+    expectCappedMessage((err as Error).message, prefix, LONG_STDERR);
   });
 
   it("caps the git reset --hard stderr in the rollback failure message", async () => {
@@ -1019,14 +1021,14 @@ describe("rollbackApp — on-disk marker", () => {
     after?: () => void;
   }
 
-  // The unknown-commit row also lists the marker files from inside the mocked
+  // The failed-lookup row also lists the marker files from inside the mocked
   // target lookup call: a marker written before the lookup and
   // removed again on the abort would be invisible to a check that only looks
   // after rollbackApp has returned.
-  const unknownCommitRow = (): NoMarkerRow => {
+  const failedLookupRow = (): NoMarkerRow => {
     const seenAtVerify: string[][] = [];
     return {
-      why: "an unknown commit (the target lookup fails)",
+      why: "a failed target lookup",
       setup: () =>
         mockRunExec.mockImplementation(async (cmd, args) => {
           if (cmd === "git" && args[1] === "--disambiguate=abc1234") {
@@ -1047,7 +1049,7 @@ describe("rollbackApp — on-disk marker", () => {
       setup: () => {},
       run: () => rollbackApp("myapp", "main"),
     },
-    unknownCommitRow(),
+    failedLookupRow(),
   ];
 
   it.each(noMarkerRows)("writes no marker when the rollback fails before the reset because of $why", async ({ setup, run, after }) => {

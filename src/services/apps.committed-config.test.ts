@@ -764,6 +764,8 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     /** The commit HEAD lands on, or the refusal; HEAD then stays where it was. */
     lands?: keyof Commits;
     refused?: RegExp;
+    /** The refusal comes before git is asked anything. */
+    noGit?: boolean;
   }
 
   const targetRows: TargetRow[] = [
@@ -795,6 +797,33 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     },
     { name: "an upper-case id", request: ({ first }) => first.slice(0, 12).toUpperCase(), lands: "first" },
     { name: "HEAD~1", request: () => "HEAD~1", lands: "first" },
+    {
+      name: "HEAD~1 while HEAD moves on right after its lookup",
+      request: () => {
+        hooks.afterGit = async (args, cwd) => {
+          if (args[1] === "--verify" && args[2] === "HEAD~1^{commit}") {
+            hooks.afterGit = undefined;
+            git(cwd, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "moved on");
+          }
+        };
+        return "HEAD~1";
+      },
+      lands: "first",
+    },
+    { name: "no value", request: () => undefined, lands: "first" },
+    { name: "null", request: () => null, lands: "first" },
+    { name: "the empty string", request: () => "", lands: "first" },
+    { name: "HEAD~N beyond the history", request: () => "HEAD~5", refused: /unknown commit/ },
+    {
+      name: "a prefix git fails to look up",
+      request: async ({ first }) => {
+        // An unreadable object whose id starts like the commit's.
+        const dir = join(appDir, ".git", "objects", first.slice(0, 2));
+        await writeFile(join(dir, first.slice(2, 4).padEnd(38, first[4] === "0" ? "1" : "0")), "not an object");
+        return first.slice(0, 4);
+      },
+      refused: /not looked up: git cat-file failed: /,
+    },
     {
       name: "a prefix a commit shares with a blob",
       request: async ({ first }) => {
@@ -837,11 +866,13 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     },
     { name: "the full id of a tree", request: ({ first }) => git(appDir, "rev-parse", `${first}^{tree}`), refused: /unknown commit/ },
     { name: "the full id of a blob", request: ({ first }) => git(appDir, "rev-parse", `${first}:.relay.yml`), refused: /unknown commit/ },
-    { name: "a number", request: () => 12345678, refused: /Invalid commit reference/ },
-    { name: "an array", request: ({ first }) => [first], refused: /Invalid commit reference/ },
+    { name: "a number", request: () => 12345678, refused: /Invalid commit reference/, noGit: true },
+    { name: "an array", request: ({ first }) => [first], refused: /Invalid commit reference/, noGit: true },
+    { name: "false", request: () => false, refused: /Invalid commit reference/, noGit: true },
+    { name: "zero", request: () => 0, refused: /Invalid commit reference/, noGit: true },
   ];
 
-  it.each(targetRows)("rollback to_commit: $name", async ({ request: requestFor, lands, refused }) => {
+  it.each(targetRows)("rollback to_commit: $name", async ({ request: requestFor, lands, refused, noGit }) => {
     const first = await createApp({ ".relay.yml": relayYml({}) });
     const second = await publish({ "app.txt": "v2\n" }, "second");
     git(appDir, "pull", "-q", "origin", "main");
@@ -852,6 +883,13 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     const body = (await res.json()) as { error?: string; phase?: string; commitAfter?: string };
 
     const head = git(appDir, "rev-parse", "HEAD");
+    // What the reset was given: the full id, or no reset at all.
+    const resets = mockRunExec.mock.calls.flatMap(([command, args]) => {
+      const gitArgs = gitArgv(command, args);
+      return gitArgs?.[0] === "reset" ? [gitArgs.at(-1)] : [];
+    });
+    expect(resets).toEqual(lands ? [commits[lands]] : []);
+    if (noGit) expect(gitSubcommands()).toEqual([]);
     if (lands) {
       expect({ status: res.status, commitAfter: body.commitAfter, head }).toEqual({
         status: 200,

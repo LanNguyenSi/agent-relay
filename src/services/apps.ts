@@ -445,7 +445,8 @@ async function readHeadCommit(dir: string): Promise<string> {
 /** One read-only git query of the rollback target lookup; its stdout. */
 async function queryTarget(target: string, subcommand: "cat-file" | "rev-parse", args: string[], dir: string): Promise<string> {
   const read = await runGit(subcommand, args, dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
-  // A lookup cut off at a limit says nothing about whether the commit exists.
+  // A lookup cut off at a limit, or one git failed on, says nothing about
+  // whether the commit exists.
   if (read.killReason) {
     const limit = read.killReason === "timeout"
       ? `timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`
@@ -453,7 +454,12 @@ async function queryTarget(target: string, subcommand: "cat-file" | "rev-parse",
     throw new Error(`Rollback failed: commit '${target}' not looked up: git ${subcommand} ${limit}`);
   }
   if (read.exitCode !== 0) {
-    throw new Error(`Rollback failed: unknown commit '${target}': ` + capStepOutput(read.stderr));
+    // `--verify` exits non-zero for a revision that names no commit. The other
+    // queries only do so when git itself fails: no match is an empty answer.
+    const failure = args[0] === "--verify"
+      ? `unknown commit '${target}': `
+      : `commit '${target}' not looked up: git ${subcommand} failed: `;
+    throw new Error(`Rollback failed: ${failure}` + capStepOutput(read.stderr));
   }
   return read.stdout.trim();
 }
@@ -494,7 +500,9 @@ async function rollbackAppInner(
   markReset: () => void,
 ): Promise<RollbackResult | RollbackBlockedResult> {
   const dir = await safeAppDir(name);
-  const target = toCommit ? validateCommitRef(toCommit) : "HEAD~1";
+  // Only a missing, null or empty value takes the default: any other falsy
+  // value from a request body is refused like every malformed one.
+  const target = (toCommit ?? "") === "" ? "HEAD~1" : validateCommitRef(toCommit!);
 
   const commitBefore = await readHeadCommit(dir);
 
