@@ -24,7 +24,7 @@ export function validateBranch(branch: string): string {
 
 /** The only form in which a branch name is handed to git. Throws on an invalid name. */
 export function branchRef(branch: string): string {
-  return `refs/heads/${validateBranch(branch)}`;
+  return `${HEADS}${validateBranch(branch)}`;
 }
 
 /**

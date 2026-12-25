@@ -286,6 +286,8 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     { what: "a full ref", config: hookApp, app: "myapp", branch: "refs/heads/main", status: 400, error: /^Invalid branch name: .*not a full ref/ },
     { what: "a name the remote does not have", config: hookApp, app: "myapp", branch: "nope", status: 400, error: /^No branch 'nope' on remote origin$/ },
     { what: "the name of a tag", config: hookApp, app: "myapp", branch: "v1", status: 400, error: /^No branch 'v1' on remote origin$/ },
+    // `ls-remote` also lists refs that only end in the one asked for.
+    { what: "missing, with a tag named refs/heads/nope", config: hookApp, app: "myapp", branch: "nope", status: 400, error: /^No branch 'nope' on remote origin$/, tags: ["refs/heads/nope"] },
     { what: "a name git cannot use for a ref", config: hookApp, app: "myapp", branch: "a..b", status: 400, error: /^No branch 'a\.\.b' on remote origin$/ },
     { what: "a missing name, in command mode", config: commandApp, app: "myapp", branch: "nope", status: 400, error: /^No branch 'nope' on remote origin$/ },
     { what: "a missing name, for an unknown app", config: hookApp, app: "ghost", branch: "nope", status: 404, error: /ghost/ },
@@ -295,11 +297,13 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
 
   it.each(
     [false, true].flatMap((stream) => branchCases.map((c) => ({ ...c, stream, mode: stream ? "stream" : "plain" }))),
-  )("$mode deploy, branch is $what: answers $status", async ({ config, app, branch, status, error, stream }) => {
+  )("$mode deploy, branch is $what: answers $status", async ({ config, app, branch, status, error, stream, tags = [] }) => {
     const first = await createApp(config);
     if (!(".relay.yml" in config)) await writeFile(join(appDir, ".relay.yml"), PLANTED);
-    git(seed, "tag", "v1");
-    git(seed, "push", "-q", "origin", "refs/tags/v1");
+    for (const tag of ["v1", ...tags]) {
+      git(seed, "tag", tag);
+      git(seed, "push", "-q", "origin", `refs/tags/${tag}`);
+    }
     mockRunExec.mockClear();
 
     const res = await postDeploy({ branch }, stream, app);

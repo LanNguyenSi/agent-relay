@@ -20,7 +20,7 @@ const A = "a".repeat(40);
 const B = "b".repeat(40);
 const defaults = { ...upstreamTuning };
 
-type Git = { branch?: string; head?: string; remote?: { stdout?: string; stderr?: string; exitCode?: number; killReason?: "timeout" }; delayMs?: number };
+type Git = { branch?: string; branchExit?: number; head?: string; remote?: { stdout?: string; stderr?: string; exitCode?: number; killReason?: "timeout" }; delayMs?: number };
 
 function stubGit(g: Git = {}) {
   const calls: string[][] = [];
@@ -30,7 +30,8 @@ function stubGit(g: Git = {}) {
     if (args[0] === "rev-parse" && args[1] === "--symbolic-full-name") {
       const branch = g.branch ?? "main";
       // git prints the full ref, or `HEAD` on a detached checkout.
-      return ok((branch === "HEAD" || branch === "" ? branch : `refs/heads/${branch}`) + "\n");
+      const printed = ok((branch === "HEAD" || branch === "" ? branch : `refs/heads/${branch}`) + "\n");
+      return { ...printed, exitCode: g.branchExit ?? 0 };
     }
     if (args[0] === "rev-parse" && args[1] === "--short") return ok("abc1234\n");
     if (args[0] === "rev-parse") return ok((g.head ?? A) + "\n");
@@ -129,8 +130,12 @@ describe("getUpstream state decision", () => {
   });
 
   // No "main" fallback: the engine refuses the same checkout.
-  it("is unknown, with no branch, when git prints no branch name", async () => {
-    const calls = stubGit({ branch: "" });
+  it.each([
+    { read: "prints no branch name", git: { branch: "" } },
+    // What an unborn checkout answers: `HEAD` on stdout, but no success.
+    { read: "exits 128 and prints HEAD", git: { branch: "HEAD", branchExit: 128 } },
+  ])("is unknown, with no branch, when git $read", async ({ git }) => {
+    const calls = stubGit(git);
     const u = await getUpstream("/apps/x");
     expect(u).toMatchObject({ state: "unknown", branch: null, reason: "could not determine the checkout branch" });
     expect(calls.filter((c) => c[1] === "ls-remote")).toHaveLength(0);
