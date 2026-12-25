@@ -54,6 +54,9 @@ const baseConfig: RelayConfig = {
   rollback: true,
 };
 
+// The mocked checkout is at the commit origin has for its branch.
+const HEAD = "abc123".padEnd(40, "0");
+
 describe("health-check retry delay default", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -86,7 +89,10 @@ describe("health-check retry delay default", () => {
     let probes = 0;
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
+      }
+      if (command === "git" && args[0] === "ls-remote") {
+        return { stdout: `${HEAD}\t${args.at(-1)}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("--status")) {
         return { stdout: "app\n", stderr: "", exitCode: 0 };
@@ -129,7 +135,10 @@ describe("health interval from .relay.yml", () => {
     let probes = 0;
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
+      }
+      if (command === "git" && args[0] === "ls-remote") {
+        return { stdout: `${HEAD}\t${args.at(-1)}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("--status")) {
         return { stdout: "app\n", stderr: "", exitCode: 0 };

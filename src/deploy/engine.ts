@@ -1,9 +1,10 @@
 import { loadHeadRelayConfig, RelayConfigError, type RelayConfig } from "../config/relay.js";
 import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } from "./preflight.js";
 import { runExec, runShell, type ExecOptions, type ExecResult } from "./exec.js";
-import { runGit } from "./git.js";
+import { runFastForwardPull, runGit } from "./git.js";
 import { APPS_DIR_WRITE_TIMEOUT_MS, COMPOSE_QUERY_TIMEOUT_MS, waitUpTo } from "./timeouts.js";
-import { branchRef, headBranch } from "../services/branch-name.js";
+import { headBranch } from "../services/branch-name.js";
+import { lsRemoteBranch } from "../services/upstream.js";
 import { boundedEscapedExcerpt } from "../config/git-failure.js";
 import { recordInterrupted } from "../services/history.js";
 import { env } from "../config/env.js";
@@ -362,7 +363,7 @@ export async function deploy(
       // The full name: the abbreviated one reads `heads/<name>` when a tag has the branch's name.
       const branchResult = await runGit("rev-parse", ["--symbolic-full-name", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
       // Text printed by a failed read is no branch name. No "main" fallback: the validated pull step rejects an empty one.
-      branch = branchResult.exitCode === 0 ? headBranch(branchResult.stdout.trim()) : "";
+      branch = branchResult.exitCode === 0 ? headBranch(branchResult.stdout.replace(/\n$/, "")) : "";
       if (branchResult.killReason === "timeout") branchUnread = `Branch not read: git rev-parse timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`;
     }
     const steps: DeployStep[] = [];
@@ -480,14 +481,14 @@ async function defaultFlowDeploy(
     }
   }
 
-  // Git pull of the branch's full ref (built with the argv: an invalid name fails this step, no pull runs)
   const pullStep = await runStep("git pull", async () => {
     if (branchUnread) throw new Error(branchUnread);
-    return runGit("pull", ["origin", branchRef(branch)], appDir, stepExecOptions(prePullConfig));
+    return fastForwardToBranch(appDir, branch, stepExecOptions(prePullConfig));
   });
   emit(pullStep);
   if (pullStep.status === "failure") {
-    return result(false, commitBefore, commitBefore, steps, start);
+    // HEAD can have moved (a git hook of the checkout): report what is checked out.
+    return result(false, commitBefore, await getCurrentCommit(appDir), steps, start);
   }
 
   // Re-load .relay.yml from the freshly-pulled commit. Anything below
@@ -1105,6 +1106,40 @@ async function runStep(name: string, fn: () => Promise<ExecResult>, timeoutNote?
       durationMs: Date.now() - start,
     };
   }
+}
+
+/**
+ * The pull step: moves the checkout forward to the commit `origin` has for
+ * `refs/heads/<branch>` now, looked up here. It fails, and takes nothing else,
+ * when the name is invalid, the lookup gives no commit, git cannot
+ * fast-forward, or HEAD is not on that commit afterwards (a commit behind the
+ * checkout).
+ */
+async function fastForwardToBranch(appDir: string, branch: string, options: ExecOptions): Promise<ExecResult> {
+  const { remoteHead: target, reason } = await lsRemoteBranch(appDir, branch);
+  if (target === null) throw new Error(`${reason}; nothing was pulled`);
+
+  const head = await runGit("rev-parse", ["--symbolic-full-name", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  const checkedOut = head.exitCode === 0 ? headBranch(head.stdout.replace(/\n$/, "")) : "";
+  if (!checkedOut) throw new Error("The checked-out branch could not be read; nothing was pulled");
+
+  const pulled = await runFastForwardPull(target, checkedOut, appDir, options);
+  if (pulled.exitCode !== 0) {
+    const note =
+      `[relay] a deploy only fast-forwards the checkout, here to ${target} of branch '${branch}'. ` +
+      "If the checkout has commits the branch does not have, use the rollback.";
+    return { ...pulled, stderr: `${pulled.stderr}\n${note}` };
+  }
+
+  const after = await readCommit(appDir);
+  if (after.unread) throw new Error(after.unread);
+  if (after.commit !== target) {
+    throw new Error(
+      `Branch '${branch}' on origin is at ${target}, but the checkout is at ${after.commit}: ` +
+        "a deploy only moves forward. To go back to an earlier commit, use the rollback.",
+    );
+  }
+  return pulled;
 }
 
 /**

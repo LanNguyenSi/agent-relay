@@ -17,11 +17,16 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-/** The git argv of a call, with the `env LC_ALL=C git` prefix cut off; undefined when the call is not git. */
+/**
+ * The git argv of a call from its subcommand on, with the `env LC_ALL=C git`
+ * prefix and `-c` overrides cut off; undefined when the call is not git.
+ */
 const gitArgv = vi.hoisted(() => (command: string, args: string[]): string[] | undefined => {
-  if (command === "git") return args;
   if (command === "env" && args[0] === "LC_ALL=C" && args[1] === "git") return args.slice(2);
-  return undefined;
+  if (command !== "git") return undefined;
+  let start = 0;
+  while (args[start] === "-c") start += 2;
+  return args.slice(start);
 });
 
 const hooks = vi.hoisted(() => ({
@@ -162,6 +167,11 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
       ["GIT_TERMINAL_PROMPT", "0"],
       // Local remotes only: nothing here may reach the network.
       ["GIT_ALLOW_PROTOCOL", "file"],
+      // With an identity git could complete a merge or a rebase, if asked to.
+      ["GIT_AUTHOR_NAME", "relay-test"],
+      ["GIT_AUTHOR_EMAIL", "relay-test@example.invalid"],
+      ["GIT_COMMITTER_NAME", "relay-test"],
+      ["GIT_COMMITTER_EMAIL", "relay-test@example.invalid"],
     ] as const) {
       savedEnv[key] = process.env[key];
       process.env[key] = value;
@@ -323,21 +333,37 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     expect(git(appDir, "rev-parse", "HEAD")).toBe(first);
   });
 
-  // Only a definite "not there" refuses; everything else is left to the pull.
+  // Only a definite "not there" refuses with a 400; everything else is left to
+  // the pull step, which takes nothing without a commit from its own lookup.
   const unrefused = [
-    { what: "origin is unreachable", body: { branch: "main" }, gone: "origin", success: false },
-    { what: "the branch lookup times out", body: { branch: "main" }, gone: "none", success: true },
-    // Only a branch the request names is looked up.
-    { what: "no branch is given and origin lost the checked-out one", body: {}, gone: "branch", success: false },
+    { what: "origin is unreachable", body: { branch: "main" }, gone: "origin", says: /git ls-remote failed/ },
+    { what: "the branch lookup times out", body: { branch: "main" }, gone: "none", says: /timed out/ },
+    { what: "the lookup of the checked-out branch times out", body: {}, gone: "none", says: /timed out/ },
+    // Without a requested branch there is no check before the deploy.
+    { what: "no branch is given and origin lost the checked-out one", body: {}, gone: "branch", says: /not found on remote origin/ },
   ];
 
   it.each(
     [false, true].flatMap((stream) => unrefused.map((c) => ({ ...c, stream, mode: stream ? "stream" : "plain" }))),
-  )("$mode deploy when $what: no 400, the deploy runs", async ({ body, gone, success, stream }) => {
-    await createApp(hookApp);
+  )("$mode deploy when $what: no 400, the pull step fails", async ({ body, gone, says, stream }) => {
+    const first = await createApp(hookApp);
     const origin = resolve(root, "origin.git");
+    // A newer commit that only refs ending in the branch's full name still hold.
+    await publish({ "app.txt": "v2\n" }, "second");
     if (gone === "origin") await rm(origin, { recursive: true, force: true });
-    if (gone === "branch") git(origin, "update-ref", "-d", "refs/heads/main");
+    if (gone === "branch") {
+      // The last one reads like `refs/heads/main` to a split at any white space.
+      const nearMisses = [
+        "refs/tags/refs/heads/main",
+        "refs/heads/refs/heads/main",
+        "refs/refs/heads/main",
+        "refs/heads/main\u00a0z/refs/heads/main",
+      ];
+      for (const ref of nearMisses) {
+        git(origin, "update-ref", ref, "refs/heads/main");
+      }
+      git(origin, "update-ref", "-d", "refs/heads/main");
+    }
     const lookupTimeout = upstreamTuning.lsRemoteTimeoutMs;
     if (gone === "none") upstreamTuning.lsRemoteTimeoutMs = 1;
     mockRunExec.mockClear();
@@ -346,8 +372,10 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
 
       expect(res.status).toBe(200);
       const result = await deployResult(res, stream);
-      expect(result.success).toBe(success);
-      if (!success) expect(result.steps.at(-1)).toMatchObject({ name: "git pull", status: "failure" });
+      expect(result.success).toBe(false);
+      expect(result.steps.at(-1)).toMatchObject({ name: "git pull", status: "failure", output: expect.stringMatching(says) });
+      expect(gitSubcommands()).not.toContain("pull");
+      expect(git(appDir, "rev-parse", "HEAD")).toBe(first);
       if (gone === "none") {
         const lookup = mockRunExec.mock.calls.findIndex(([, args]) => args[0] === "ls-remote");
         expect(await mockRunExec.mock.results[lookup]!.value).toMatchObject({ killReason: "timeout" });
@@ -355,6 +383,156 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     } finally {
       upstreamTuning.lsRemoteTimeoutMs = lookupTimeout;
     }
+  });
+
+  // What the checkout's git configuration can ask of a pull. `on` is the branch
+  // checked out, whose `rebase` and `mergeOptions` git reads. A row with
+  // `requested` names `main` in the request: its checkout has no branch a deploy
+  // could take by itself.
+  const pullConfigs: { key: string; value: string; on: string; detached?: boolean; requested?: boolean }[] = [
+    { key: "pull.rebase", value: "true", on: "main" },
+    { key: "pull.ff", value: "false", on: "main" },
+    { key: "merge.ff", value: "false", on: "main" },
+    { key: "branch.main.rebase", value: "true", on: "main" },
+    { key: "branch.main.mergeOptions", value: "--squash", on: "main" },
+    { key: "branch.main.mergeOptions", value: "--no-ff", on: "main" },
+    { key: "branch.main.mergeOptions", value: "-s ours", on: "main" },
+    { key: "branch.Release/v1.x.mergeOptions", value: "-s ours", on: "Release/v1.x" },
+    { key: "pull.twohead", value: "ours", on: "main" },
+    // On a detached checkout git reads the `mergeOptions` of `HEAD`.
+    { key: "branch.HEAD.mergeOptions", value: "-s ours", on: "main", detached: true, requested: true },
+    // White space outside ASCII is part of a branch name.
+    { key: "branch.topic\u00a0.mergeOptions", value: "-s ours", on: "topic\u00a0", requested: true },
+  ];
+
+  /** The app on `branch`, with one newer commit on that branch of the remote. */
+  async function createBehind(branch: string, detached = false): Promise<{ first: string; pushed: string }> {
+    const first = await createApp(hookApp);
+    if (branch !== "main") git(appDir, "checkout", "-q", "-b", branch);
+    if (detached) git(appDir, "checkout", "-q", "--detach");
+    const pushed = await publish({ "app.txt": "v2\n" }, "second");
+    if (branch !== "main") git(seed, "push", "-q", "origin", `main:refs/heads/${branch}`);
+    return { first, pushed };
+  }
+
+  /** A failed pull step is the last step: nothing of a deploy ran after it, and no rollback. */
+  async function expectRefused(res: Response, head: string, says: RegExp): Promise<void> {
+    const result = await deployResult(res, false);
+    expect(result).toMatchObject({ success: false, commitBefore: head, commitAfter: head });
+    expect(result.steps.map((s) => s.name)).toEqual(["preflight (pre-pull)", "pre_update: echo committed-pre", "git pull"]);
+    expect(result.steps.at(-1)).toMatchObject({ status: "failure", output: expect.stringMatching(says) });
+    expect(mockRunExec.mock.calls.filter(([command]) => command === "docker")).toEqual([]);
+    expect(git(appDir, "rev-parse", "HEAD")).toBe(head);
+    expect(git(appDir, "status", "--porcelain")).toBe("");
+  }
+
+  it.each(pullConfigs)("with $key = $value, a checkout behind the branch is fast-forwarded to it", async ({ key, value, on, detached, requested }) => {
+    const { pushed } = await createBehind(on, detached);
+    git(appDir, "config", key, value);
+
+    const res = await postDeploy(requested ? { branch: "main" } : {}, false);
+
+    expect(await deployResult(res, false)).toMatchObject({ success: true, commitAfter: pushed });
+    expect(git(appDir, "rev-parse", "HEAD")).toBe(pushed);
+    expect(git(appDir, "status", "--porcelain")).toBe("");
+  });
+
+  it.each(pullConfigs)("with $key = $value, a diverged checkout fails at the pull step", async ({ key, value, on, detached, requested }) => {
+    await createBehind(on, detached);
+    await writeFile(join(appDir, "local.txt"), "only here\n");
+    const local = commitAll(appDir, "local");
+    git(appDir, "config", key, value);
+
+    const res = await postDeploy(requested ? { branch: "main" } : {}, false);
+
+    await expectRefused(res, local, /fast-forward[\s\S]*use the rollback/);
+  });
+
+  // git exits 0 and changes nothing when asked to fast-forward to a commit behind HEAD.
+  const behind = [
+    { what: "the checkout has a commit its branch lacks", body: {}, checkout: "ahead" },
+    { what: "the requested branch is behind the checkout", body: { branch: "old" }, checkout: "pulled" },
+    { what: "the requested branch is behind a detached checkout", body: { branch: "old" }, checkout: "detached" },
+  ];
+
+  it.each(behind)("refuses the deploy when $what, and points to the rollback", async ({ body, checkout }) => {
+    const first = await createApp(hookApp);
+    git(seed, "push", "-q", "origin", `${first}:refs/heads/old`);
+    await publish({ "app.txt": "v2\n" }, "second");
+    git(appDir, "pull", "-q", "origin", "main");
+    if (checkout === "ahead") commitAll(appDir, "local");
+    if (checkout === "detached") git(appDir, "checkout", "-q", "--detach");
+    const head = git(appDir, "rev-parse", "HEAD");
+
+    const res = await postDeploy(body, false);
+
+    await expectRefused(res, head, /a deploy only moves forward\. To go back to an earlier commit, use the rollback/);
+  });
+
+  it("refuses a requested branch that does not descend from the checkout", async () => {
+    await createApp(hookApp);
+    git(seed, "checkout", "-q", "-b", "side");
+    await writeFile(join(seed, "side.txt"), "side\n");
+    commitAll(seed, "side");
+    git(seed, "push", "-q", "origin", "side");
+    git(seed, "checkout", "-q", "main");
+    const second = await publish({ "app.txt": "v2\n" }, "second");
+    git(appDir, "pull", "-q", "origin", "main");
+
+    const res = await postDeploy({ branch: "side" }, false);
+
+    await expectRefused(res, second, /fast-forward/);
+  });
+
+  it.each([
+    { what: "the checked-out commit itself", ahead: false },
+    { what: "a commit ahead of the checkout", ahead: true },
+  ])("deploys a requested branch at $what into the checked-out branch", async ({ ahead }) => {
+    const first = await createApp(hookApp);
+    if (ahead) await publish({ "app.txt": "v2\n" }, "second");
+    const target = git(seed, "rev-parse", "HEAD");
+    git(seed, "push", "-q", "origin", "main:refs/heads/next");
+
+    const res = await postDeploy({ branch: "next" }, false);
+
+    expect(await deployResult(res, false)).toMatchObject({ success: true, commitBefore: first, commitAfter: target });
+    expect(git(appDir, "rev-parse", "--symbolic-full-name", "HEAD")).toBe("refs/heads/main");
+  });
+
+  // Its `mergeOptions` cannot be emptied through `git -c`, which ends a key at `=`.
+  it("refuses to pull into a checked-out branch with '=' in its name", async () => {
+    const first = await createApp(hookApp);
+    git(appDir, "checkout", "-q", "-b", "a=b");
+    await publish({ "app.txt": "v2\n" }, "second");
+
+    const res = await postDeploy({ branch: "main" }, false);
+
+    await expectRefused(res, first, /'=' in its name/);
+  });
+
+  it("reports the commit that is checked out when the pull step fails after HEAD moved", async () => {
+    const { first, pushed } = await createBehind("main");
+    await mkdir(join(appDir, ".git", "hooks"), { recursive: true });
+    const hook = "#!/bin/sh\ngit commit -q --allow-empty -m hook\n";
+    await writeFile(join(appDir, ".git", "hooks", "post-merge"), hook, { mode: 0o755 });
+
+    const result = await deployResult(await postDeploy({}, false), false);
+
+    const head = git(appDir, "rev-parse", "HEAD");
+    expect([first, pushed]).not.toContain(head);
+    expect(result).toMatchObject({ success: false, commitBefore: first, commitAfter: head });
+    expect(result.steps.at(-1)).toMatchObject({ name: "git pull", status: "failure" });
+  });
+
+  // `trim()` would take this character too, and the name of another branch is left.
+  it("refuses to take a checked-out branch ending in a non-ASCII space for another branch", async () => {
+    const first = await createApp(hookApp);
+    git(appDir, "checkout", "-q", "-b", "main\u00a0");
+    await publish({ "app.txt": "v2\n" }, "second");
+
+    const res = await postDeploy({}, false);
+
+    await expectRefused(res, first, /Invalid branch name/);
   });
 
   it("deploys a branch pushed after the upstream check cached it as missing", async () => {

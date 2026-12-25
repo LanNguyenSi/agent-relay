@@ -28,6 +28,12 @@ const SUBMODULE_OPTIONS = {
 
 export type GitSubcommand = keyof typeof SUBMODULE_OPTIONS;
 
+// A deploy's pull moves the checkout by a fast-forward or fails. `--ff-only` and
+// `--no-rebase` win over `pull.ff`, `merge.ff`, `pull.rebase` and
+// `branch.<name>.rebase`; `--strategy` wins over `pull.twohead`, which can name
+// a strategy that makes git merge although it could fast-forward.
+const FAST_FORWARD_OPTIONS = ["--ff-only", "--no-rebase", "--strategy=recursive"];
+
 function gitArgs(subcommand: GitSubcommand, args: string[]): string[] {
   return [subcommand, ...SUBMODULE_OPTIONS[subcommand], ...args];
 }
@@ -39,6 +45,28 @@ export function runGit(
   options: ExecOptions = {},
 ): Promise<ExecResult> {
   return runExec("git", gitArgs(subcommand, args), cwd, options);
+}
+
+/**
+ * The pull of a deploy: fetch `commit` from `origin` and fast-forward to it.
+ * `checkedOut` is the branch the checkout is on (`HEAD` when detached): its
+ * `mergeOptions` can ask for a squash, a merge commit or a strategy, which no
+ * option of the pull takes back, so they are emptied for this call. The caller
+ * checks where HEAD ends up, because git exits 0 and changes nothing when
+ * `commit` is behind it.
+ */
+export function runFastForwardPull(
+  commit: string,
+  checkedOut: string,
+  cwd: string,
+  options: ExecOptions = {},
+): Promise<ExecResult> {
+  // `git -c` ends the key at the first `=`, so such a name cannot be overridden.
+  if (checkedOut.includes("=")) {
+    throw new Error("The checked-out branch has '=' in its name; switch the checkout to another branch");
+  }
+  const override = ["-c", `branch.${checkedOut}.mergeoptions=`];
+  return runExec("git", [...override, ...gitArgs("pull", [...FAST_FORWARD_OPTIONS, "origin", commit])], cwd, options);
 }
 
 /**

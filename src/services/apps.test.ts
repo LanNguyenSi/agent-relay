@@ -1208,6 +1208,7 @@ describe("deployApp and deployAppStreaming: the deploy config is the committed o
     rollback: true,
   };
 
+  const head = "a".repeat(40);
   const entryPoints = [
     { label: "deployApp", run: (branch?: string) => deployApp("myapp", branch ? { branch } : undefined) },
     {
@@ -1228,7 +1229,12 @@ describe("deployApp and deployAppStreaming: the deploy config is the committed o
     mockLoadRelayConfig.mockReset();
     mockLoadRelayConfig.mockResolvedValue(planted);
     mockRunExec.mockReset();
-    mockRunExec.mockResolvedValue({ stdout: "abc123\n", stderr: "", exitCode: 0 });
+    // A checkout on main at the commit origin has for any branch asked for.
+    mockRunExec.mockImplementation(async (_command, args) => {
+      const answer = args.includes("--symbolic-full-name") ? "refs/heads/main" : head;
+      const stdout = args[0] === "ls-remote" ? `${head}\t${args.at(-1)}\n` : `${answer}\n`;
+      return { stdout, stderr: "", exitCode: 0 };
+    });
     mockRunShell.mockReset();
     mockRunShell.mockResolvedValue({ stdout: "ok", stderr: "", exitCode: 0 });
     mockRunPreflightChecks.mockReset();
@@ -1295,17 +1301,13 @@ describe("deployApp and deployAppStreaming: the deploy config is the committed o
     });
 
     it(`${label}: a valid branch with a committed config pulls that branch`, async () => {
-      mockRunExec.mockImplementation(async (_command, args) => ({
-        stdout: args[0] === "ls-remote" ? `${"a".repeat(40)}\trefs/heads/release/v1\n` : "abc123\n",
-        stderr: "",
-        exitCode: 0,
-      }));
-
       const result = await run("release/v1");
 
       expect(result.success).toBe(true);
-      const pull = mockRunExec.mock.calls.find(([command, args]) => command === "git" && args[0] === "pull");
-      expect(pull?.[1]).toEqual(["pull", "--no-recurse-submodules", "--no-autostash", "origin", "refs/heads/release/v1"]);
+      const lookups = mockRunExec.mock.calls.filter(([, args]) => args[0] === "ls-remote").map(([, args]) => args.at(-1));
+      expect(new Set(lookups)).toEqual(new Set(["refs/heads/release/v1"]));
+      const pull = mockRunExec.mock.calls.find(([command, args]) => command === "git" && args.includes("pull"));
+      expect(pull?.[1].slice(-2)).toEqual(["origin", head]);
     });
   }
 });
