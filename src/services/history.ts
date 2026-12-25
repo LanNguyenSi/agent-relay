@@ -54,40 +54,71 @@ export interface DeployRecord {
   markerId?: string;
 }
 
+/**
+ * What one read of the history file found: the list to work on, or why the
+ * file cannot be used (an error code, or a fixed word for its content).
+ */
+type HistoryRead = { list: DeployRecord[] } | { unusable: string };
+
 const MAX_RECORDS = 100;
 let records: DeployRecord[] | null = null;
-// The in-flight first read, shared between concurrent first callers (see
-// load). Without it two simultaneous history reads each parse the file and
-// replace the module-level `records`, so an entry a concurrent
-// recordInterrupted appended into one of those lists is silently dropped when
-// the other caller replaces the list.
-let loading: Promise<DeployRecord[]> | null = null;
+// The in-flight read, shared between concurrent callers (see load). Without
+// it two simultaneous history reads each parse the file and replace the
+// module-level `records`, so an entry a concurrent recordInterrupted appended
+// into one of those lists is silently dropped when the other caller replaces
+// the list.
+let loading: Promise<HistoryRead> | null = null;
 let counter = 0;
 
 function historyPath(): string {
   return join(env.APPS_DIR, ".relay-history.json");
 }
 
-async function load(): Promise<DeployRecord[]> {
-  if (records) return records;
-  // Share one read between concurrent first callers: whoever arrives second
-  // awaits the same promise rather than starting a second readFile that would
-  // later replace the list the first caller's append already grew.
+function errorCause(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : "unknown error";
+}
+
+function isEntryList(value: unknown): value is DeployRecord[] {
+  return Array.isArray(value) && value.every((r) => typeof (r as { id?: unknown } | null)?.id === "string");
+}
+
+/**
+ * The one place that decides whether the history file is usable. Only a
+ * missing file is an empty history. A file that is there and cannot be read,
+ * is not JSON or is not a list of entries is unusable: `records` stays null,
+ * so nothing is written over it, and the next call reads it again.
+ */
+async function load(): Promise<HistoryRead> {
+  if (records) return { list: records };
+  // Share one read between concurrent callers: whoever arrives second awaits
+  // the same promise rather than starting a second readFile that would later
+  // replace the list the first caller's append already grew.
   if (loading) return loading;
 
-  loading = (async () => {
+  loading = (async (): Promise<HistoryRead> => {
+    let data: string | undefined;
     try {
-      const data = await readFile(historyPath(), "utf-8");
-      records = JSON.parse(data) as DeployRecord[];
-      counter = records.reduce((max, r) => {
-        const n = parseInt(r.id.replace("d-", ""), 10);
-        return isNaN(n) ? max : Math.max(max, n);
-      }, 0);
-    } catch {
-      records = [];
+      data = await readFile(historyPath(), "utf-8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return { unusable: errorCause(err) };
     }
-    return records;
-  })();
+    let parsed: unknown = [];
+    try {
+      if (data !== undefined) parsed = JSON.parse(data);
+    } catch {
+      return { unusable: "invalid JSON" };
+    }
+    if (!isEntryList(parsed)) return { unusable: "not a list of entries" };
+    records = parsed;
+    counter = parsed.reduce((max, r) => {
+      const n = parseInt(r.id.replace("d-", ""), 10);
+      return isNaN(n) ? max : Math.max(max, n);
+    }, counter);
+    return { list: records };
+  })().finally(() => {
+    loading = null;
+  });
 
   return loading;
 }
@@ -154,7 +185,7 @@ async function writeNow(): Promise<void> {
   // Atomic replace (same idiom as writeSelfUpdateState in deploy/self-update.ts):
   // write a uniquely named temp file in the target's own directory and rename
   // it over the target, so a crash mid-write leaves the previous file intact
-  // instead of a truncated file that load() would read as empty and overwrite.
+  // instead of a truncated file that load() would find unusable.
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await writeFile(tmp, JSON.stringify(records, null, 2), "utf-8");
@@ -180,17 +211,20 @@ type AppendFields = Pick<
   "app" | "status" | "commitBefore" | "commitAfter" | "durationMs" | "triggeredBy" | "kind" | "markerId"
 >;
 
-async function prepareAppend(fields: AppendFields, deployId?: string): Promise<DeployRecord> {
-  const list = await load();
+/** The record, and why it was not taken into the history when the file is unusable. */
+type Prepared = { record: DeployRecord; unusable?: string };
 
-  if (fields.markerId !== undefined) {
-    const existing = list.find((r) => r.markerId === fields.markerId);
+async function prepareAppend(fields: AppendFields, deployId?: string): Promise<Prepared> {
+  const read = await load();
+
+  if (fields.markerId !== undefined && "list" in read) {
+    const existing = read.list.find((r) => r.markerId === fields.markerId);
     if (existing !== undefined) {
       // At most one entry per marker id. The entry may have been loaded from
       // disk at a later start (the previous process recorded it and died before
       // deleting the marker) or left in the in-memory list by an earlier append
       // whose write then failed. Either way, do not add a second.
-      return existing;
+      return { record: existing };
     }
   }
 
@@ -201,15 +235,32 @@ async function prepareAppend(fields: AppendFields, deployId?: string): Promise<D
     ...(deployId !== undefined ? { deployId } : {}),
   };
 
-  list.unshift(record);
-  if (list.length > MAX_RECORDS) list.length = MAX_RECORDS;
-  return record;
+  // An unusable file: the record goes into the answer only, never into memory.
+  if ("unusable" in read) return { record, unusable: read.unusable };
+
+  read.list.unshift(record);
+  if (read.list.length > MAX_RECORDS) read.list.length = MAX_RECORDS;
+  return { record };
+}
+
+// For the log, which names the file; the answer to a caller names only the cause.
+function unusableMessage(app: string, cause: string): string {
+  return (
+    `history entry for ${app} was not saved: ${historyPath()} is unusable (${cause}) ` +
+    "and is not written until it is repaired or removed"
+  );
+}
+
+function notSavedWarning(app: string, cause: string): string {
+  return `history entry for ${app} was not saved (${cause})`;
 }
 
 // Saves also when prepareAppend returned an entry that already existed: the
 // caller deletes the marker afterwards, so the entry must be on disk by then.
+// Rejects for an unusable file, so that the marker stays.
 async function append(fields: AppendFields, deployId?: string): Promise<DeployRecord> {
-  const record = await prepareAppend(fields, deployId);
+  const { record, unusable } = await prepareAppend(fields, deployId);
+  if (unusable !== undefined) throw new Error(unusableMessage(fields.app, unusable));
   await awaitSave(fields.app, fields.status === "interrupted");
   return record;
 }
@@ -224,7 +275,7 @@ export async function recordDeploy(
   result: DeployOutcome, triggeredBy: string,
   deployId?: string,
 ): Promise<RecordDeployResult> {
-  const record = await prepareAppend(
+  const { record, unusable } = await prepareAppend(
     {
       app,
       status: result.success ? "success" : "failed",
@@ -235,6 +286,10 @@ export async function recordDeploy(
     },
     deployId,
   );
+  if (unusable !== undefined) {
+    console.warn(`[relay] ${unusableMessage(app, unusable)}`);
+    return { record, historyWarning: notSavedWarning(app, unusable) };
+  }
   try {
     await awaitSave(app, false);
     return { record };
@@ -246,9 +301,7 @@ export async function recordDeploy(
     // rejecting via append, because the start-up reconcile deletes a marker
     // only when the entry is on disk. The 10 s limit never reaches here:
     // awaitSave resolves on it for a finished operation.
-    const code = (err as { code?: unknown } | null)?.code;
-    const historyWarning =
-      `history entry for ${app} was not saved (${typeof code === "string" ? code : "unknown error"})`;
+    const historyWarning = notSavedWarning(app, errorCause(err));
     console.warn(
       `[relay] history write for ${app} failed: ${err instanceof Error ? err.message : String(err)}; ` +
         `the record is in memory only until the next history write succeeds`,
@@ -283,6 +336,7 @@ export async function recordInterrupted(
 }
 
 export async function getHistory(app?: string): Promise<DeployRecord[]> {
-  const list = await load();
+  const read = await load();
+  const list = "list" in read ? read.list : [];
   return app ? list.filter((r) => r.app === app) : list;
 }
