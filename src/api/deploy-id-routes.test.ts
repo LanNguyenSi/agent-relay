@@ -230,7 +230,14 @@ describe("history write failure", () => {
       new Request("http://test/apps/demo", { headers: { Authorization: authHeader } }),
     );
     const body = (await res.json()) as { app: { recentDeploys: Array<Record<string, unknown>> } };
-    return body.app.recentDeploys[0]!;
+    const entry = body.app.recentDeploys[0]!;
+    // The rows below take id and createdAt from this entry, so pin them
+    // independently: each row is the first record on a fresh APPS_DIR
+    // (beforeEach resets the modules), and createdAt is an ISO timestamp.
+    expect(entry.id).toBe("d-1");
+    expect(entry.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(new Date(entry.createdAt as string).toISOString()).toBe(entry.createdAt);
+    return entry;
   }
 
   async function callMcp(tool: string, args: Record<string, unknown>, success: boolean) {
@@ -304,12 +311,14 @@ describe("history write failure", () => {
         expect(res.status).toBe(200);
         const text = await res.text();
         expect(text).not.toContain("event: error");
-        const done = text
-          .split("\n\n")
-          .find((block) => block.startsWith("event: done"));
-        expect(done).toBeDefined();
-        const data = JSON.parse(done!.split("\n").find((l) => l.startsWith("data:"))!.slice(6)) as Record<string, unknown>;
+        // Heartbeat comment lines (": ping") are not events.
+        const events = text.split("\n\n").filter((block) => block.startsWith("event:"));
+        expect(events).toHaveLength(1);
+        expect(events[0]!.split("\n")[0]).toBe("event: done");
+        const data = JSON.parse(events[0]!.split("\n").find((l) => l.startsWith("data:"))!.slice(6)) as Record<string, unknown>;
         expect(data).toEqual({ ...deployOutcome(success), historyWarning });
+        // The stream recorded the header's deploy id in the served entry.
+        expect((await servedEntry()).deployId).toBe("lost-1");
       } else if (surface === "rollback") {
         vi.spyOn(apps, "rollbackApp").mockResolvedValue({
           success: true,
