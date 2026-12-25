@@ -115,7 +115,7 @@ The same chain in words:
   builds from an allowlist, not the relay's own.
 - `src/deploy/git.ts` is the only place that starts `git` and builds its
   arguments, from a closed set of subcommands. `status`, `pull` and `reset`
-  carry the options that keep git out of submodules.
+  carry the options that keep git from working inside submodules.
 - `src/deploy/self-update.ts` is a side path from `POST /api/self-update` that
   updates the relay's own image through the same exec helper.
 - The API surface also calls the exec helper directly for the two fixed host-metric
@@ -148,7 +148,7 @@ The same chain in words:
 | `src/deploy/compose-drift.ts` | the `compose_drift` check: the working-tree compose file against the blob at the checked-out commit, critical, not overridable by `force` | `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/deploy/git.ts`, `src/config/bounded-file.ts`, `src/deploy/timeouts.ts`, `src/deploy/preflight.ts` (a type only) |
 | `src/deploy/exec.ts` | `runExec` (`execFile` argv) and `runShell` (`/bin/sh -c`), step timeout and output buffer budgets | `src/deploy/child-env.ts` |
 | `src/deploy/child-env.ts` | the allowlist of variables a child process gets from the relay's environment | -- |
-| `src/deploy/git.ts` | the only start of `git`: a closed set of subcommands, with the options that keep `status`, `pull` and `reset` out of submodules | `src/deploy/exec.ts` |
+| `src/deploy/git.ts` | the only start of `git`: a closed set of subcommands, with the options on `status`, `pull` and `reset` that keep git from working inside submodules | `src/deploy/exec.ts` |
 | `src/deploy/self-update.ts` | relay image update: validation, pull, state file, detached helper container | `src/deploy/engine.ts` (lock), `src/deploy/exec.ts`, `src/config/env.ts`, `src/config/version.ts` |
 | `src/deploy/timeouts.ts` | the 30 s bound for read-only compose and git queries, and the 10 s limit on waiting for a marker or history write to settle | -- |
 | `src/config/env.ts` | process env parsing (`PORT`, `AUTH_TOKEN`, `APPS_DIR`), fatal on invalid | -- |

@@ -343,7 +343,7 @@ flowchart TD
     B -- "fail" --> BLK["blocked<br/>tree unchanged"]
     B -- "pass" --> D["pre_update commands"]
     D -- "fail" --> FAIL["deploy failed<br/>no rollback"]
-    D -- "pass" --> E["git pull origin refs/heads/branch"]
+    D -- "pass" --> E["git pull"]
     E -- "fail" --> FAIL
     E -- "pass" --> F["re-read .relay.yml"]
     F -- "invalid" --> RB["auto-rollback"]
