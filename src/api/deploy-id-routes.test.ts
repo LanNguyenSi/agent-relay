@@ -266,10 +266,21 @@ describe("history write failure", () => {
         vi.spyOn(apps, "deployApp").mockResolvedValue(deployOutcome(success) as never);
         const res = await post("/apps/demo/deploy", {});
         expect(res.status).toBe(200);
-        const body = (await res.json()) as { deploy: Record<string, unknown>; result: { success: boolean }; historyWarning?: string };
-        expect(body.result.success).toBe(success);
-        expect(body.deploy.status).toBe(success ? "success" : "failed");
-        expect("historyWarning" in body.deploy).toBe(false);
+        const body = (await res.json()) as Record<string, unknown>;
+        expect(body).toEqual({
+          deploy: {
+            id: expect.any(String),
+            app: "demo",
+            status: success ? "success" : "failed",
+            commitBefore: "aaa",
+            commitAfter: success ? "bbb" : "aaa",
+            durationMs: 5,
+            triggeredBy: "api",
+            createdAt: expect.any(String),
+          },
+          result: deployOutcome(success),
+          historyWarning: expect.any(String),
+        });
         expectWarning(body.historyWarning);
       } else if (surface === "stream deploy") {
         vi.spyOn(apps, "deployAppStreaming").mockResolvedValue(deployOutcome(success) as never);
@@ -282,11 +293,8 @@ describe("history write failure", () => {
           .split("\n\n")
           .find((block) => block.startsWith("event: done"));
         expect(done).toBeDefined();
-        const data = JSON.parse(done!.split("\n").find((l) => l.startsWith("data:"))!.slice(6)) as {
-          success: boolean;
-          historyWarning?: string;
-        };
-        expect(data.success).toBe(success);
+        const data = JSON.parse(done!.split("\n").find((l) => l.startsWith("data:"))!.slice(6)) as Record<string, unknown>;
+        expect(data).toEqual({ ...deployOutcome(success), historyWarning: expect.any(String) });
         expectWarning(data.historyWarning);
       } else if (surface === "rollback") {
         vi.spyOn(apps, "rollbackApp").mockResolvedValue({
@@ -296,14 +304,39 @@ describe("history write failure", () => {
         } as never);
         const res = await post("/apps/demo/rollback", {});
         expect(res.status).toBe(200);
-        const body = (await res.json()) as { deploy: unknown; success: boolean; historyWarning?: string };
-        expect(body.success).toBe(true);
-        expect(body.deploy).toBeDefined();
+        const body = (await res.json()) as Record<string, unknown>;
+        expect(body).toEqual({
+          deploy: {
+            id: expect.any(String),
+            app: "demo",
+            status: "success",
+            commitBefore: "bbb",
+            commitAfter: "aaa",
+            durationMs: 0,
+            triggeredBy: "api",
+            createdAt: expect.any(String),
+          },
+          success: true,
+          commitBefore: "bbb",
+          commitAfter: "aaa",
+          historyWarning: expect.any(String),
+        });
         expectWarning(body.historyWarning);
+      } else if (surface === "relay_deploy") {
+        const { raw, parsed } = await callMcp(surface, { app: "demo" }, success);
+        expect(raw.isError).toBeUndefined();
+        expect(parsed).toEqual({ ...deployOutcome(success), historyWarning: expect.any(String) });
+        expectWarning(parsed.historyWarning);
       } else {
         const { raw, parsed } = await callMcp(surface, { app: "demo" }, success);
         expect(raw.isError).toBeUndefined();
-        expect(parsed.success).toBe(success);
+        expect(parsed).toEqual({
+          success: true,
+          commitBefore: "bbb",
+          commitAfter: "aaa",
+          message: "Rolled back to aaa",
+          historyWarning: expect.any(String),
+        });
         expectWarning(parsed.historyWarning);
       }
     } finally {
