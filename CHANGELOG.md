@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A deploy or rollback with a JSON body that is not an object is refused with `400`.** `POST /api/apps/:name/deploy` (plain and `stream=true`) and `POST /api/apps/:name/rollback` now answer `400 { "error": "Request body must be a JSON object" }` for a body of `null`, a number, a string, a boolean or an array, before a stream opens, a lock is taken or a service runs. A missing body, and a body that is not valid JSON, still read as an empty object (see [docs/integration.md](docs/integration.md)).
 - **A value stored through the env API is the value the container receives.** `PUT /api/apps/:name/env` escapes `$`, `\`, `"` and line breaks inside double quotes, so Docker Compose reads values literally, and `GET` decodes the same escapes. A NUL character, an unpaired surrogate, or a set of entries whose file would exceed 1 MiB is answered `400` and the previous `.env` stays. Upgrade note: a `.env` written earlier with a `$` in a value keeps giving containers the shortened value until the next `PUT` rewrites it; the next deploy after that gives them the full value, so a database initialised with the shortened password will refuse it. References to other variables and `$$` in any existing `.env`, also one written by `PUT`, become literal at the first `PUT` of any key; send the resolved value instead (see [docs/integration.md](docs/integration.md)).
 
 ### Security

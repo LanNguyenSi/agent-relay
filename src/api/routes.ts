@@ -163,6 +163,9 @@ api.get("/apps/:name", async (c) => {
 api.post("/apps/:name/deploy", async (c) => {
   const name = c.req.param("name");
   const body = await c.req.json().catch(() => ({}));
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return c.json({ error: "Request body must be a JSON object" }, 400);
+  }
   const stream = c.req.query("stream") === "true";
   const idResult = resolveDeployId(c.req.header("X-Deploy-Id"), body);
   if (!idResult.ok) return c.json({ error: idResult.error }, 400);
@@ -309,6 +312,9 @@ api.post("/apps/:name/deploy", async (c) => {
 api.post("/apps/:name/rollback", async (c) => {
   const name = c.req.param("name");
   const body = await c.req.json().catch(() => ({}));
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return c.json({ error: "Request body must be a JSON object" }, 400);
+  }
   const idResult = resolveDeployId(c.req.header("X-Deploy-Id"), body);
   if (!idResult.ok) return c.json({ error: idResult.error }, 400);
   // Pass the id only when one was supplied, so records without it stay unchanged.
