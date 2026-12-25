@@ -324,6 +324,27 @@ describe("save: atomic write", () => {
     expect((await readdir(tmpDir)).filter((n) => n.endsWith(".tmp"))).toEqual([]);
   });
 
+  it("reports an error without a code as unknown error, without leaking a path, when the rename fails", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.doMock("node:fs/promises", () => ({
+      ...actual,
+      rename: vi.fn(async () => {
+        throw new Error(`rename failed for ${join(tmpDir, ".relay-history.json.1.tmp")}`);
+      }),
+    }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { recordDeploy } = await freshHistory();
+      const outcome = await recordDeploy("myapp", { success: true, commitBefore: "b", commitAfter: "c", durationMs: 1 }, "ci");
+      expect(outcome.historyWarning).toContain("myapp");
+      expect(outcome.historyWarning).toContain("unknown error");
+      expect(outcome.historyWarning).not.toContain(tmpDir);
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      warn.mockRestore();
+    }
+  });
+
   it("keeps the warning out of the stored record when a later write succeeds", async () => {
     const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
     const rename = vi

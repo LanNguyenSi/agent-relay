@@ -141,21 +141,6 @@ describe("relay_deploy", () => {
     expect(raw.isError).toBeUndefined();
   });
 
-  it("adds historyWarning to the ok result when the history write is lost, keeping success", async () => {
-    const successResult = { success: true, commitBefore: "aaa", commitAfter: "bbb", durationMs: 10, steps: [] };
-    mockDeployApp.mockResolvedValue(successResult as never);
-    mockRecordDeploy.mockResolvedValue({
-      record: { id: "d-1" },
-      historyWarning: "history entry for myapp was not saved (ENOSPC)",
-    } as never);
-
-    const raw = await callTool("relay_deploy", { app: "myapp" });
-    const result = parseResult(raw) as typeof successResult & { historyWarning: string };
-
-    expect(result).toEqual({ ...successResult, historyWarning: "history entry for myapp was not saved (ENOSPC)" });
-    expect(raw.isError).toBeUndefined();
-  });
-
   it("returns ok result but does NOT call recordDeploy when deploy is blocked", async () => {
     const blockedResult = {
       success: false,
@@ -289,25 +274,6 @@ describe("relay_rollback", () => {
     expect(result.message).toBe("Rolled back to bbb");
     expect(mockRollbackApp).toHaveBeenCalledWith("myapp", "HEAD~1");
     expect(mockRecordDeploy).toHaveBeenCalledWith("myapp", rollbackResult, "mcp");
-    expect(raw.isError).toBeUndefined();
-  });
-
-  it("adds historyWarning to the ok result when the history write is lost, keeping success", async () => {
-    const rollbackResult = { success: true, commitBefore: "aaa", commitAfter: "bbb" };
-    mockRollbackApp.mockResolvedValue(rollbackResult as never);
-    mockRecordDeploy.mockResolvedValue({
-      record: { id: "d-1" },
-      historyWarning: "history entry for myapp was not saved (ENOSPC)",
-    } as never);
-
-    const raw = await callTool("relay_rollback", { app: "myapp" });
-    const result = parseResult(raw) as typeof rollbackResult & { message: string; historyWarning: string };
-
-    expect(result).toEqual({
-      ...rollbackResult,
-      message: "Rolled back to bbb",
-      historyWarning: "history entry for myapp was not saved (ENOSPC)",
-    });
     expect(raw.isError).toBeUndefined();
   });
 

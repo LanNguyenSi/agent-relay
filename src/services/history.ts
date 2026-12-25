@@ -206,6 +206,8 @@ async function prepareAppend(fields: AppendFields, deployId?: string): Promise<D
   return record;
 }
 
+// Saves also when prepareAppend returned an entry that already existed: the
+// caller deletes the marker afterwards, so the entry must be on disk by then.
 async function append(fields: AppendFields, deployId?: string): Promise<DeployRecord> {
   const record = await prepareAppend(fields, deployId);
   await awaitSave(fields.app, fields.status === "interrupted");
