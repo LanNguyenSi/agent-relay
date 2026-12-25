@@ -11,7 +11,7 @@ description: >-
   in docs/operations.md's Deploy lifecycle section; README.md keeps only a
   pointer to it.
 tags: [health-check, dead-code, docs-drift, deploy]
-timestamp: 2026-12-24T10:53:03Z
+timestamp: 2026-12-25T09:03:45Z
 sources:
   - src/deploy/engine.ts
   - docs/operations.md
