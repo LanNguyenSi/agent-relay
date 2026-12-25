@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { childEnv } from "./child-env.js";
 
 /** Default per-step timeout, in milliseconds. Overridable via `.relay.yml`'s
  * `step_timeout_seconds` (see src/config/relay.ts) and passed through
@@ -55,6 +56,8 @@ export interface ExecResult {
   killReason?: "timeout" | "maxbuffer";
 }
 
+/** Runs `command` without a shell. The child's environment is `childEnv()`
+ * (an allowlist, see child-env.ts), not the relay's `process.env`. */
 export function runExec(
   command: string,
   args: string[],
@@ -69,7 +72,7 @@ export function runExec(
     const child = execFile(
       command,
       args,
-      { cwd, timeout: timeoutMs, maxBuffer: maxBufferBytes },
+      { cwd, env: childEnv(), timeout: timeoutMs, maxBuffer: maxBufferBytes },
       (error, stdout, stderr) => {
         clearTimeout(killTimer);
         let killReason: "timeout" | "maxbuffer" | undefined;

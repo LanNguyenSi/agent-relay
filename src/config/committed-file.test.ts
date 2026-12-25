@@ -36,6 +36,7 @@ const mockRunExec = vi.mocked(runExec);
 // Setup commands only: the code under test runs git through runExec with the
 // process environment. The identity and the config isolation keep the fixture
 // commits independent of the machine's own git configuration.
+const REAL_GIT = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
 const GIT_ENV = {
   ...process.env,
   GIT_AUTHOR_NAME: "relay-test",
@@ -99,10 +100,16 @@ afterEach(async () => {
 // git's GIT_TEST_ASSUME_DIFFERENT_OWNER only shows the refusal when no
 // safe.directory entry allows the path; CI runners set safe.directory = *
 // in their global config, so the global and system config are hidden here.
+// runExec does not pass that variable on, so a `git` script first on PATH sets
+// it and runs the real git.
 async function asAnotherOwner<T>(fn: () => Promise<T>): Promise<T> {
-  const keys = ["GIT_TEST_ASSUME_DIFFERENT_OWNER", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] as const;
+  const bin = join(root, "another-owner-bin");
+  await mkdir(bin, { recursive: true });
+  const script = `#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec '${REAL_GIT}' "$@"\n`;
+  await writeFile(join(bin, "git"), script, { mode: 0o755 });
+  const keys = ["PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] as const;
   const previous = keys.map((key) => process.env[key]);
-  process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+  process.env.PATH = `${bin}:${process.env.PATH}`;
   process.env.GIT_CONFIG_GLOBAL = "/dev/null";
   process.env.GIT_CONFIG_NOSYSTEM = "1";
   try {
