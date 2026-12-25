@@ -217,7 +217,7 @@ const FLOWS: Flow[] = [
     request: ["POST", "deploy"],
     started: [
       ["hook pre_update", 1],
-      ["git pull origin main", 1],
+      ["git pull origin refs/heads/main", 1],
       [`${COMPOSE} build`, 1],
       [`${COMPOSE} up -d`, 1],
       ["hook post_update", 1],
