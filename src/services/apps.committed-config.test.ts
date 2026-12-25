@@ -1,6 +1,7 @@
 /**
  * End to end over a real git checkout: what a deploy and a rollback execute
- * comes from the commit, not from the working tree.
+ * comes from the commit, not from the working tree, and which ref of the
+ * remote a deploy takes a branch name for.
  *
  * Real services, real engine, real config loaders and real `git` (rev-parse,
  * cat-file, pull, reset) against repositories created under the OS temp
@@ -58,10 +59,12 @@ vi.mock("../deploy/preflight.js", async () => {
 });
 
 import { deployApp, deployAppStreaming, getAppDetail, listApps, rollbackApp } from "./apps.js";
+import { clearUpstreamCache, upstreamTuning } from "./upstream.js";
+import { api } from "../api/routes.js";
 import { env } from "../config/env.js";
 import { RelayConfigError } from "../config/relay.js";
 import { runExec, runShell } from "../deploy/exec.js";
-import { resetOperationLockForTests } from "../deploy/engine.js";
+import { resetOperationLockForTests, type DeployResult } from "../deploy/engine.js";
 
 const mockRunExec = vi.mocked(runExec);
 const mockRunShell = vi.mocked(runShell);
@@ -157,6 +160,8 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
       ["GIT_CONFIG_GLOBAL", "/dev/null"],
       ["GIT_CONFIG_NOSYSTEM", "1"],
       ["GIT_TERMINAL_PROMPT", "0"],
+      // Local remotes only: nothing here may reach the network.
+      ["GIT_ALLOW_PROTOCOL", "file"],
     ] as const) {
       savedEnv[key] = process.env[key];
       process.env[key] = value;
@@ -204,6 +209,7 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     originalAppsDir = env.APPS_DIR;
     hooks.afterGit = undefined;
     resetOperationLockForTests();
+    clearUpstreamCache();
     mockRunExec.mockClear();
     mockRunShell.mockClear();
   });
@@ -213,6 +219,151 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     env.APPS_DIR = originalAppsDir;
     resetOperationLockForTests();
     await rm(root, { recursive: true, force: true });
+  });
+
+  function request(path: string, init: RequestInit = {}) {
+    const headers = { Authorization: `Bearer ${env.AUTH_TOKEN}`, "Content-Type": "application/json" };
+    return api.fetch(new Request(`http://test${path}`, { ...init, headers }));
+  }
+
+  function postDeploy(body: object, stream: boolean, app = "myapp") {
+    const query = stream ? "?stream=true" : "";
+    return request(`/apps/${app}/deploy${query}`, { method: "POST", body: JSON.stringify(body) });
+  }
+
+  /** The DeployResult of a 200 answer: the `result` field, or the stream's `done` event. */
+  async function deployResult(res: Response, stream: boolean): Promise<DeployResult> {
+    if (!stream) return ((await res.json()) as { result: DeployResult }).result;
+    const done = (await res.text()).split("\n\n").find((block) => block.startsWith("event: done\n"));
+    return JSON.parse(done!.split("\ndata: ")[1]!);
+  }
+
+  async function upstreamOfApp() {
+    const res = await request("/apps/myapp");
+    return ((await res.json()) as { app: { upstream: unknown } }).app.upstream;
+  }
+
+  it.each([
+    { mode: "plain", stream: false, given: "no branch", body: {} },
+    { mode: "plain", stream: false, given: "branch main", body: { branch: "main" } },
+    { mode: "stream", stream: true, given: "no branch", body: {} },
+    { mode: "stream", stream: true, given: "branch main", body: { branch: "main" } },
+  ])("a tag named main on the remote: a $mode deploy with $given takes the branch's commit and hooks", async ({ stream, body }) => {
+    await createApp({ ".relay.yml": relayYml({}) });
+    const onBranch = await publish({ ".relay.yml": relayYml({ post_update: ["echo branch-post"] }) }, "on main");
+    git(seed, "checkout", "-q", "-b", "side");
+    await writeFile(join(seed, ".relay.yml"), relayYml({ post_update: ["echo tag-post"] }));
+    commitAll(seed, "on the tag");
+    git(seed, "tag", "main");
+    git(seed, "push", "-q", "origin", "refs/tags/main");
+
+    expect(await upstreamOfApp()).toMatchObject({ branch: "main", remoteHead: onBranch, state: "behind" });
+
+    const res = await postDeploy(body, stream);
+
+    expect(res.status).toBe(200);
+    expect(await deployResult(res, stream)).toMatchObject({ success: true, commitAfter: onBranch });
+    expect(git(appDir, "rev-parse", "HEAD")).toBe(onBranch);
+    expect(shellCommands()).toEqual(["echo branch-post"]);
+  });
+
+  // With such a tag, git's abbreviated name of HEAD reads `heads/main`.
+  it("a tag named main in the checkout: upstream and deploy still follow the branch main", async () => {
+    await createApp({ ".relay.yml": relayYml({}) });
+    git(appDir, "tag", "main");
+    const second = await publish({ "app.txt": "v2\n" }, "second");
+
+    expect(await upstreamOfApp()).toMatchObject({ branch: "main", remoteHead: second, state: "behind" });
+
+    const res = await postDeploy({}, false);
+
+    expect(await deployResult(res, false)).toMatchObject({ success: true, commitAfter: second });
+  });
+
+  const hookApp = { ".relay.yml": relayYml({ pre_update: ["echo committed-pre"] }) };
+  const commandApp = { ".relay.yml": relayYml({ command: "echo committed-command" }) };
+  const branchCases = [
+    { what: "a full ref", config: hookApp, app: "myapp", branch: "refs/heads/main", status: 400, error: /^Invalid branch name: .*not a full ref/ },
+    { what: "a name the remote does not have", config: hookApp, app: "myapp", branch: "nope", status: 400, error: /^No branch 'nope' on remote origin$/ },
+    { what: "the name of a tag", config: hookApp, app: "myapp", branch: "v1", status: 400, error: /^No branch 'v1' on remote origin$/ },
+    { what: "a name git cannot use for a ref", config: hookApp, app: "myapp", branch: "a..b", status: 400, error: /^No branch 'a\.\.b' on remote origin$/ },
+    { what: "a missing name, in command mode", config: commandApp, app: "myapp", branch: "nope", status: 400, error: /^No branch 'nope' on remote origin$/ },
+    { what: "a missing name, for an unknown app", config: hookApp, app: "ghost", branch: "nope", status: 404, error: /ghost/ },
+    { what: "a missing name, with an uncommitted config", config: { "app.txt": "v1\n" }, app: "myapp", branch: "nope", status: 404, error: /not committed/ },
+    { what: "a branch of the remote", config: hookApp, app: "myapp", branch: "main", status: 200, error: undefined },
+  ];
+
+  it.each(
+    [false, true].flatMap((stream) => branchCases.map((c) => ({ ...c, stream, mode: stream ? "stream" : "plain" }))),
+  )("$mode deploy, branch is $what: answers $status", async ({ config, app, branch, status, error, stream }) => {
+    const first = await createApp(config);
+    if (!(".relay.yml" in config)) await writeFile(join(appDir, ".relay.yml"), PLANTED);
+    git(seed, "tag", "v1");
+    git(seed, "push", "-q", "origin", "refs/tags/v1");
+    mockRunExec.mockClear();
+
+    const res = await postDeploy({ branch }, stream, app);
+
+    expect(res.status).toBe(status);
+    if (error === undefined) {
+      expect(await deployResult(res, stream)).toMatchObject({ success: true });
+      expect(shellCommands()).toEqual(["echo committed-pre"]);
+      return;
+    }
+    expect(((await res.json()) as { error: string }).error).toMatch(error);
+    expect(shellCommands()).toEqual([]);
+    expect(gitSubcommands()).not.toContain("pull");
+    // A full ref is refused from the value alone.
+    if (branch.startsWith("refs/")) expect(gitSubcommands()).toEqual([]);
+    expect(mockRunExec.mock.calls.filter(([command]) => command === "docker")).toEqual([]);
+    expect(git(appDir, "rev-parse", "HEAD")).toBe(first);
+  });
+
+  // Only a definite "not there" refuses; everything else is left to the pull.
+  const unrefused = [
+    { what: "origin is unreachable", body: { branch: "main" }, gone: "origin", success: false },
+    { what: "the branch lookup times out", body: { branch: "main" }, gone: "none", success: true },
+    // Only a branch the request names is looked up.
+    { what: "no branch is given and origin lost the checked-out one", body: {}, gone: "branch", success: false },
+  ];
+
+  it.each(
+    [false, true].flatMap((stream) => unrefused.map((c) => ({ ...c, stream, mode: stream ? "stream" : "plain" }))),
+  )("$mode deploy when $what: no 400, the deploy runs", async ({ body, gone, success, stream }) => {
+    await createApp(hookApp);
+    const origin = resolve(root, "origin.git");
+    if (gone === "origin") await rm(origin, { recursive: true, force: true });
+    if (gone === "branch") git(origin, "update-ref", "-d", "refs/heads/main");
+    const lookupTimeout = upstreamTuning.lsRemoteTimeoutMs;
+    if (gone === "none") upstreamTuning.lsRemoteTimeoutMs = 1;
+    mockRunExec.mockClear();
+    try {
+      const res = await postDeploy(body, stream);
+
+      expect(res.status).toBe(200);
+      const result = await deployResult(res, stream);
+      expect(result.success).toBe(success);
+      if (!success) expect(result.steps.at(-1)).toMatchObject({ name: "git pull", status: "failure" });
+      if (gone === "none") {
+        const lookup = mockRunExec.mock.calls.findIndex(([, args]) => args[0] === "ls-remote");
+        expect(await mockRunExec.mock.results[lookup]!.value).toMatchObject({ killReason: "timeout" });
+      }
+    } finally {
+      upstreamTuning.lsRemoteTimeoutMs = lookupTimeout;
+    }
+  });
+
+  it("deploys a branch pushed after the upstream check cached it as missing", async () => {
+    await createApp(hookApp);
+    git(appDir, "checkout", "-q", "-b", "topic");
+    expect(await upstreamOfApp()).toMatchObject({ state: "unknown", reason: "branch 'topic' not found on remote origin" });
+
+    const second = await publish({ "app.txt": "v2\n" }, "second");
+    git(seed, "push", "-q", "origin", "main:refs/heads/topic");
+    const res = await postDeploy({ branch: "topic" }, false);
+
+    expect(res.status).toBe(200);
+    expect(await deployResult(res, false)).toMatchObject({ success: true, commitAfter: second });
   });
 
   it("runs the committed pre_update and post_update while an edited, uncommitted .relay.yml sits in the working tree", async () => {
@@ -273,7 +424,7 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
   it("stops at read commit, before any hook or pull, when git cannot read HEAD at the start of a deploy", async () => {
     await createApp({ ".relay.yml": relayYml({ pre_update: ["echo committed-pre"] }) });
     hooks.afterGit = async (args, cwd) => {
-      if (args.includes("--abbrev-ref")) await writeFile(join(cwd, ".git", "HEAD"), "ref: refs/heads/gone\n");
+      if (args.includes("--symbolic-full-name")) await writeFile(join(cwd, ".git", "HEAD"), "ref: refs/heads/gone\n");
     };
 
     const result = await deployApp("myapp");
