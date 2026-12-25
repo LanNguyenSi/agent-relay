@@ -257,7 +257,15 @@ grep -vE '^[[:space:]]*(#|$)' "$RELAY_DIR/.env" | sed 's/=.*//' \
   | grep -vxE '[[:space:]]*(export[[:space:]]+)?(AUTH_TOKEN|APPS_DIR|PORT)[[:space:]]*'
 ```
 
-For each name that is not in the table, move the line into the `.env` of the app that needs it (`APPS_DIR/<app>/.env`), where `docker compose` reads it for interpolation and builds. A hook does not load that file by itself: have it read the value from there, or set the value in the hook command. On a host where an app compose file referenced `AUTH_TOKEN`, `PORT` or `APPS_DIR`, also rotate the relay token (see "Rotating the token" below and [docs/security.md](security.md#environment-of-the-processes-the-relay-starts)).
+The command reads only the relay's `.env` file. A variable set in the `environment:` block of the relay's compose file, or in the shell of a relay started without a container, reached the children too; `docker exec agent-relay node -e 'console.log(Object.keys(process.env).join(" "))'` lists the names, without values, that the running relay container has.
+
+For each name that is not in the table (`COMPOSE_PROJECT_NAME` is copied instead, see below), move the line into the `.env` of the app that needs it (`APPS_DIR/<app>/.env`), where `docker compose` reads it for interpolation and builds. A hook does not load that file by itself: have it read the value from there, or set the value in the hook command. Moving a line there does not help for a git client setting such as `GIT_SSL_NO_VERIFY`, because git does not read that file. Put git settings in git config (`GIT_CONFIG_GLOBAL` and the numbered `GIT_CONFIG_*` variables are passed on) and docker client settings in the docker config.
+
+`COMPOSE_PROJECT_NAME` needs a step before the first deploy with this version: if the relay's environment sets it, **copy** it into the `.env` of each affected app, and leave the relay's own line in place, because the relay's compose project still reads it. When the project name changes, `docker compose up` starts a second project beside the running one, with new, empty named volumes.
+
+An app that relied on the relay's `AUTH_TOKEN`, `PORT` or `APPS_DIR` without a value of its own no longer gets one: `${AUTH_TOKEN}` renders blank with only a `docker compose` warning, and a bare `- AUTH_TOKEN` entry stays unset. The command above leaves out these three names, so before upgrading, search the compose files of your apps for them and set each in that app's `.env`.
+
+On a host where an app compose file referenced `AUTH_TOKEN`, `PORT` or `APPS_DIR`, or where a hook or custom command may have recorded or forwarded its environment, also rotate the relay token (see "Rotating the token" below and [docs/security.md](security.md#environment-of-the-processes-the-relay-starts)).
 
 ## Runtime state and troubleshooting
 

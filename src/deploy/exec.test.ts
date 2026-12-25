@@ -315,8 +315,9 @@ describe("runExec: the child's environment", () => {
     "AUTH_TOKEN", "PORT", "APPS_DIR", "OPERATOR_SETTING", "RELAY_BUILD_CACHE_KEEP", "NODE_OPTIONS",
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
     "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PROFILES", "COMPOSE_ENV_FILES",
-    // Near misses of listed names: no prefix or suffix match.
+    // Near misses of listed names: no prefix, suffix or case-insensitive match.
     "GIT_TOKEN", "DOCKER_PASSWORD", "LC_OPERATOR", "GIT_CONFIG_KEY_", "GIT_CONFIG_KEY_1_X", "MY_PATH",
+    "USER_PASSWORD", "DOCKER_CONFIG_JSON", "X_GIT_CONFIG_KEY_0", "docker_host",
   ];
 
   it("has the listed variables of the relay process and no other", async () => {

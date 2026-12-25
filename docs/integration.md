@@ -276,7 +276,7 @@ Comments and every line that `GET` skips are removed on write, so a `GET` follow
 
 An app's keys may have the same names as the relay's own variables (`AUTH_TOKEN`, `PORT`, `APPS_DIR`): the relay does not pass its own to `docker compose`, which therefore interpolates the app's values. A name that the relay does pass on, such as `TZ` (the list is in [docs/operations.md](operations.md#environment-of-hooks-git-and-docker)), still takes precedence over the same key here.
 
-Earlier relay versions passed their whole environment on, so a compose file that referenced `AUTH_TOKEN`, `PORT` or `APPS_DIR` received the relay's value instead of the one written here. On a host where an app compose file referenced these names, rotate the relay token and deploy that app again (see [docs/security.md](security.md#environment-of-the-processes-the-relay-starts)).
+Earlier relay versions passed their whole environment on, so a compose file that referenced `AUTH_TOKEN`, `PORT` or `APPS_DIR` received the relay's value instead of the one written here. Every hook and custom command received the relay token as well. On a host where an app compose file referenced these names, or where a hook or custom command may have recorded or forwarded its environment, rotate the relay token, and deploy an app that referenced them again (see [docs/security.md](security.md#environment-of-the-processes-the-relay-starts)).
 
 ```json
 { "entries": [ { "key": "AUTH_TOKEN", "value": "s3cr3t" } ] }
