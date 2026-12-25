@@ -111,7 +111,7 @@ describe("serializeEnv", () => {
       { key: "B", value: "with space" },
       { key: "C", value: 'with"quote' },
       { key: "D", value: "with\\backslash" },
-      { key: "E", value: "$dollar\r\nsecond" },
+      { key: "E", value: "$dollar\r\nsecond\r" },
     ]);
     expect(out).toBe(
       [
@@ -119,7 +119,7 @@ describe("serializeEnv", () => {
         'B="with space"',
         'C="with\\"quote"',
         'D="with\\\\backslash"',
-        'E="\\$dollar\\r\\nsecond"',
+        'E="\\$dollar\\r\\nsecond\\r"',
         "",
       ].join("\n"),
     );

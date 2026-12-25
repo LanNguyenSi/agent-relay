@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- **A value stored through the env API is the value the container receives.** `PUT /api/apps/:name/env` escapes `$`, `\`, `"` and line breaks inside double quotes, so Docker Compose reads values literally, and `GET` decodes the same escapes. A NUL character, an unpaired surrogate, or a set of entries whose file would exceed 1 MiB is answered `400` and the previous `.env` stays. Upgrade note: a `.env` written earlier with a `$` in a value keeps giving containers the shortened value until the next `PUT` rewrites it; the next deploy after that gives them the full value, so a database initialised with the shortened password will refuse it (see [docs/integration.md](docs/integration.md)).
+- **A value stored through the env API is the value the container receives.** `PUT /api/apps/:name/env` escapes `$`, `\`, `"` and line breaks inside double quotes, so Docker Compose reads values literally, and `GET` decodes the same escapes. A NUL character, an unpaired surrogate, or a set of entries whose file would exceed 1 MiB is answered `400` and the previous `.env` stays. Upgrade note: a `.env` written earlier with a `$` in a value keeps giving containers the shortened value until the next `PUT` rewrites it; the next deploy after that gives them the full value, so a database initialised with the shortened password will refuse it. References to other variables and `$$` in any existing `.env`, also one written by `PUT`, become literal at the first `PUT` of any key; send the resolved value instead (see [docs/integration.md](docs/integration.md)).
 
 ### Security
 

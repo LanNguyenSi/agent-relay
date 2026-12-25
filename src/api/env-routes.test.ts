@@ -50,6 +50,7 @@ const LITERAL_VALUES: [string, string][] = [
   ["doubled and trailing dollar signs", "a$$b$"],
   ["double quotes", 'say "hi"'],
   ["single quotes", "it's 'quoted'"],
+  ["a whole value in single quotes", "'wrapped'"],
   ["a whole value in quotes", '"wrapped"'],
   ["backslashes", "C:\\new\\temp\\"],
   ["backslash sequences as text", "\\n \\t \\$ \\\\n \\z"],
@@ -57,12 +58,24 @@ const LITERAL_VALUES: [string, string][] = [
   ["surrounding spaces", "  padded  "],
   ["a line break", "first\nSECOND=injected"],
   ["a CRLF break and a tab", "a\r\n\tb"],
+  ["several LF and CRLF breaks", "-----BEGIN KEY-----\nabc\nX=1\n\r\nd\r\ne\n"],
   ["other control characters", "a\x07\b\f\vb"],
   ["non-ASCII text and a surrogate pair", "gr\u00fcn \u{1F600}"],
   ["an empty value", ""],
 ];
 
 const execFileAsync = promisify(execFile);
+
+// Each compose test makes a version call and a `config` call; its own timeout
+// lies above the sum of both call timeouts.
+const COMPOSE_TEST_TIMEOUT_MS = 60_000;
+
+function composeAvailable(): Promise<boolean> {
+  return execFileAsync("docker", ["compose", "version"], { timeout: 10_000 }).then(
+    () => true,
+    () => false,
+  );
+}
 
 // Runs the real `docker compose config` (no daemon needed) on the app dir and
 // returns the service environment. `config` prints every `$` doubled.
@@ -297,17 +310,16 @@ describe("/api/apps/:name/env literal values", () => {
     ["an unescaped dollar sign", '"a$b"', "a$b"],
     ["single quotes", "'a\\nb\\$c'", "a\\nb\\$c"],
     ["no quotes", "a\\nb", "a\\nb"],
+    ["a lone double quote", '"', '"'],
+    ["a lone single quote", "'", "'"],
+    ["a quoted value followed by a comment", '"a" # c', '"a" # c'],
   ])("GET reads %s", async (_label, raw, value) => {
     await writeFile(resolve(dir, ".env"), `V=${raw}\n`, "utf8");
     expect(await getEntries()).toEqual([{ key: "V", value }]);
   });
 
   it("docker compose reads stored values unchanged, via env_file and interpolation", async (ctx) => {
-    const available = await execFileAsync("docker", ["compose", "version"]).then(
-      () => true,
-      () => false,
-    );
-    if (!available) ctx.skip("`docker compose version` failed: no compose binary to compare with");
+    if (!(await composeAvailable())) ctx.skip("`docker compose version` failed: no compose binary to compare with");
     const entries = LITERAL_VALUES.map(([, value], i) => ({ key: `V${i}`, value }));
     expect((await putEnv(entries)).status).toBe(200);
     const expected = Object.fromEntries(
@@ -317,14 +329,10 @@ describe("/api/apps/:name/env literal values", () => {
       ]),
     );
     expect(await composeEnvironment(dir, entries.map((e) => e.key))).toEqual(expected);
-  });
+  }, COMPOSE_TEST_TIMEOUT_MS);
 
   it("docker compose decodes hand-written double-quoted escapes as GET does", async (ctx) => {
-    const available = await execFileAsync("docker", ["compose", "version"]).then(
-      () => true,
-      () => false,
-    );
-    if (!available) ctx.skip("`docker compose version` failed: no compose binary to compare with");
+    if (!(await composeAvailable())) ctx.skip("`docker compose version` failed: no compose binary to compare with");
     await writeFile(
       resolve(dir, ".env"),
       'V="\\\\ \\" \\$ \\n \\r \\t \\a \\b \\f \\v \\z \\\' \\x41 \\101 \\\\n"\n',
@@ -332,7 +340,7 @@ describe("/api/apps/:name/env literal values", () => {
     );
     const [entry] = await getEntries();
     expect((await composeEnvironment(dir, ["V"])).V).toBe(entry!.value);
-  });
+  }, COMPOSE_TEST_TIMEOUT_MS);
 
   // Entries whose file is exactly `bytes` long: 32 lines `Knn=xxx...\n`.
   function entriesOfSize(bytes: number): Entry[] {

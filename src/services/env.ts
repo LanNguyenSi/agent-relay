@@ -25,8 +25,8 @@ export interface EnvEntry {
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-// The escapes Compose decodes inside a double-quoted value; any other
-// backslash sequence stays as written.
+// The escapes Compose decodes inside a double-quoted value. Other sequences
+// stay as written; Compose's `\0` plus octal digits form is not mirrored.
 const ENV_ESCAPES: Record<string, string> = {
   "\\": "\\",
   '"': '"',
