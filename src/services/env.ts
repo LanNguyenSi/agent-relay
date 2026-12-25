@@ -2,9 +2,10 @@
  * Read and write .env files for managed apps.
  *
  * Deliberately minimal: a flat list of key=value entries, one per line. No
- * support for multi-line values, export prefixes, or quoted interpolation —
- * the panel surfaces a plain key/value editor and the .env format we emit is
- * the canonical Compose-compatible subset (https://docs.docker.com/compose/environment-variables/env-file/).
+ * support for export prefixes or interpolation: the panel surfaces a plain
+ * key/value editor, so values are literal. The .env format we emit is a
+ * Compose-compatible subset (https://docs.docker.com/compose/environment-variables/env-file/);
+ * line breaks in a value are written as escapes, so it stays on one line.
  *
  * Known limitation: only well-formed `KEY=VALUE` lines survive a read→write
  * round-trip. Comments, blank lines, `export KEY=VALUE` lines, lines whose
@@ -24,6 +25,21 @@ export interface EnvEntry {
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+// The escapes Compose decodes inside a double-quoted value; any other
+// backslash sequence stays as written.
+const ENV_ESCAPES: Record<string, string> = {
+  "\\": "\\",
+  '"': '"',
+  $: "$",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  a: "\x07",
+  b: "\b",
+  f: "\f",
+  v: "\v",
+};
+
 // Parse a .env file. Silently skips blank and comment lines. Lines that do
 // not match `KEY=VALUE` are skipped as well — a noisy parser would make the
 // panel refuse to open existing real-world .env files.
@@ -38,12 +54,14 @@ export function parseEnv(contents: string): EnvEntry[] {
     const key = line.slice(0, eq).trim();
     if (!ENV_KEY.test(key)) continue;
     let value = line.slice(eq + 1);
-    // Strip a single pair of surrounding quotes if present — matches docker
-    // compose's own parser.
-    if (
-      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
-      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
-    ) {
+    // Strip a single pair of surrounding quotes if present. Escapes are
+    // decoded inside double quotes only, in one pass, so that an escaped
+    // backslash followed by `n` does not turn into a line break.
+    if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+      value = value
+        .slice(1, -1)
+        .replace(/\\([\\"$nrtabfv])/g, (_, c: string) => ENV_ESCAPES[c]!);
+    } else if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
       value = value.slice(1, -1);
     }
     entries.push({ key, value });
@@ -52,13 +70,22 @@ export function parseEnv(contents: string): EnvEntry[] {
 }
 
 // Serialize entries back to canonical .env. Values containing whitespace or
-// shell metacharacters are double-quoted with `"` and `\` escaped; everything
-// else is emitted bare.
+// shell metacharacters are double-quoted with `\`, `"`, `$`, line feed and
+// carriage return escaped, so Compose reads them literally; everything else is
+// emitted bare. A value the file cannot carry is refused.
 export function serializeEnv(entries: EnvEntry[]): string {
   const out: string[] = [];
   for (const { key, value } of entries) {
     if (!ENV_KEY.test(key)) {
       throw new Error(`Invalid env key: ${JSON.stringify(key)}`);
+    }
+    // No process environment can hold a NUL character.
+    if (value.includes("\0")) {
+      throw new Error(`Value for ${key} contains a NUL character`);
+    }
+    // Writing an unpaired surrogate as UTF-8 would replace it.
+    if (/\p{Surrogate}/u.test(value)) {
+      throw new Error(`Value for ${key} contains an unpaired surrogate`);
     }
     out.push(`${key}=${quoteIfNeeded(value)}`);
   }
@@ -70,7 +97,13 @@ function quoteIfNeeded(value: string): string {
   // quotes, backslashes, or shell metacharacters. Otherwise double-quote and
   // escape.
   if (/^[A-Za-z0-9_./:@+-]*$/.test(value)) return value;
-  return '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  const escaped = value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, "\\$")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r");
+  return '"' + escaped + '"';
 }
 
 // The read cap for an app `.env`: 1 MiB. An env file the panel can edit fits
@@ -174,13 +207,18 @@ async function sweepStaleEnvTmp(dir: string): Promise<void> {
 // its target: the link is just a file in the app checkout and the secrets
 // land in a fresh regular file the relay owns. A failed write removes the
 // temp file it created (best effort, by its exact path) and rethrows; stale
-// temp files of earlier crashed writes are swept first.
+// temp files of earlier crashed writes are swept first. A body larger than
+// ENV_MAX_BYTES is refused before the temp file is created: readAppEnv would
+// not read it back.
 export async function writeAppEnv(name: string, entries: EnvEntry[]): Promise<void> {
   const dir = await safeAppDir(name);
   const path = resolve(dir, ".env");
   await sweepStaleEnvTmp(dir);
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   const body = serializeEnv(entries);
+  if (Buffer.byteLength(body, "utf8") > ENV_MAX_BYTES) {
+    throw new Error("The .env file would exceed 1 MiB; reduce the number or size of the values");
+  }
   const handle = await open(tmp, "wx", 0o600);
   try {
     await handle.chmod(0o600);
