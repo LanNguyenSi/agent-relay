@@ -41,6 +41,10 @@ const mockLoadRelayConfig = vi.mocked(loadRelayConfig);
 const mockLoadHeadRelayConfig = vi.mocked(loadHeadRelayConfig);
 const mockRunPreflightChecks = vi.mocked(runPreflightChecks);
 
+// The mocked git where a test does not care: every query answers one commit id,
+// and `cat-file -t` answers that it is a commit.
+const gitAnswer = (args: string[]) => ({ stdout: args[0] === "cat-file" ? "commit\n" : "abc123\n", stderr: "", exitCode: 0 });
+
 describe("validateBranch", () => {
   it("accepts well-formed branch names", () => {
     expect(validateBranch("main")).toBe("main");
@@ -551,7 +555,7 @@ describe("rollbackApp — preflight gate", () => {
     mockLoadHeadRelayConfig.mockResolvedValue(fakeConfig);
     // A rollback must not read the working-tree .relay.yml at all.
     mockLoadRelayConfig.mockRejectedValue(new Error("rollbackApp read the working-tree .relay.yml"));
-    mockRunExec.mockResolvedValue({ stdout: "abc123\n", stderr: "", exitCode: 0 });
+    mockRunExec.mockImplementation(async (_cmd, args) => gitAnswer(args));
   });
 
   afterEach(async () => {
@@ -595,7 +599,7 @@ describe("rollbackApp — preflight gate", () => {
   it("tags a git reset --hard that exits non-zero as phase after_reset (the tree may be partly rewritten)", async () => {
     mockRunExec.mockImplementation(async (cmd, args) => {
       if (cmd === "git" && args[0] === "reset") return { stdout: "", stderr: "unable to unlink", exitCode: 128 };
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return gitAnswer(args);
     });
 
     const err = await rollbackApp("myapp", "abc1234").catch((e: unknown) => e);
@@ -605,34 +609,37 @@ describe("rollbackApp — preflight gate", () => {
     expect(rollbackPhaseOf(err)).toBe("after_reset");
   });
 
-  it("tags a target that fails git rev-parse --verify as phase before_reset and never runs the reset", async () => {
+  // A git failure says nothing about the commit either: for a hex value, no
+  // match is an empty answer and not an error.
+  it.each([
+    { subcommand: "rev-parse" },
+    { subcommand: "cat-file" },
+  ])("reports a failed $subcommand target lookup as not looked up, before_reset, with no reset", async ({ subcommand }) => {
     mockRunExec.mockImplementation(async (cmd, args) => {
-      if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--verify") {
-        return { stdout: "", stderr: "bad revision", exitCode: 128 };
+      if (cmd === "git" && args[0] === subcommand && args[1] !== "HEAD") {
+        return { stdout: "", stderr: "bad object", exitCode: 128 };
       }
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return gitAnswer(args);
     });
 
     const err = await rollbackApp("myapp", "abc1234").catch((e: unknown) => e);
 
-    expect((err as Error).message).toContain("Rollback failed: unknown commit 'abc1234'");
+    expect((err as Error).message).toBe(`Rollback failed: commit 'abc1234' not looked up: git ${subcommand} failed: bad object`);
     expect(rollbackPhaseOf(err)).toBe("before_reset");
     expect(mockRunExec.mock.calls.find(([cmd, args]) => cmd === "git" && args[0] === "reset")).toBeUndefined();
-    // The verify must peel to a commit: without ^{commit} a blob or tree SHA
-    // would pass, the reset would then fail, and the error would be after_reset.
-    const verifyCall = mockRunExec.mock.calls.find(([cmd, args]) => cmd === "git" && args[1] === "--verify");
-    expect(verifyCall?.[1]).toEqual(["rev-parse", "--verify", "abc1234^{commit}"]);
   });
 
   // A lookup a limit ended says nothing about the commit: the message names the
   // limit, and nothing is changed.
   it.each([
-    { limit: "the time limit", exitCode: 130, killReason: "timeout" as const, shows: "git rev-parse timed out after 30000 ms" },
-    { limit: "the output limit", exitCode: 1, killReason: "maxbuffer" as const, shows: "git rev-parse exceeded the output limit" },
-  ])("fails a target lookup cut off by $limit as before_reset, naming the limit", async ({ exitCode, killReason, shows }) => {
+    { subcommand: "rev-parse", limit: "the time limit", exitCode: 130, killReason: "timeout" as const, shows: "git rev-parse timed out after 30000 ms" },
+    { subcommand: "rev-parse", limit: "the output limit", exitCode: 1, killReason: "maxbuffer" as const, shows: "git rev-parse exceeded the output limit" },
+    { subcommand: "cat-file", limit: "the time limit", exitCode: 130, killReason: "timeout" as const, shows: "git cat-file timed out after 30000 ms" },
+  ])("fails a $subcommand target lookup cut off by $limit as before_reset, naming the limit", async ({ subcommand, exitCode, killReason, shows }) => {
+    const isLookup = (args: string[]) => args[0] === subcommand && args[1] !== "HEAD";
     mockRunExec.mockImplementation(async (cmd, args) => {
-      if (cmd === "git" && args[1] === "--verify") return { stdout: "", stderr: "", exitCode, killReason };
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      if (cmd === "git" && isLookup(args)) return { stdout: "", stderr: "", exitCode, killReason };
+      return gitAnswer(args);
     });
 
     const err = await rollbackApp("myapp", "abc1234").catch((e: unknown) => e);
@@ -640,8 +647,8 @@ describe("rollbackApp — preflight gate", () => {
     expect((err as Error).message).toBe(`Rollback failed: commit 'abc1234' not looked up: ${shows}`);
     expect(rollbackPhaseOf(err)).toBe("before_reset");
     expect(mockRunExec.mock.calls.find(([cmd, args]) => cmd === "git" && args[0] === "reset")).toBeUndefined();
-    const verifyCall = mockRunExec.mock.calls.find(([cmd, args]) => cmd === "git" && args[1] === "--verify");
-    expect(verifyCall?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
+    const lookup = mockRunExec.mock.calls.find(([cmd, args]) => cmd === "git" && isLookup(args));
+    expect(lookup?.[3]).toEqual({ timeoutMs: 30_000 }); // COMPOSE_QUERY_TIMEOUT_MS
   });
 
   it("tags an unknown app (before any git call) as phase before_reset", async () => {
@@ -655,7 +662,7 @@ describe("rollbackApp — preflight gate", () => {
     mockRunPreflightChecks.mockResolvedValue({ passed: true, checks: [] });
     mockRunExec.mockImplementation(async (cmd, args) => {
       if (cmd === "docker" && args.includes("build")) return { stdout: "", stderr: "boom", exitCode: 1 };
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return gitAnswer(args);
     });
 
     const err = await rollbackApp("myapp").catch((e: unknown) => e);
@@ -668,7 +675,7 @@ describe("rollbackApp — preflight gate", () => {
     mockRunPreflightChecks.mockResolvedValue({ passed: true, checks: [] });
     mockRunExec.mockImplementation(async (cmd, args) => {
       if (cmd === "docker" && args.includes("up")) return { stdout: "", stderr: "boom", exitCode: 1 };
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return gitAnswer(args);
     });
 
     const err = await rollbackApp("myapp").catch((e: unknown) => e);
@@ -696,21 +703,18 @@ describe("rollbackApp — preflight gate", () => {
     );
   }
 
-  it("caps the git rev-parse --verify stderr in the unknown-commit message", async () => {
+  it.each([
+    { message: "unknown-commit", target: "HEAD~1", query: "--verify", prefix: "Rollback failed: unknown commit 'HEAD~1': " },
+    { message: "failed-lookup", target: "abc1234", query: "--disambiguate=abc1234", prefix: "Rollback failed: commit 'abc1234' not looked up: git rev-parse failed: " },
+  ])("caps the target lookup stderr in the $message message", async ({ target, query, prefix }) => {
     mockRunExec.mockImplementation(async (cmd, args) => {
-      if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--verify") {
-        return { stdout: "", stderr: LONG_STDERR, exitCode: 128 };
-      }
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      if (cmd === "git" && args[1] === query) return { stdout: "", stderr: LONG_STDERR, exitCode: 128 };
+      return gitAnswer(args);
     });
 
-    const err = await rollbackApp("myapp", "abc1234").catch((e: unknown) => e);
+    const err = await rollbackApp("myapp", target).catch((e: unknown) => e);
 
-    expectCappedMessage(
-      (err as Error).message,
-      `Rollback failed: unknown commit 'abc1234': `,
-      LONG_STDERR,
-    );
+    expectCappedMessage((err as Error).message, prefix, LONG_STDERR);
   });
 
   it("caps the git reset --hard stderr in the rollback failure message", async () => {
@@ -718,7 +722,7 @@ describe("rollbackApp — preflight gate", () => {
       if (cmd === "git" && args[0] === "reset") {
         return { stdout: "", stderr: LONG_STDERR, exitCode: 128 };
       }
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return gitAnswer(args);
     });
 
     const err = await rollbackApp("myapp", "abc1234").catch((e: unknown) => e);
@@ -732,7 +736,7 @@ describe("rollbackApp — preflight gate", () => {
       if (cmd === "docker" && args.includes("build")) {
         return { stdout: "", stderr: LONG_STDERR, exitCode: 1 };
       }
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return gitAnswer(args);
     });
 
     const err = await rollbackApp("myapp").catch((e: unknown) => e);
@@ -746,7 +750,7 @@ describe("rollbackApp — preflight gate", () => {
       if (cmd === "docker" && args.includes("up")) {
         return { stdout: "", stderr: LONG_STDERR, exitCode: 1 };
       }
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return gitAnswer(args);
     });
 
     const err = await rollbackApp("myapp").catch((e: unknown) => e);
@@ -902,7 +906,7 @@ describe("rollbackApp — on-disk marker", () => {
     env.APPS_DIR = appsDir;
     mockLoadHeadRelayConfig.mockResolvedValue(fakeConfig);
     mockLoadRelayConfig.mockRejectedValue(new Error("rollbackApp read the working-tree .relay.yml"));
-    mockRunExec.mockResolvedValue({ stdout: "abc123\n", stderr: "", exitCode: 0 });
+    mockRunExec.mockImplementation(async (_cmd, args) => gitAnswer(args));
     mockRunPreflightChecks.mockResolvedValue(passedPreflight);
   });
 
@@ -920,7 +924,7 @@ describe("rollbackApp — on-disk marker", () => {
         seenDuringReset = await markerFiles();
         contentDuringReset = JSON.parse(await readFile(resolve(appsDir, seenDuringReset[0]!), "utf-8"));
       }
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return gitAnswer(args);
     });
 
     const before = Date.now();
@@ -962,7 +966,7 @@ describe("rollbackApp — on-disk marker", () => {
       if (cmd === "git" && args[0] === "reset") {
         marked = JSON.parse(await readFile(resolve(appsDir, (await markerFiles())[0]!), "utf-8"));
       }
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return gitAnswer(args);
     });
 
     const result = await rollbackApp("myapp", "abc1234");
@@ -989,7 +993,7 @@ describe("rollbackApp — on-disk marker", () => {
       outcome: "a thrown reset failure",
       setup: () =>
         mockRunExec.mockImplementation(async (cmd, args) =>
-          cmd === "git" && args[0] === "reset" ? { stdout: "", stderr: "unable to unlink", exitCode: 128 } : { stdout: "abc123\n", stderr: "", exitCode: 0 },
+          cmd === "git" && args[0] === "reset" ? { stdout: "", stderr: "unable to unlink", exitCode: 128 } : gitAnswer(args),
         ),
       run: () => rollbackApp("myapp", "abc1234").catch((e: unknown) => e),
     },
@@ -997,7 +1001,7 @@ describe("rollbackApp — on-disk marker", () => {
       outcome: "a thrown compose build failure",
       setup: () =>
         mockRunExec.mockImplementation(async (cmd, args) =>
-          cmd === "docker" && Array.isArray(args) && args.includes("build") ? { stdout: "", stderr: "boom", exitCode: 1 } : { stdout: "abc123\n", stderr: "", exitCode: 0 },
+          cmd === "docker" && Array.isArray(args) && args.includes("build") ? { stdout: "", stderr: "boom", exitCode: 1 } : gitAnswer(args),
         ),
       run: () => rollbackApp("myapp").catch((e: unknown) => e),
     },
@@ -1017,21 +1021,21 @@ describe("rollbackApp — on-disk marker", () => {
     after?: () => void;
   }
 
-  // The unknown-commit row also lists the marker files from inside the mocked
-  // `git rev-parse --verify` call: a marker written before the verify and
+  // The failed-lookup row also lists the marker files from inside the mocked
+  // target lookup call: a marker written before the lookup and
   // removed again on the abort would be invisible to a check that only looks
   // after rollbackApp has returned.
-  const unknownCommitRow = (): NoMarkerRow => {
+  const failedLookupRow = (): NoMarkerRow => {
     const seenAtVerify: string[][] = [];
     return {
-      why: "an unknown commit (git rev-parse --verify fails)",
+      why: "a failed target lookup",
       setup: () =>
         mockRunExec.mockImplementation(async (cmd, args) => {
-          if (cmd === "git" && args[0] === "rev-parse" && args[1] === "--verify") {
+          if (cmd === "git" && args[1] === "--disambiguate=abc1234") {
             seenAtVerify.push(await markerFiles());
             return { stdout: "", stderr: "bad revision", exitCode: 128 };
           }
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return gitAnswer(args);
         }),
       run: () => rollbackApp("myapp", "abc1234"),
       after: () => expect(seenAtVerify).toEqual([[]]),
@@ -1045,7 +1049,7 @@ describe("rollbackApp — on-disk marker", () => {
       setup: () => {},
       run: () => rollbackApp("myapp", "main"),
     },
-    unknownCommitRow(),
+    failedLookupRow(),
   ];
 
   it.each(noMarkerRows)("writes no marker when the rollback fails before the reset because of $why", async ({ setup, run, after }) => {

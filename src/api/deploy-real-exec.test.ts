@@ -253,7 +253,7 @@ const FLOWS: Flow[] = [
     relayYml: () => ({}),
     request: ["POST", "rollback"],
     started: [
-      ["git reset --no-recurse-submodules --hard HEAD~1", 1],
+      ["git reset --no-recurse-submodules --hard ", 1],
       [`${COMPOSE} build`, 1],
       [`${COMPOSE} up -d`, 1],
     ],

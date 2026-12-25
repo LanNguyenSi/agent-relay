@@ -166,7 +166,7 @@ Rollback an app to a previous commit, rebuild, and restart. Runs `git reset --ha
 
 | Body field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `to_commit` | `string` | `HEAD~1` | Target commit SHA (hex, 4-40 chars) or `HEAD~N` |
+| `to_commit` | `string` | `HEAD~1` | Target commit: its id or the start of it (hex, 4-40 chars), or `HEAD~N`. A hex value counts only as a commit id, never as a tag or branch name: exactly one commit must start with it (trees, blobs and tag objects with that start are ignored). No commit, several commits, or more than 32 objects with that start answer `400` |
 | `deployId` (body) or `X-Deploy-Id` (header) | `string` | none | Optional correlation id, same rules and 400 behaviour as on `POST /api/apps/:name/deploy`; stored on the rollback's history entry |
 
 Response is one of two `200` shapes:
@@ -180,7 +180,7 @@ While a relay self-update runs, a rollback returns `409 { "error" }` and records
 
 A JSON body that is not an object (`null`, a number, a string, a boolean or an array) returns `400 { "error": "Request body must be a JSON object" }` before the rollback runs and records no history entry. A missing body is read as an empty object, as is a body that is not valid JSON.
 
-A rollback failure that isn't a blocked preflight (bad commit ref, `compose build`/`up` failure, …) still returns `400 { "error": "..." }`, not either shape above. The error body additionally carries `"phase": "before_reset" | "after_reset"`: `before_reset` means HEAD did not move and the working tree was not touched (unknown app, a commit ref that fails `git rev-parse --verify`, or a lookup of it cut off by the 30 s read-query limit or the output limit, in which case the message names the limit instead of calling the commit unknown); `after_reset` means a `git reset --hard` was attempted or succeeded, so a failure (the reset failing part-way, invalid `.relay.yml` at the target, `compose build`/`up` failure) can leave the working tree or the running app broken. The field is additive (also present on the `404` for a `.relay.yml` error); older relays omit it, and clients should treat a missing phase as `before_reset`.
+A rollback failure that isn't a blocked preflight (bad commit ref, `compose build`/`up` failure, …) still returns `400 { "error": "..." }`, not either shape above. The error body additionally carries `"phase": "before_reset" | "after_reset"`: `before_reset` means HEAD did not move and the working tree was not touched (unknown app, a `to_commit` that does not stand for exactly one commit, or a lookup of it that was cut off by the 30 s read-query limit or the output limit, or that git failed on, in which case the message says the commit was not looked up, naming the limit or git's error, instead of calling it unknown); `after_reset` means a `git reset --hard` was attempted or succeeded, so a failure (the reset failing part-way, invalid `.relay.yml` at the target, `compose build`/`up` failure) can leave the working tree or the running app broken. The field is additive (also present on the `404` for a `.relay.yml` error); older relays omit it, and clients should treat a missing phase as `before_reset`.
 
 ### `GET /api/apps/:name/logs`
 
@@ -339,7 +339,7 @@ Rollback an app to a previous commit, rebuild, and restart. When the write of th
 | Input | Type | Required | Description |
 |-------|------|----------|-------------|
 | `app` | `string` | Yes | App directory name |
-| `to_commit` | `string` | No | Target commit SHA or `HEAD~N` (default: `HEAD~1`) |
+| `to_commit` | `string` | No | Target commit id or the start of it (4-40 hex characters, never read as a tag or branch name; exactly one commit must start with it), or `HEAD~N` (default: `HEAD~1`) |
 
 ### `relay_logs`
 

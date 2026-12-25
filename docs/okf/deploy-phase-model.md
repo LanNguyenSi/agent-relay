@@ -3,7 +3,7 @@ type: invariant
 title: Deploy preflight phase model — which checks run when, and rollback's config source
 description: runPreflightChecks splits its 9 checks across pre-pull/post-pull/all phases by when each check has signal; force bypasses only non-critical checks; only (PR #73) restricts the battery to named checks regardless of phase, skipping the excluded checks' runExec calls entirely rather than just discarding their results — both rollback gates use it to run only the three critical rollback checks; auto-rollback always reruns against prePullConfig/preCommandConfig, never the post-pull reloaded config, even when the new commit disabled rollback, while the standalone rollbackApp re-reads .relay.yml from the commit it resets to.
 tags: [deploy, preflight, phases, rollback, force, only]
-timestamp: 2026-12-25T17:45:06Z
+timestamp: 2026-12-25T17:56:59Z
 sources:
   - src/deploy/preflight.ts
   - src/deploy/engine.ts
@@ -53,11 +53,11 @@ Every `rollbackIfEnabled` call site passes the config captured **before** the mu
 
 This is deliberate, not an oversight: `rollback: boolean` is read from whichever config is passed to `rollbackIfEnabled` (`engine.ts:948#"if (!config.rollback) {"`), and the engine always passes the pre-mutation one on purpose. A commit that ships a broken app **and** flips `rollback: false` in the same commit does not get to disable its own safety net — the pre-pull value of `rollback` (from the last-known-good commit) governs whether the *current* deploy's rollback fires; the new `rollback: false` only takes effect starting with the *next* deploy. Regression-pinned by `src/deploy/engine.test.ts` "rollback boolean honors pre-pull config, not post-pull" (`engine.test.ts:508#"rollback boolean honors pre-pull config"`). The same reasoning is why `rollbackIfEnabled`'s rebuild/restart steps use the pre-pull `compose_file` too, and why the health check that closes the rollback (step `rollback: health check`, run after a successful `compose up` through the same `runHealthCheck` a deploy uses) probes the pre-pull `health`, `health_port` and `compose_file`, not the post-pull ones (pinned for every pull-path rollback trigger, reload failure, compose build, compose up, post_update and the forward health check, by the `it.each` "probes with the pre-deploy health path, port and compose_file" in `engine.test.ts`): `git reset --hard` restores the OLD tree, where the OLD `compose_file` is the one on disk — regression-pinned by a separate test, "rolls back using pre-pull compose_file when reload fails" (`engine.test.ts:479-505#"expect(rollbackBuildCalls.at(-1)?.[1]).toContain("`, rationale comment at `engine.test.ts:495-497#"// NEW compose_file path may not exist."`).
 
-The standalone rollback (`rollbackApp`, `src/services/apps.ts:414-537#"return { success: true, commitBefore, commitAfter }"`, behind `POST /api/apps/:name/rollback` and the MCP `relay_rollback` tool) works the other way: after `git reset --hard` it re-reads `.relay.yml` from the target commit, out of the commit object and not from the working tree (`apps.ts:487-498#"const config = await loadHeadRelayConfig(dir)"`) and uses that config for its preflight gate and for `compose build`/`up` (`apps.ts:513-529#"up.exitCode !== 0"`).
+The standalone rollback (`rollbackApp`, `src/services/apps.ts:417-584#"return { success: true, commitBefore, commitAfter }"`, behind `POST /api/apps/:name/rollback` and the MCP `relay_rollback` tool) works the other way: after `git reset --hard` it re-reads `.relay.yml` from the target commit, out of the commit object and not from the working tree (`apps.ts:534-545#"const config = await loadHeadRelayConfig(dir)"`) and uses that config for its preflight gate and for `compose build`/`up` (`apps.ts:560-576#"up.exitCode !== 0"`).
 
 ## Rollback gates on `only` three checks, not `phase`'s whole battery
 
-Both rollback call sites — `rollbackApp` (`services/apps.ts:513-519`) and
+Both rollback call sites — `rollbackApp` (`services/apps.ts:560-566`) and
 the auto-rollback path `rollbackIfEnabled` (`engine.ts:960-965#"only: ROLLBACK_CRITICAL_CHECKS,"`) — pass
 `phase: "all", force: true` **and** `only: ROLLBACK_CRITICAL_CHECKS`
 (`preflight.ts:77-81#"COMPOSE_DRIFT_CHECK_NAME,"`), where `ROLLBACK_CRITICAL_CHECKS` is exactly
@@ -89,7 +89,7 @@ report) and by the `only` assertions in both `apps.test.ts`'s and
 
 ## Command-mode deploys and the standalone/MCP preflight view
 
-Command-mode (`.relay.yml` with a `command:` field) has no natural pre/post-pull split — the command is opaque, so `customCommandDeploy` runs preflight once, pre-command, with no `phase` argument (`engine.ts:612#"const preflight = await runPreflightChecks({ appDir, config: preCommandConfig"`), which defaults to `"all"`. The same default applies to the two read-only entry points that inspect current disk state without deploying: `runPreflight` in `src/services/apps.ts:565-569` (backing both the standalone `GET /api/apps/:name/preflight` HTTP route and the MCP `relay_preflight` tool) calls `runPreflightChecks({ appDir, config })` with no `phase`, so it always runs the full 9-check battery against whatever is on disk right now.
+Command-mode (`.relay.yml` with a `command:` field) has no natural pre/post-pull split — the command is opaque, so `customCommandDeploy` runs preflight once, pre-command, with no `phase` argument (`engine.ts:612#"const preflight = await runPreflightChecks({ appDir, config: preCommandConfig"`), which defaults to `"all"`. The same default applies to the two read-only entry points that inspect current disk state without deploying: `runPreflight` in `src/services/apps.ts:612-616` (backing both the standalone `GET /api/apps/:name/preflight` HTTP route and the MCP `relay_preflight` tool) calls `runPreflightChecks({ appDir, config })` with no `phase`, so it always runs the full 9-check battery against whatever is on disk right now.
 
 ## The in-flight marker starts where the deploy starts changing things
 

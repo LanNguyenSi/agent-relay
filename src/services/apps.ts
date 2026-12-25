@@ -141,6 +141,8 @@ async function resolveSymlinkChain(base: string, raw: string, depth = 0): Promis
 
 const APP_NAME = /^[a-zA-Z0-9_-]+$/;
 const COMMIT_REF = /^[a-fA-F0-9]{4,40}$|^HEAD~\d{1,3}$/;
+// The most objects of one id prefix a rollback asks the type of.
+const MAX_COMMIT_CANDIDATES = 32;
 const SERVICE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 // The BRANCH_NAME regex moved to ./branch-name.ts so src/deploy/engine.ts
 // can validate the auto-detected branch without importing this module.
@@ -227,7 +229,8 @@ export async function safeAppDir(name: string): Promise<string> {
 }
 
 export function validateCommitRef(ref: string): string {
-  if (!COMMIT_REF.test(ref)) throw new Error("Invalid commit reference");
+  // The route hands over the body value as parsed: it need not be a string.
+  if (typeof ref !== "string" || !COMMIT_REF.test(ref)) throw new Error("Invalid commit reference");
   return ref;
 }
 
@@ -393,8 +396,8 @@ export interface RollbackResult {
 
 /**
  * Where a rollback failed relative to `git reset --hard`. `before_reset`: HEAD
- * did not move and the working tree was not touched (unknown app, bad ref
- * that fails `git rev-parse --verify`). `after_reset`: a reset was attempted
+ * did not move and the working tree was not touched (unknown app, a target
+ * that does not stand for one commit). `after_reset`: a reset was attempted
  * or succeeded, so any failure from that point (the reset itself failing
  * part-way, invalid .relay.yml at the target, compose build/up) can leave the
  * working tree or the running app broken. Surfaced as an additive `phase` field on the HTTP error
@@ -439,31 +442,75 @@ async function readHeadCommit(dir: string): Promise<string> {
   return read.exitCode === 0 ? read.stdout.trim() : "";
 }
 
+/** One read-only git query of the rollback target lookup; its stdout. */
+async function queryTarget(target: string, subcommand: "cat-file" | "rev-parse", args: string[], dir: string): Promise<string> {
+  const read = await runGit(subcommand, args, dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  // A lookup cut off at a limit, or one git failed on, says nothing about
+  // whether the commit exists.
+  if (read.killReason) {
+    const limit = read.killReason === "timeout"
+      ? `timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`
+      : "exceeded the output limit";
+    throw new Error(`Rollback failed: commit '${target}' not looked up: git ${subcommand} ${limit}`);
+  }
+  if (read.exitCode !== 0) {
+    // `--verify` exits non-zero for a revision that names no commit. The other
+    // queries only do so when git itself fails: no match is an empty answer.
+    const failure = args[0] === "--verify"
+      ? `unknown commit '${target}': `
+      : `commit '${target}' not looked up: git ${subcommand} failed: `;
+    throw new Error(`Rollback failed: ${failure}` + capStepOutput(read.stderr));
+  }
+  return read.stdout.trim();
+}
+
+/**
+ * The full id of the commit a rollback target stands for. A hex value counts
+ * only as an object id or the start of one: `--disambiguate` lists objects and
+ * never looks at refs, so a tag or branch with the same name has no say. Only
+ * `HEAD~N` is handed to git as a revision.
+ */
+async function resolveRollbackTarget(target: string, dir: string): Promise<string> {
+  if (target.startsWith("HEAD~")) {
+    return queryTarget(target, "rev-parse", ["--verify", `${target}^{commit}`], dir);
+  }
+
+  const listed = await queryTarget(target, "rev-parse", [`--disambiguate=${target}`], dir);
+  const candidates = listed.split("\n").filter(Boolean);
+  if (candidates.length > MAX_COMMIT_CANDIDATES) {
+    throw new Error(`Rollback failed: ambiguous commit '${target}': too many objects start with it, give more characters`);
+  }
+  const commits: string[] = [];
+  for (const id of candidates) {
+    if (await queryTarget(target, "cat-file", ["-t", id], dir) === "commit") commits.push(id);
+  }
+  const [commit, ...others] = commits;
+  if (commit === undefined) {
+    throw new Error(`Rollback failed: unknown commit '${target}': no commit has this id`);
+  }
+  if (others.length > 0) {
+    throw new Error(`Rollback failed: ambiguous commit '${target}': more than one commit starts with it, give more characters`);
+  }
+  return commit;
+}
+
 async function rollbackAppInner(
   name: string,
   toCommit: string | undefined,
   markReset: () => void,
 ): Promise<RollbackResult | RollbackBlockedResult> {
   const dir = await safeAppDir(name);
-  const target = toCommit ? validateCommitRef(toCommit) : "HEAD~1";
+  // Only a missing, null or empty value takes the default: any other falsy
+  // value from a request body is refused like every malformed one.
+  const target = (toCommit ?? "") === "" ? "HEAD~1" : validateCommitRef(toCommit!);
 
   const commitBefore = await readHeadCommit(dir);
 
-  // Verify the target resolves to a commit BEFORE touching the tree, so an
-  // unknown ref fails as before_reset with nothing modified. This also comes
+  // Resolve the target to a commit BEFORE touching the tree, so an unknown or
+  // ambiguous value fails as before_reset with nothing modified. This also comes
   // before the marker is written: a rollback that cannot name its target never
   // starts to change anything and so leaves no marker.
-  const verify = await runGit("rev-parse", ["--verify", `${target}^{commit}`], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
-  // A lookup cut off at a limit says nothing about whether the commit exists.
-  if (verify.killReason) {
-    const limit = verify.killReason === "timeout"
-      ? `timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`
-      : "exceeded the output limit";
-    throw new Error(`Rollback failed: commit '${target}' not looked up: git rev-parse ${limit}`);
-  }
-  if (verify.exitCode !== 0) {
-    throw new Error(`Rollback failed: unknown commit '${target}': ` + capStepOutput(verify.stderr));
-  }
+  const commit = await resolveRollbackTarget(target, dir);
 
   // The rollback is about to change the working tree: leave a marker before the
   // first reset (see the deploy marker in deploy/engine.ts), so a relay that
@@ -481,7 +528,7 @@ async function rollbackAppInner(
     // non-zero (or is killed by the step timeout) can already have rewritten
     // part of the working tree, so any failure from here on is after_reset.
     markReset();
-    const checkout = await runGit("reset", ["--hard", target], dir);
+    const checkout = await runGit("reset", ["--hard", commit], dir);
     if (checkout.exitCode !== 0) throw new Error("Rollback failed: " + capStepOutput(checkout.stderr));
 
     // Reload .relay.yml against the tree `git reset --hard` just moved to —
