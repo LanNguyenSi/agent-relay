@@ -6,7 +6,7 @@ import { deploy, stepExecOptions, capStepOutput, DeployConflictError, acquireOpe
 import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } from "../deploy/preflight.js";
 import { runExec } from "../deploy/exec.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "../deploy/timeouts.js";
-import { getUpstreamWithin, upstreamTuning, type UpstreamInfo } from "./upstream.js";
+import { getUpstreamWithin, lsRemoteBranch, upstreamTuning, type UpstreamInfo } from "./upstream.js";
 import { validateBranch as validateBranchName } from "./branch-name.js";
 // Preflight used to run here before git pull. That meant a commit that
 // *fixed* a broken .relay.yml (wrong compose_file, missing `command:`,
@@ -241,6 +241,19 @@ export function validateBranch(branch: string): string {
   return validateBranchName(branch);
 }
 
+/** A `branch` given in a deploy request that `origin` has no branch of. */
+export class UnknownBranchError extends Error {}
+
+/**
+ * Refuse a requested branch that `origin` does not have, before the pull, any
+ * hook or container. Only a definite answer refuses: after a failed or
+ * timed-out lookup the deploy goes on, and its pull step reports the remote.
+ */
+export async function assertBranchOnRemote(dir: string, branch: string): Promise<void> {
+  const remote = await lsRemoteBranch(dir, branch);
+  if (remote.absent) throw new UnknownBranchError(`No branch '${branch}' on remote origin`);
+}
+
 export function clampLogLines(lines?: number): number {
   const floored = Math.floor(lines ?? 50);
   return !Number.isFinite(floored) || floored < 1 ? 50 : Math.min(floored, MAX_LOG_LINES);
@@ -321,9 +334,14 @@ export async function deployApp(name: string, options?: { branch?: string; force
   // An untracked or uncommitted `.relay.yml` fails here as a RelayConfigError,
   // before any hook runs.
   const config = await loadHeadRelayConfig(dir);
+  if (branch) await assertBranchOnRemote(dir, branch);
   return deploy({ appDir: dir, config, branch, force: options?.force });
 }
 
+/**
+ * The stream route's deploy. A caller that passes a `branch` runs
+ * assertBranchOnRemote first, while it can still answer with a status code.
+ */
 export async function deployAppStreaming(
   name: string,
   options?: { branch?: string; force?: boolean; heldOperation?: ActiveOperation },

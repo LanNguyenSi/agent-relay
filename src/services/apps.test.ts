@@ -1295,11 +1295,17 @@ describe("deployApp and deployAppStreaming: the deploy config is the committed o
     });
 
     it(`${label}: a valid branch with a committed config pulls that branch`, async () => {
+      mockRunExec.mockImplementation(async (_command, args) => ({
+        stdout: args[0] === "ls-remote" ? `${"a".repeat(40)}\trefs/heads/release/v1\n` : "abc123\n",
+        stderr: "",
+        exitCode: 0,
+      }));
+
       const result = await run("release/v1");
 
       expect(result.success).toBe(true);
       const pull = mockRunExec.mock.calls.find(([command, args]) => command === "git" && args[0] === "pull");
-      expect(pull?.[1]).toEqual(["pull", "origin", "release/v1"]);
+      expect(pull?.[1]).toEqual(["pull", "origin", "refs/heads/release/v1"]);
     });
   }
 });

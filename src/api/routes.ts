@@ -59,7 +59,7 @@ function resolveDeployId(headerValue: string | undefined, body: unknown): Deploy
   return { ok: true, deployId: headerValue ?? (bodyValue as string | undefined) };
 }
 
-type BranchResult = { ok: true } | { ok: false; error: string };
+type BranchResult = { ok: true; branch?: string } | { ok: false; error: string };
 
 /** Validate the optional `branch` body field the same way the deploy service does. */
 function resolveBranch(body: unknown): BranchResult {
@@ -68,8 +68,7 @@ function resolveBranch(body: unknown): BranchResult {
   if (!branch) return { ok: true }; // absent or empty: the engine uses the checked-out branch
   if (typeof branch !== "string") return { ok: false, error: "Invalid branch name" };
   try {
-    apps.validateBranch(branch);
-    return { ok: true };
+    return { ok: true, branch: apps.validateBranch(branch) };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "Invalid branch name" };
   }
@@ -216,9 +215,12 @@ api.post("/apps/:name/deploy", async (c) => {
       heldOperation = lock.entry;
       releaseStreamLock = lock.release;
       const dir = await apps.safeAppDir(name); await loadHeadRelayConfig(dir);
+      // After the config load, so an unknown app stays a 404.
+      if (branchResult.branch) await apps.assertBranchOnRemote(dir, branchResult.branch);
     } catch (err) {
       releaseStreamLock?.();
       if (err instanceof RelayConfigError) return c.json({ error: err.message }, 404);
+      if (err instanceof apps.UnknownBranchError) return c.json({ error: err.message }, 400);
       if (err instanceof apps.DeployConflictError) return c.json({ error: err.message }, 409); throw err;
     }
     let cancelled = false;
@@ -298,6 +300,7 @@ api.post("/apps/:name/deploy", async (c) => {
     return c.json({ deploy: record, result });
   } catch (err) {
     if (err instanceof RelayConfigError) return c.json({ error: err.message }, 404);
+    if (err instanceof apps.UnknownBranchError) return c.json({ error: err.message }, 400);
     if (err instanceof apps.DeployConflictError) return c.json({ error: err.message }, 409); throw err;
   }
 });

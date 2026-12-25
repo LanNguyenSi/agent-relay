@@ -2,7 +2,7 @@ import { loadHeadRelayConfig, RelayConfigError, type RelayConfig } from "../conf
 import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } from "./preflight.js";
 import { runExec, runShell, type ExecOptions, type ExecResult } from "./exec.js";
 import { APPS_DIR_WRITE_TIMEOUT_MS, COMPOSE_QUERY_TIMEOUT_MS, waitUpTo } from "./timeouts.js";
-import { validateBranch } from "../services/branch-name.js";
+import { branchRef, headBranch } from "../services/branch-name.js";
 import { boundedEscapedExcerpt } from "../config/git-failure.js";
 import { recordInterrupted } from "../services/history.js";
 import { env } from "../config/env.js";
@@ -358,9 +358,10 @@ export async function deploy(
     let branch = options.branch;
     let branchUnread: string | undefined;
     if (!branch) {
-      const branchResult = await runExec("git", ["rev-parse", "--abbrev-ref", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+      // The full name: the abbreviated one reads `heads/<name>` when a tag has the branch's name.
+      const branchResult = await runExec("git", ["rev-parse", "--symbolic-full-name", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
       // Text printed by a failed read is no branch name. No "main" fallback: the validated pull step rejects an empty one.
-      branch = branchResult.exitCode === 0 ? branchResult.stdout.trim() : "";
+      branch = branchResult.exitCode === 0 ? headBranch(branchResult.stdout.trim()) : "";
       if (branchResult.killReason === "timeout") branchUnread = `Branch not read: git rev-parse timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`;
     }
     const steps: DeployStep[] = [];
@@ -478,10 +479,10 @@ async function defaultFlowDeploy(
     }
   }
 
-  // Git pull (branch validated as argv builds: an invalid one fails this step, no pull runs)
+  // Git pull of the branch's full ref (built with the argv: an invalid name fails this step, no pull runs)
   const pullStep = await runStep("git pull", async () => {
     if (branchUnread) throw new Error(branchUnread);
-    return runExec("git", ["pull", "origin", validateBranch(branch)], appDir, stepExecOptions(prePullConfig));
+    return runExec("git", ["pull", "origin", branchRef(branch)], appDir, stepExecOptions(prePullConfig));
   });
   emit(pullStep);
   if (pullStep.status === "failure") {

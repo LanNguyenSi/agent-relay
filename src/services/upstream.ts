@@ -1,4 +1,5 @@
 import { runExec } from "../deploy/exec.js";
+import { branchRef, headBranch, validateBranch } from "./branch-name.js";
 
 /**
  * Per-app upstream info: is the deployed checkout still at the head of the
@@ -37,13 +38,14 @@ export const upstreamTuning = {
   detailBudgetMs: 3_000,
 };
 
-const BRANCH_NAME = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const SHA = /^[0-9a-f]{40}$/;
 
 interface RemoteOutcome {
   remoteHead: string | null;
   checkedAt: string | null;
   reason?: string;
+  /** True only when `origin` answered and has no such branch. */
+  absent?: boolean;
   expiresAt: number;
 }
 
@@ -74,8 +76,9 @@ async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-async function lsRemote(appDir: string, branch: string): Promise<RemoteOutcome> {
-  const ref = `refs/heads/${branch}`;
+/** Ask `origin` for the head of a branch. Uncached: a deploy must see a branch pushed a second ago. */
+export async function lsRemoteBranch(appDir: string, branch: string): Promise<RemoteOutcome> {
+  const ref = branchRef(branch);
   const res = await withSlot(() =>
     runExec("git", ["ls-remote", "origin", ref], appDir, { timeoutMs: upstreamTuning.lsRemoteTimeoutMs }),
   );
@@ -93,7 +96,7 @@ async function lsRemote(appDir: string, branch: string): Promise<RemoteOutcome> 
       return { remoteHead: sha, checkedAt: new Date().toISOString(), expiresAt };
     }
   }
-  return { remoteHead: null, checkedAt: null, reason: `branch '${branch}' not found on remote origin`, expiresAt };
+  return { remoteHead: null, checkedAt: null, absent: true, reason: `branch '${branch}' not found on remote origin`, expiresAt };
 }
 
 function remoteFor(appDir: string, branch: string): Promise<RemoteOutcome> {
@@ -102,7 +105,7 @@ function remoteFor(appDir: string, branch: string): Promise<RemoteOutcome> {
   if (hit && hit.expiresAt > Date.now()) return Promise.resolve(hit);
   const pending = inflight.get(key);
   if (pending) return pending;
-  const p = lsRemote(appDir, branch)
+  const p = lsRemoteBranch(appDir, branch)
     .then((o) => {
       cache.set(key, o);
       return o;
@@ -123,18 +126,21 @@ function unknown(
 export async function getUpstream(appDir: string): Promise<UpstreamInfo> {
   try {
     const local = { timeoutMs: upstreamTuning.localGitTimeoutMs };
-    // The deploy engine pulls the checkout's current branch (`rev-parse
-    // --abbrev-ref HEAD`; the engine rejects an empty or detached result).
-    const b = await runExec("git", ["rev-parse", "--abbrev-ref", "HEAD"], appDir, local);
-    const branchRaw = b.exitCode === 0 ? b.stdout.trim() || "main" : "";
+    // The deploy engine pulls the checkout's current branch, read the same way
+    // (the engine rejects an empty or detached result).
+    const b = await runExec("git", ["rev-parse", "--symbolic-full-name", "HEAD"], appDir, local);
+    const branch = b.exitCode === 0 ? headBranch(b.stdout.trim()) : "";
     const d = await runExec("git", ["rev-parse", "HEAD"], appDir, local);
     const deployedRaw = d.exitCode === 0 ? d.stdout.trim() : "";
     const deployedCommit = SHA.test(deployedRaw) ? deployedRaw : null;
 
-    if (!branchRaw) return unknown({ branch: null, deployedCommit }, "could not determine the checkout branch");
-    if (branchRaw === "HEAD") return unknown({ branch: null, deployedCommit }, "checkout is on a detached HEAD, no branch to compare");
-    if (!BRANCH_NAME.test(branchRaw)) return unknown({ branch: null, deployedCommit }, "checkout branch name is not a valid branch name");
-    const branch = branchRaw;
+    if (!branch) return unknown({ branch: null, deployedCommit }, "could not determine the checkout branch");
+    if (branch === "HEAD") return unknown({ branch: null, deployedCommit }, "checkout is on a detached HEAD, no branch to compare");
+    try {
+      validateBranch(branch);
+    } catch {
+      return unknown({ branch: null, deployedCommit }, "checkout branch name is not a valid branch name");
+    }
     if (!deployedCommit) return unknown({ branch, deployedCommit }, "could not determine the deployed commit");
 
     const remote = await remoteFor(appDir, branch);
