@@ -200,7 +200,8 @@ the host apps directory). There is no database and no queue.
   caller-supplied deploy id. An `interrupted` entry additionally carries `kind`
   (`deploy` or `rollback`) and an internal `markerId`; neither field is present
   on an entry for an operation that ran to an outcome. Written atomically, read
-  once into memory at first use. Callers wait at most 10 s for a write to
+  once into memory at first use (a file that cannot be used is read again on the
+  next call). Callers wait at most 10 s for a write to
   settle; a finished operation is reported with its outcome anyway and the
   record is served from memory until the write lands (a write that then
   fails is logged and leaves the record in memory only until the next

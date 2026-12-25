@@ -8,7 +8,7 @@
  * in-memory `records` cache (which is module-level state).
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtemp, mkdir, chmod, rm, writeFile, readdir, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, chmod, rm, writeFile, readdir, readFile, symlink, readlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join, dirname, basename } from "node:path";
 
@@ -68,6 +68,15 @@ describe("a history file that cannot be used", () => {
     { what: "is JSON but not a list", ...text(JSON.stringify({ deploys: [stored] }), "not a list of entries") },
     { what: "lists an entry without an id", ...text(JSON.stringify([stored, { app: "a" }]), "not a list of entries") },
     { what: "lists a null entry", ...text("[null]", "not a list of entries") },
+    { what: "lists an entry whose id is a number", ...text(JSON.stringify([{ ...stored, id: 7 }]), "not a list of entries") },
+    {
+      what: "is a link to itself",
+      cause: "ELOOP",
+      put: (file: string) => symlink(file, file),
+      left: async (file: string) => basename(await readlink(file)),
+      expected: ".relay-history.json" as unknown,
+      needsNonRoot: false,
+    },
     {
       what: "has no read permission",
       cause: "EACCES",
@@ -116,7 +125,8 @@ describe("a history file that cannot be used", () => {
       expect(await readdir(tmpDir)).toEqual([".relay-history.json"]);
     } finally {
       warn.mockRestore();
-      await chmod(file, 0o700);
+      // Restores the mode a failed row left behind; the link cannot be chmod-ed.
+      await chmod(file, 0o700).catch(() => {});
     }
   });
 
@@ -340,8 +350,7 @@ describe("recordDeploy — deployId", () => {
 
 // save() rewrites the whole file on every record. A plain writeFile that dies
 // halfway (crash, disk full, kill during a deploy) leaves a truncated file
-// behind, which the next load() reads as empty and overwrites, silently losing
-// every earlier record. So save() writes a uniquely named temp file in the
+// behind, which the next load() finds unusable. So save() writes a uniquely named temp file in the
 // target's own directory and renames it over the target: either the old file
 // or the new one is on disk, never a half-written one.
 describe("save: atomic write", () => {
