@@ -248,7 +248,8 @@ export class UnknownBranchError extends Error {}
 /**
  * Refuse a requested branch that `origin` does not have, before the pull, any
  * hook or container. Only a definite answer refuses: after a failed or
- * timed-out lookup the deploy goes on, and its pull step reports the remote.
+ * timed-out lookup the deploy goes on, and its pull step, which looks the branch
+ * up again, fails if it gets no commit either.
  */
 export async function assertBranchOnRemote(dir: string, branch: string): Promise<void> {
   const remote = await lsRemoteBranch(dir, branch);

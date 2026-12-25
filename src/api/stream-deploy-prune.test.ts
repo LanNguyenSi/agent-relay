@@ -65,6 +65,9 @@ interface Step {
   output?: string;
 }
 
+// The mocked checkout is at the commit origin has for its branch.
+const HEAD = "abc123".padEnd(40, "0");
+
 let appsDir: string;
 const heldLocks: Array<() => void> = [];
 
@@ -105,7 +108,8 @@ describe("POST /apps/:name/deploy - build cache prune step", () => {
     process.env.RELAY_BUILD_CACHE_KEEP = "168h";
 
     mockRunExec.mockImplementation(async (command, args) => {
-      if (command === "git" && args.includes("rev-parse")) return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      if (command === "git" && args.includes("rev-parse")) return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
+      if (command === "git" && args[0] === "ls-remote") return { stdout: `${HEAD}\t${args.at(-1)}\n`, stderr: "", exitCode: 0 };
       if (command === "docker" && args.includes("builder")) {
         return { stdout: "Total reclaimed space: 1.5GB\n", stderr: "", exitCode: 0 };
       }

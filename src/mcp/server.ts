@@ -26,10 +26,10 @@ export function createMcpServer(): McpServer {
   // ── relay_deploy ──────────────────────────────────────────
   server.tool(
     "relay_deploy",
-    "Deploy an app: git pull, compose build, compose up, health check. Auto-rollback on failure.",
+    "Deploy an app: git pull (fast-forward only), compose build, compose up, health check. Auto-rollback on failure.",
     {
       app: z.string().min(1).describe("App directory name under APPS_DIR"),
-      branch: z.string().optional().describe("Name of a branch on origin to pull, not a full ref or a tag (default: the app's currently checked-out branch; a detached or unresolvable HEAD fails the deploy)"),
+      branch: z.string().optional().describe("Name of a branch on origin to pull, not a full ref or a tag (default: the app's currently checked-out branch; a detached or unresolvable HEAD fails the deploy). The checkout only moves forward: a branch behind it or diverged from it fails the deploy (use relay_rollback to go back)"),
       force: z.boolean().optional().describe("Skip non-critical preflight checks"),
     },
     async ({ app, branch, force }) => {

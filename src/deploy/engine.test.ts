@@ -77,6 +77,16 @@ const baseConfig: RelayConfig = {
   rollback: true,
 };
 
+// HEAD of the mocked checkout, which is also what the mocked `ls-remote` answers
+// for every branch: a pull that reaches its commit.
+const HEAD = "abc123".padEnd(40, "0");
+
+/** What a mocked command answers when the test says nothing else about it. */
+function gitOrOk(args: string[]) {
+  const stdout = args[0] === "ls-remote" ? `${HEAD}\t${args.at(-1)}\n` : "ok";
+  return { stdout, stderr: "", exitCode: 0 };
+}
+
 // Every test deploys into its own APPS_DIR: a deploy writes its marker file
 // there, and the default directory is shared by whatever else runs in the
 // worker.
@@ -91,9 +101,9 @@ beforeEach(async () => {
   // Default: all runExec calls succeed; git rev-parse returns a commit SHA.
   mockRunExec.mockImplementation(async (command, args) => {
     if (command === "git" && args.includes("rev-parse")) {
-      return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
     }
-    return { stdout: "ok", stderr: "", exitCode: 0 };
+    return gitOrOk(args);
   });
 
   // Default: runShell calls (pre_update / post_update / command) succeed.
@@ -133,7 +143,7 @@ describe("deploy — default flow", () => {
     const result = await deploy({ appDir: "/app", config: baseConfig, branch: "main" });
 
     expect(result.success).toBe(true);
-    expect(result.commitBefore).toBe("abc123");
+    expect(result.commitBefore).toBe(HEAD);
     expect(result.steps.map((s) => s.name)).toEqual([
       "preflight (pre-pull)",
       "git pull",
@@ -191,12 +201,12 @@ describe("deploy — default flow", () => {
   it("stops on git pull failure", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
-      if (command === "git" && args[0] === "pull") {
+      if (command === "git" && args.includes("pull")) {
         return { stdout: "", stderr: "merge conflict", exitCode: 1 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -211,7 +221,7 @@ describe("deploy — default flow", () => {
   it("rolls back on health check failure", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -224,7 +234,7 @@ describe("deploy — default flow", () => {
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
         return { stdout: "", stderr: "", exitCode: 1 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -248,7 +258,7 @@ describe("deploy — default flow", () => {
   it("enriches the health-check failure output with the last probe result and a container-log tail", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -262,7 +272,7 @@ describe("deploy — default flow", () => {
       if (command === "docker" && args.includes("logs")) {
         return { stdout: "app  | Error: could not connect to db\napp  | retrying...\n", stderr: "", exitCode: 0 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -288,7 +298,7 @@ describe("deploy — default flow", () => {
   it("captures a fetch-error probe detail (not just a bare exit code) on health-check failure", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -302,7 +312,7 @@ describe("deploy — default flow", () => {
       if (command === "docker" && args.includes("logs")) {
         return { stdout: "", stderr: "", exitCode: 0 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -314,7 +324,7 @@ describe("deploy — default flow", () => {
   it("does not attempt a container-log fetch when no service was ever running", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -323,7 +333,7 @@ describe("deploy — default flow", () => {
       if (command === "docker" && args.includes("--status")) {
         return { stdout: "", stderr: "", exitCode: 0 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -348,7 +358,7 @@ describe("deploy — default flow", () => {
   it("streams rollback steps via onStep, not just the final result", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -359,7 +369,7 @@ describe("deploy — default flow", () => {
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
         return { stdout: "", stderr: "", exitCode: 1 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const seen: string[] = [];
@@ -386,7 +396,7 @@ describe("deploy — default flow", () => {
   it("skips rollback when disabled", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -397,7 +407,7 @@ describe("deploy — default flow", () => {
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
         return { stdout: "", stderr: "", exitCode: 1 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
     const config: RelayConfig = { ...baseConfig, rollback: false };
 
@@ -508,7 +518,7 @@ describe("deploy — default flow", () => {
       mockLoadRelayConfig.mockResolvedValue(postPull);
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "git" && args.includes("--symbolic-full-name")) {
           return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -519,7 +529,7 @@ describe("deploy — default flow", () => {
         if (command === "docker" && args.includes("node") && args.includes("-e")) {
           return { stdout: "", stderr: "", exitCode: 1 }; // health fails
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config: prePull });
@@ -564,12 +574,12 @@ describe("deploy — default flow", () => {
       mockLoadRelayConfig.mockResolvedValue(postPull);
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "docker" && args.includes("missing/compose.yml") && args.includes("build")) {
           return { stdout: "", stderr: "no such file", exitCode: 1 };
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config: prePull });
@@ -655,12 +665,12 @@ describe("deploy — default flow", () => {
       mockLoadRelayConfig.mockResolvedValue(config);
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "docker" && args.includes("node") && args.includes("-e")) {
           return { stdout: "", stderr: "", exitCode: 1 }; // health fails -> triggers auto-rollback
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config });
@@ -678,7 +688,7 @@ describe("deploy — default flow", () => {
       mockLoadRelayConfig.mockResolvedValue(config);
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "docker" && args.includes("build")) {
           return {
@@ -689,7 +699,7 @@ describe("deploy — default flow", () => {
             killReason: "timeout" as const,
           };
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config });
@@ -704,12 +714,12 @@ describe("deploy — default flow", () => {
       mockLoadRelayConfig.mockResolvedValue(config);
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "docker" && args.includes("build")) {
           return { stdout: "", stderr: "", exitCode: 1, killReason: "timeout" as const };
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config });
@@ -757,12 +767,12 @@ describe("deploy — default flow", () => {
       mockLoadRelayConfig.mockResolvedValue(config);
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "docker" && args.includes("node") && args.includes("-e")) {
           return { stdout: "", stderr: "", exitCode: 1 }; // health fails -> triggers auto-rollback
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config });
@@ -780,7 +790,7 @@ describe("deploy — default flow", () => {
     it("annotates a maxbuffer-killed step with the exact figure derived from maxBufferBytes", async () => {
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "docker" && args.includes("build")) {
           return {
@@ -792,7 +802,7 @@ describe("deploy — default flow", () => {
             killReason: "maxbuffer" as const,
           };
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -813,12 +823,12 @@ describe("deploy — default flow", () => {
 
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "docker" && args.includes("build")) {
           return { stdout: hugeStdout, stderr: "", exitCode: 0 };
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -836,7 +846,7 @@ describe("deploy — default flow", () => {
 
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "docker" && args.includes("build")) {
           return {
@@ -847,7 +857,7 @@ describe("deploy — default flow", () => {
             killReason: "timeout" as const,
           };
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config: { ...baseConfig, step_timeout_seconds: 900 } });
@@ -874,12 +884,12 @@ describe("deploy — default flow", () => {
 
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "docker" && args.includes("build")) {
           throw new Error(hugeMessage);
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -897,12 +907,12 @@ describe("deploy — default flow", () => {
 
       mockRunExec.mockImplementation(async (command, args) => {
         if (command === "git" && args.includes("rev-parse")) {
-          return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+          return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
         }
         if (command === "docker" && args.includes("build")) {
           return { stdout: exactStdout, stderr: "", exitCode: 0 };
         }
-        return { stdout: "ok", stderr: "", exitCode: 0 };
+        return gitOrOk(args);
       });
 
       const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -948,7 +958,7 @@ describe("deploy — auto-rollback preflight gate", () => {
     });
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -959,7 +969,7 @@ describe("deploy — auto-rollback preflight gate", () => {
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
         return { stdout: "", stderr: "", exitCode: 1 }; // health check fails -> triggers auto-rollback
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -990,7 +1000,7 @@ describe("deploy — auto-rollback preflight gate", () => {
   it("runs auto-rollback compose build/up through to completion when preflight passes", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -1001,7 +1011,7 @@ describe("deploy — auto-rollback preflight gate", () => {
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
         return { stdout: "", stderr: "", exitCode: 1 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -1079,7 +1089,7 @@ describe("deploy: auto-rollback health check", () => {
         return { stdout: "", stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -1102,7 +1112,7 @@ describe("deploy: auto-rollback health check", () => {
       if (command === "docker" && args.includes("logs")) {
         return { stdout: "app  | rolled-back container log line\n", stderr: "", exitCode: 0 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
     return state;
   }
@@ -1525,7 +1535,7 @@ describe("deploy — preflight gate", () => {
     expect("blocked" in result && result.blocked).toBe(true);
     // git pull MUST NOT have been invoked.
     const gitPullCall = mockRunExec.mock.calls.find(
-      ([cmd, args]) => cmd === "git" && args[0] === "pull",
+      ([cmd, args]) => cmd === "git" && args.includes("pull"),
     );
     expect(gitPullCall).toBeUndefined();
     // post-pull preflight must NOT have been called either — we
@@ -1595,7 +1605,7 @@ describe("deploy — custom command flow", () => {
   it("rolls back on health failure after custom command", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("--status")) {
         return { stdout: "app\n", stderr: "", exitCode: 0 };
@@ -1603,7 +1613,7 @@ describe("deploy — custom command flow", () => {
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
         return { stdout: "", stderr: "", exitCode: 1 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
     const config: RelayConfig = { ...baseConfig, command: "./deploy.sh" };
 
@@ -1632,7 +1642,7 @@ describe("deploy — custom command flow", () => {
         if (match) probedPath = match[1]!;
         return { stdout: "", stderr: "", exitCode: 0 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: preCommand });
@@ -1722,7 +1732,7 @@ describe("deploy: on-disk marker", () => {
     else {
       const base = mockRunExec.getMockImplementation()!;
       mockRunExec.mockImplementation(async (command, args, cwd, opts) => {
-        if (command === "git" && args[0] === "pull") await snapshot();
+        if (command === "git" && args.includes("pull")) await snapshot();
         return base(command, args, cwd, opts);
       });
     }
@@ -1737,7 +1747,7 @@ describe("deploy: on-disk marker", () => {
     // A deploy marker carries kind "deploy" and an id equal to the uuid in its
     // name (the id the reconcile records the entry against).
     expect(contents).toEqual([
-      { app: "my.app", commitBefore: "abc123", startedAt: expect.any(String), phase, kind: "deploy", id: expect.stringMatching(/^[0-9a-f-]{36}$/) },
+      { app: "my.app", commitBefore: HEAD, startedAt: expect.any(String), phase, kind: "deploy", id: expect.stringMatching(/^[0-9a-f-]{36}$/) },
     ]);
     expect((contents[0] as { id: string }).id).toBe(seen[0]![0]!.slice(".relay-deploy-my.app.".length, -".json".length));
     const startedAt = Date.parse((contents[0] as { startedAt: string }).startedAt);
@@ -1769,7 +1779,7 @@ describe("deploy: on-disk marker", () => {
       setup: () => {
         const base = mockRunExec.getMockImplementation()!;
         mockRunExec.mockImplementation(async (command, args, cwd, opts) =>
-          command === "git" && args[0] === "pull" ? { stdout: "", stderr: "boom", exitCode: 1 } : base(command, args, cwd, opts),
+          command === "git" && args.includes("pull") ? { stdout: "", stderr: "boom", exitCode: 1 } : base(command, args, cwd, opts),
         );
       },
       expectation: "resolves",
@@ -2175,12 +2185,12 @@ describe("deploy - post-deploy build cache prune", () => {
   it("runs no prune after a failed deploy (git pull failure)", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
-      if (command === "git" && args[0] === "pull") {
+      if (command === "git" && args.includes("pull")) {
         return { stdout: "", stderr: "merge conflict", exitCode: 1 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -2193,7 +2203,7 @@ describe("deploy - post-deploy build cache prune", () => {
   it("runs no prune after a rollback (health-check failure)", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -2204,7 +2214,7 @@ describe("deploy - post-deploy build cache prune", () => {
       if (command === "docker" && args.includes("node") && args.includes("-e")) {
         return { stdout: "", stderr: "", exitCode: 1 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -2302,12 +2312,12 @@ describe("deploy - post-deploy build cache prune", () => {
   it("records a non-zero prune exit as a failed step without failing the deploy or rolling back", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("builder")) {
         return { stdout: "", stderr: "permission denied while trying to connect to the Docker daemon socket", exitCode: 1 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig, branch: "main" });
@@ -2323,12 +2333,12 @@ describe("deploy - post-deploy build cache prune", () => {
   it("records a rejected prune call as a failed step without failing the deploy", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("builder")) {
         throw new Error("spawn docker ENOENT");
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig, branch: "main" });
@@ -2352,12 +2362,12 @@ describe("deploy - post-deploy build cache prune", () => {
   it("records a timeout-killed prune as a failed step with the prune's own note, without failing the deploy", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("builder")) {
         return { stdout: "", stderr: "", exitCode: 1, timeoutMs: 120_000, killReason: "timeout" as const };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig, branch: "main" });
@@ -2374,12 +2384,12 @@ describe("deploy - post-deploy build cache prune", () => {
   it("keeps docker's reclaimed-space line in the prune step output", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("builder")) {
         return { stdout: "ID=abc\nTotal: 8.5GB\n\nTotal reclaimed space: 1.23GB\n", stderr: "", exitCode: 0 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig, branch: "main" });
@@ -2469,7 +2479,7 @@ describe("health probe bounds", () => {
   it("counts a timed-out probe exec as a failed attempt and reports the timeout in the failure detail", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -2484,7 +2494,7 @@ describe("health probe bounds", () => {
       if (command === "docker" && args.includes("logs")) {
         return { stdout: "", stderr: "", exitCode: 0 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -2505,7 +2515,7 @@ describe("health probe bounds", () => {
   it("bounds the failure log tail with the shared compose-query timeout and --no-color", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -2519,7 +2529,7 @@ describe("health probe bounds", () => {
       if (command === "docker" && args.includes("logs")) {
         return { stdout: "app  | Error: could not connect to db\n", stderr: "", exitCode: 0 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -2538,7 +2548,7 @@ describe("health probe bounds", () => {
   it("names the log-fetch timeout in the failure output when the tail exec is killed", async () => {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse") && !args.includes("--symbolic-full-name")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
@@ -2553,7 +2563,7 @@ describe("health probe bounds", () => {
         // execFile killed the log fetch: partial output, non-zero exit.
         return { stdout: "app  | partial output line\n", stderr: "", exitCode: 1, killReason: "timeout" as const };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -2593,7 +2603,7 @@ describe("health probe bounds", () => {
     let listCalls = 0;
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("--symbolic-full-name")) return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
-      if (command === "git" && args.includes("rev-parse")) return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      if (command === "git" && args.includes("rev-parse")) return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       if (command === "docker" && args.includes("--status")) {
         listCalls++;
         if (listCalls === 1) {
@@ -2610,7 +2620,7 @@ describe("health probe bounds", () => {
           : { stdout: "PROBE_ERROR=bad", stderr: "", exitCode: 1 };
       }
       if (command === "docker" && args.includes("logs")) return { stdout: "", stderr: "", exitCode: 0 };
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -2627,7 +2637,7 @@ describe("health probe bounds", () => {
     let probeCount = 0;
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("--symbolic-full-name")) return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
-      if (command === "git" && args.includes("rev-parse")) return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      if (command === "git" && args.includes("rev-parse")) return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       if (command === "docker" && args.includes("--status")) {
         // Every list hits the limit; its partial "app" output must be ignored.
         return { stdout: "app\n", stderr: "", exitCode, killReason };
@@ -2637,7 +2647,7 @@ describe("health probe bounds", () => {
         return { stdout: "HTTP_STATUS=200", stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("logs")) return { stdout: "", stderr: "", exitCode: 0 };
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -2687,7 +2697,7 @@ describe("health probe bounds", () => {
     let listCalls = 0;
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("--symbolic-full-name")) return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
-      if (command === "git" && args.includes("rev-parse")) return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+      if (command === "git" && args.includes("rev-parse")) return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       if (command === "docker" && args.includes("--status")) {
         listCalls++;
         // A cut-off list carries a name that must not reach the log tail.
@@ -2699,7 +2709,7 @@ describe("health probe bounds", () => {
         return { stdout: "HTTP_STATUS=503", stderr: "", exitCode: 1 };
       }
       if (command === "docker" && args.includes("logs")) return { stdout: "", stderr: "", exitCode: 0 };
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -2726,13 +2736,13 @@ describe("deploy - branch validation of the auto-detected branch", () => {
         return { stdout: detected, stderr: "", exitCode: 0 };
       }
       if (command === "git" && args.includes("rev-parse")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
   }
   const gitPullCalls = () =>
-    mockRunExec.mock.calls.filter(([c, a]) => c === "git" && a[0] === "pull");
+    mockRunExec.mock.calls.filter(([c, a]) => c === "git" && a.includes("pull"));
 
   for (const [label, detected] of [
     ["a leading dash (git option injection)", "refs/heads/--prune\n"],
@@ -2764,8 +2774,8 @@ describe("deploy - branch validation of the auto-detected branch", () => {
       if (command === "git" && args.includes("--symbolic-full-name")) {
         return { stdout: "mai", stderr: "", exitCode, ...(killReason ? { killReason } : {}) };
       }
-      if (command === "git" && args.includes("rev-parse")) return { stdout: "abc123\n", stderr: "", exitCode: 0 };
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      if (command === "git" && args.includes("rev-parse")) return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
 
     const result = await deploy({ appDir: "/app", config: baseConfig });
@@ -2815,7 +2825,7 @@ describe("deploy - branch validation of the auto-detected branch", () => {
         return { stdout, stderr, exitCode, ...(killReason ? { killReason } : {}) };
       }
       if (cmd === "docker" && args.includes("--status")) return { stdout: "app\n", stderr: "", exitCode: 0 };
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
     const streamed: string[] = [];
     const markers: string[] = [];
@@ -2868,7 +2878,66 @@ describe("deploy - branch validation of the auto-detected branch", () => {
     expect(result.success).toBe(true);
     const pullCall = gitPullCalls();
     expect(pullCall).toHaveLength(1);
-    expect(pullCall[0]![1]).toEqual(["pull", "--no-recurse-submodules", "--no-autostash", "origin", "refs/heads/feat/x"]);
+    expect(pullCall[0]![1]).toEqual([
+      "-c",
+      "branch.feat/x.mergeoptions=",
+      "pull",
+      "--no-recurse-submodules",
+      "--no-autostash",
+      "--ff-only",
+      "--no-rebase",
+      "--strategy=recursive",
+      "origin",
+      HEAD,
+    ]);
+    expect(mockRunExec.mock.calls.find(([, a]) => a[0] === "ls-remote")?.[1]).toEqual(["ls-remote", "origin", "refs/heads/feat/x"]);
+  });
+
+  // Only a full commit id of the asked-for ref is handed to git.
+  it.each([
+    ["an abbreviated id", "abc123"],
+    ["a name", "main"],
+    ["an option", "--upload-pack=x"],
+    ["41 hex digits", "a".repeat(41)],
+  ])("fails the git pull step and runs no git pull when the lookup answers %s", async (_label, answer) => {
+    mockDetectedBranch("refs/heads/main\n");
+    const base = mockRunExec.getMockImplementation()!;
+    mockRunExec.mockImplementation(async (command, args, cwd, opts) =>
+      args[0] === "ls-remote" ? { stdout: `${answer}\trefs/heads/main\n`, stderr: "", exitCode: 0 } : base(command, args, cwd, opts),
+    );
+
+    const result = await deploy({ appDir: "/app", config: baseConfig });
+
+    expect(result.success).toBe(false);
+    expect(result.steps.at(-1)).toMatchObject({
+      name: "git pull",
+      status: "failure",
+      output: expect.stringContaining("no full commit id for branch 'main'"),
+    });
+    expect(gitPullCalls()).toHaveLength(0);
+  });
+
+  // The pull step's own two reads of the checkout: which branch it is on before
+  // the pull, and where HEAD is after it.
+  it.each([
+    { what: "the checked-out branch", read: "--symbolic-full-name", pulls: 0, output: /checked-out branch could not be read/ },
+    { what: "HEAD after the pull", read: "HEAD", pulls: 1, output: /Commit not read: git rev-parse exited with status 128/ },
+  ])("fails the git pull step when $what cannot be read", async ({ read, pulls, output }) => {
+    const base = mockRunExec.getMockImplementation()!;
+    mockRunExec.mockImplementation(async (command, args, cwd, opts) => {
+      const after = read !== "HEAD" || gitPullCalls().length > 0;
+      if (args[0] === "rev-parse" && args.at(-1) === "HEAD" && args.includes(read) && after) {
+        return { stdout: "", stderr: "fatal: bad HEAD", exitCode: 128 };
+      }
+      return base(command, args, cwd, opts);
+    });
+
+    // A requested branch: nothing about the checkout's branch is read before the step.
+    const result = await deploy({ appDir: "/app", config: baseConfig, branch: "main" });
+
+    expect(result.success).toBe(false);
+    expect(result.steps.at(-1)).toMatchObject({ name: "git pull", status: "failure", output: expect.stringMatching(output) });
+    expect(gitPullCalls()).toHaveLength(pulls);
   });
 });
 
@@ -2884,7 +2953,7 @@ describe("deploy - health_retries from .relay.yml", () => {
   function mockFailingProbes() {
     mockRunExec.mockImplementation(async (command, args) => {
       if (command === "git" && args.includes("rev-parse")) {
-        return { stdout: "abc123\n", stderr: "", exitCode: 0 };
+        return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
       }
       if (command === "docker" && args.includes("--status")) {
         return { stdout: "app\n", stderr: "", exitCode: 0 };
@@ -2895,7 +2964,7 @@ describe("deploy - health_retries from .relay.yml", () => {
       if (command === "docker" && args.includes("logs")) {
         return { stdout: "", stderr: "", exitCode: 0 };
       }
-      return { stdout: "ok", stderr: "", exitCode: 0 };
+      return gitOrOk(args);
     });
   }
   const probeCount = () =>
@@ -3038,7 +3107,7 @@ describe("deploy: .relay.yml is re-read from the commit, never from the working 
     expect(mockLoadRelayConfig).toHaveBeenCalledTimes(1);
     expect(mockLoadRelayConfig).toHaveBeenCalledWith("/app");
     const pullIndex = mockRunExec.mock.calls.findIndex(
-      ([command, args]) => command === "git" && args[0] === "pull",
+      ([command, args]) => command === "git" && args.includes("pull"),
     );
     expect(pullIndex).toBeGreaterThanOrEqual(0);
     expect(mockLoadRelayConfig.mock.invocationCallOrder[0]!).toBeGreaterThan(

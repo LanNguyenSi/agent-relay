@@ -222,7 +222,7 @@ const FLOWS: Flow[] = [
     request: ["POST", "deploy"],
     started: [
       ["hook pre_update", 1],
-      ["git pull --no-recurse-submodules --no-autostash origin refs/heads/main", 1],
+      ["git -c branch.main.mergeoptions= pull --no-recurse-submodules --no-autostash --ff-only --no-rebase --strategy=recursive origin ", 1],
       [`${COMPOSE} build`, 1],
       [`${COMPOSE} up -d`, 1],
       ["hook post_update", 1],
@@ -485,6 +485,43 @@ describe("a checkout with a submodule", { timeout: TIMEOUT_MS }, () => {
 
     await row.request(pushed);
 
+    expect(await programsRun()).toEqual([]);
+  });
+
+  // Both sides moved the pointer, and the nested repository is a partial clone:
+  // to merge or rebase the two, git has to fetch the pointed-at commits there.
+  it.each([
+    { key: "pull.rebase", gitConfig: "[pull]\n\trebase = true\n" },
+    { key: "pull.ff", gitConfig: "[pull]\n\tff = true\n" },
+  ])("a diverged checkout fails the deploy without entering the submodule, with $key set", async ({ gitConfig }) => {
+    await addSubmodule();
+    const lib = join(fx.root, "lib");
+    await writeFile(join(lib, "lib.txt"), "local\n");
+    git(lib, "-c", "commit.gpgsign=false", "commit", "-q", "-am", "local");
+    git(fx.appDir, "update-index", "--cacheinfo", `160000,${git(lib, "rev-parse", "HEAD")},${SUBMODULE}`);
+    git(fx.appDir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "local move");
+    const local = git(fx.appDir, "rev-parse", "HEAD");
+    await pushPointerMove("two");
+    await plantRepository();
+    const nested = join(fx.appDir, SUBMODULE, ".git", "config");
+    for (const [key, value] of [
+      ["core.repositoryformatversion", "1"],
+      ["extensions.partialclone", "origin"],
+      ["remote.origin.promisor", "true"],
+    ] as const) {
+      git(fx.appDir, "config", "-f", nested, key, value);
+    }
+    process.env.GIT_CONFIG_GLOBAL = join(fx.root, "gitconfig");
+    await writeFile(process.env.GIT_CONFIG_GLOBAL, gitConfig);
+    expect(await programsRunInACopy(["pull", "--no-recurse-submodules", "--no-autostash", "origin", "refs/heads/main"])).toContain(
+      "uploadpack",
+    );
+
+    const answer = (await api("POST", "deploy", {})) as { result: { success: boolean; steps: { name: string; status: string }[] } };
+
+    expect(answer.result.success).toBe(false);
+    expect(answer.result.steps.at(-1)).toMatchObject({ name: "git pull", status: "failure" });
+    expect(git(fx.appDir, "rev-parse", "HEAD")).toBe(local);
     expect(await programsRun()).toEqual([]);
   });
 

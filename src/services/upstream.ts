@@ -92,8 +92,10 @@ export async function lsRemoteBranch(appDir: string, branch: string): Promise<Re
   }
   for (const line of res.stdout.split("\n")) {
     const [sha, name] = line.trim().split(/\s+/);
-    if (name === ref && sha && SHA.test(sha)) {
-      return { remoteHead: sha, checkedAt: new Date().toISOString(), expiresAt };
+    if (name === ref) {
+      // A deploy hands this value to git, so only a full commit id passes.
+      if (sha && SHA.test(sha)) return { remoteHead: sha, checkedAt: new Date().toISOString(), expiresAt };
+      return { remoteHead: null, checkedAt: null, reason: `git ls-remote gave no full commit id for branch '${branch}'`, expiresAt };
     }
   }
   return { remoteHead: null, checkedAt: null, absent: true, reason: `branch '${branch}' not found on remote origin`, expiresAt };
