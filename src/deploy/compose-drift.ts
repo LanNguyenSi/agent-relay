@@ -8,7 +8,7 @@ import {
   describeGitFailure,
   type GitFailure,
 } from "../config/git-failure.js";
-import { runExec } from "./exec.js";
+import { runGitInCLocale } from "./git.js";
 import type { PreflightCheck } from "./preflight.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "./timeouts.js";
 
@@ -125,12 +125,6 @@ function isOutside(rel: string): boolean {
   return rel === "" || leavesCheckout(rel);
 }
 
-// Same runner and locale as the other git reads (committed-file.ts): the
-// messages are the untranslated ones git-failure.ts classifies.
-function runGit(args: string[], cwd: string) {
-  return runExec("env", ["LC_ALL=C", "git", ...args], cwd, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
-}
-
 type CommittedEntry = { kind: "absent" } | { kind: "entry"; mode: string } | { kind: "failed"; why: string };
 
 /**
@@ -140,7 +134,9 @@ type CommittedEntry = { kind: "absent" } | { kind: "entry"; mode: string } | { k
  * path arguments literally.
  */
 async function committedEntry(appDir: string, sha: string, path: string): Promise<CommittedEntry> {
-  const listed = await runGit(["ls-tree", "-z", sha, "--", `./${path}`], appDir);
+  const listed = await runGitInCLocale("ls-tree", ["-z", sha, "--", `./${path}`], appDir, {
+    timeoutMs: COMPOSE_QUERY_TIMEOUT_MS,
+  });
   if (listed.killReason !== undefined || listed.exitCode !== 0) {
     return { kind: "failed", why: gitSaid(classifyGitFailure(listed)) };
   }

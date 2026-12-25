@@ -2868,7 +2868,7 @@ describe("deploy - branch validation of the auto-detected branch", () => {
     expect(result.success).toBe(true);
     const pullCall = gitPullCalls();
     expect(pullCall).toHaveLength(1);
-    expect(pullCall[0]![1]).toEqual(["pull", "origin", "refs/heads/feat/x"]);
+    expect(pullCall[0]![1]).toEqual(["pull", "--no-recurse-submodules", "--no-autostash", "origin", "refs/heads/feat/x"]);
   });
 });
 

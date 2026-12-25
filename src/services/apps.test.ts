@@ -1305,7 +1305,7 @@ describe("deployApp and deployAppStreaming: the deploy config is the committed o
 
       expect(result.success).toBe(true);
       const pull = mockRunExec.mock.calls.find(([command, args]) => command === "git" && args[0] === "pull");
-      expect(pull?.[1]).toEqual(["pull", "origin", "refs/heads/release/v1"]);
+      expect(pull?.[1]).toEqual(["pull", "--no-recurse-submodules", "--no-autostash", "origin", "refs/heads/release/v1"]);
     });
   }
 });

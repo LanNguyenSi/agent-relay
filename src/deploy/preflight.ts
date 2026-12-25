@@ -7,6 +7,7 @@ import type { RelayConfig } from "../config/relay.js";
 import { readBoundedRegularFile } from "../config/bounded-file.js";
 import { yamlErrorPosition } from "../config/yaml-error.js";
 import { runExec } from "./exec.js";
+import { runGit } from "./git.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "./timeouts.js";
 import { checkComposeDrift, COMPOSE_DRIFT_CHECK_NAME } from "./compose-drift.js";
 import { env } from "../config/env.js";
@@ -185,7 +186,7 @@ async function checkHealthDefined(config: RelayConfig): Promise<PreflightCheck> 
 }
 
 async function checkGitClean(appDir: string): Promise<PreflightCheck> {
-  const result = await runExec("git", ["status", "--porcelain"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  const result = await runGit("status", ["--porcelain"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
   if (result.killReason === "timeout") {
     return {
       name: "git_clean",
@@ -207,9 +208,9 @@ async function checkGitClean(appDir: string): Promise<PreflightCheck> {
 }
 
 async function checkGitRemoteReachable(appDir: string): Promise<PreflightCheck> {
-  const result = await runExec(
-    "git",
-    ["ls-remote", "--exit-code", "origin", "HEAD"],
+  const result = await runGit(
+    "ls-remote",
+    ["--exit-code", "origin", "HEAD"],
     appDir,
     // Read-only: bounded by the shared 30 s so a remote that accepts the
     // connection but never answers costs 30 s here, not the 300 s step

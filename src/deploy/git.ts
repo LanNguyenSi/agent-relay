@@ -1,0 +1,50 @@
+// The one place in src/ that starts git and builds its arguments.
+//
+// A directory of an app checkout can be a repository of its own, with its own
+// configuration, as a submodule is. git reads that configuration when it enters
+// the directory, so the subcommands that can enter one carry the options below.
+//
+// The set of subcommands is closed. Adding one means deciding here whether it
+// enters submodules and which option keeps it out.
+
+import { runExec, type ExecOptions, type ExecResult } from "./exec.js";
+
+const SUBMODULE_OPTIONS = {
+  "cat-file": [],
+  "ls-remote": [],
+  "ls-tree": [],
+  // --no-autostash: with `merge.autoStash` or `rebase.autoStash` configured, git
+  // stashes local changes around the pull and reads the submodules to do so.
+  pull: ["--no-recurse-submodules", "--no-autostash"],
+  reset: ["--no-recurse-submodules"],
+  "rev-parse": [],
+  status: ["--ignore-submodules=all"],
+} satisfies Record<string, string[]>;
+
+export type GitSubcommand = keyof typeof SUBMODULE_OPTIONS;
+
+function gitArgs(subcommand: GitSubcommand, args: string[]): string[] {
+  return [subcommand, ...SUBMODULE_OPTIONS[subcommand], ...args];
+}
+
+export function runGit(
+  subcommand: GitSubcommand,
+  args: string[],
+  cwd: string,
+  options: ExecOptions = {},
+): Promise<ExecResult> {
+  return runExec("git", gitArgs(subcommand, args), cwd, options);
+}
+
+/**
+ * `runGit` with git's messages untranslated, for callers that classify them.
+ * Set through `env`, because runExec builds every child's environment itself.
+ */
+export function runGitInCLocale(
+  subcommand: GitSubcommand,
+  args: string[],
+  cwd: string,
+  options: ExecOptions = {},
+): Promise<ExecResult> {
+  return runExec("env", ["LC_ALL=C", "git", ...gitArgs(subcommand, args)], cwd, options);
+}

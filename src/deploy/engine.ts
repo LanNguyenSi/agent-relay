@@ -1,6 +1,7 @@
 import { loadHeadRelayConfig, RelayConfigError, type RelayConfig } from "../config/relay.js";
 import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } from "./preflight.js";
 import { runExec, runShell, type ExecOptions, type ExecResult } from "./exec.js";
+import { runGit } from "./git.js";
 import { APPS_DIR_WRITE_TIMEOUT_MS, COMPOSE_QUERY_TIMEOUT_MS, waitUpTo } from "./timeouts.js";
 import { branchRef, headBranch } from "../services/branch-name.js";
 import { boundedEscapedExcerpt } from "../config/git-failure.js";
@@ -359,7 +360,7 @@ export async function deploy(
     let branchUnread: string | undefined;
     if (!branch) {
       // The full name: the abbreviated one reads `heads/<name>` when a tag has the branch's name.
-      const branchResult = await runExec("git", ["rev-parse", "--symbolic-full-name", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+      const branchResult = await runGit("rev-parse", ["--symbolic-full-name", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
       // Text printed by a failed read is no branch name. No "main" fallback: the validated pull step rejects an empty one.
       branch = branchResult.exitCode === 0 ? headBranch(branchResult.stdout.trim()) : "";
       if (branchResult.killReason === "timeout") branchUnread = `Branch not read: git rev-parse timed out after ${COMPOSE_QUERY_TIMEOUT_MS} ms`;
@@ -482,7 +483,7 @@ async function defaultFlowDeploy(
   // Git pull of the branch's full ref (built with the argv: an invalid name fails this step, no pull runs)
   const pullStep = await runStep("git pull", async () => {
     if (branchUnread) throw new Error(branchUnread);
-    return runExec("git", ["pull", "origin", branchRef(branch)], appDir, stepExecOptions(prePullConfig));
+    return runGit("pull", ["origin", branchRef(branch)], appDir, stepExecOptions(prePullConfig));
   });
   emit(pullStep);
   if (pullStep.status === "failure") {
@@ -949,7 +950,7 @@ async function rollbackIfEnabled(
   }
 
   const checkoutStep = await runStep("rollback: git reset", () =>
-    runExec("git", ["reset", "--hard", commitSha], appDir),
+    runGit("reset", ["--hard", commitSha], appDir),
   );
   emit(checkoutStep);
   if (checkoutStep.status === "failure") return;
@@ -1138,7 +1139,7 @@ async function reloadCommittedConfig(
  * `unread` is set exactly then, and names the cause: the limit, or what git
  * said, bounded and escaped. */
 async function readCommit(appDir: string): Promise<{ commit: string; unread?: string }> {
-  const r = await runExec("git", ["rev-parse", "HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  const r = await runGit("rev-parse", ["HEAD"], appDir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
   const commit = r.exitCode === 0 ? r.stdout.trim() : "";
   if (commit) return { commit };
   let cause: string;
