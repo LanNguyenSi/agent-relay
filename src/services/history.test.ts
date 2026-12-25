@@ -1,13 +1,14 @@
 /**
  * Tests for deploy history persistence in src/services/history.ts.
- * Covers: corrupt/missing JSON fallback, id-counter recovery, MAX_RECORDS=100
- * truncation, the app filter in getHistory, and the atomic write in save().
+ * Covers: a missing history file and one that cannot be used, id-counter
+ * recovery, MAX_RECORDS=100 truncation, the app filter in getHistory, and the
+ * atomic write in save().
  *
  * Each test uses a fresh temp directory AND resets the module to clear the
  * in-memory `records` cache (which is module-level state).
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtemp, rm, writeFile, readdir, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, chmod, rm, writeFile, readdir, readFile, symlink, readlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join, dirname, basename } from "node:path";
 
@@ -34,29 +35,126 @@ async function freshHistory() {
   return import("./history.js");
 }
 
-// ── missing / corrupt JSON ───────────────────────────────────────────────────
+// ── missing / unusable file ──────────────────────────────────────────────────
 
 describe("recordDeploy — missing history file", () => {
   it("starts with an empty list when no history file exists", async () => {
     const { recordDeploy, getHistory } = await freshHistory();
-    await recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 10 }, "test");
+    const outcome = await recordDeploy("myapp", { success: true, commitBefore: "a", commitAfter: "b", durationMs: 10 }, "test");
+    expect("historyWarning" in outcome).toBe(false);
     const list = await getHistory();
     expect(list).toHaveLength(1);
     expect(list[0]!.id).toBe("d-1");
+    expect(JSON.parse(await readFile(join(tmpDir, ".relay-history.json"), "utf-8"))).toEqual(list);
   });
 });
 
-describe("recordDeploy — corrupt JSON file", () => {
-  it("falls back to empty list and continues when JSON is corrupt", async () => {
-    // Write corrupt JSON before the module loads so it tries to read it.
-    await writeFile(join(tmpDir, ".relay-history.json"), "not json!!!");
+// Only a missing file is an empty history. A file that is there and cannot be
+// read or parsed is left as it is, and the writer is told.
+describe("a history file that cannot be used", () => {
+  const stored = { id: "d-7", app: "a", status: "success", commitBefore: "x", commitAfter: "y", durationMs: 1, triggeredBy: "ci", createdAt: "2026-01-01T00:00:00.000Z" };
+  const kept = JSON.stringify([stored]);
+  const outcomeOk = { success: true, commitBefore: "a", commitAfter: "b", durationMs: 1 };
+  const text = (content: string, cause: string) => ({
+    cause,
+    put: (file: string) => writeFile(file, content),
+    left: (file: string) => readFile(file, "utf-8"),
+    expected: content as unknown,
+    needsNonRoot: false,
+  });
 
-    const { recordDeploy, getHistory } = await freshHistory();
-    const { record } = await recordDeploy("myapp", { success: false, commitBefore: "a", commitAfter: "a", durationMs: 0 }, "test");
+  it.for([
+    { what: "is not JSON", ...text("not json!!!", "invalid JSON") },
+    { what: "is JSON but not a list", ...text(JSON.stringify({ deploys: [stored] }), "not a list of entries") },
+    { what: "lists an entry without an id", ...text(JSON.stringify([stored, { app: "a" }]), "not a list of entries") },
+    { what: "lists a null entry", ...text("[null]", "not a list of entries") },
+    { what: "lists an entry whose id is a number", ...text(JSON.stringify([{ ...stored, id: 7 }]), "not a list of entries") },
+    {
+      what: "is a link to itself",
+      cause: "ELOOP",
+      put: (file: string) => symlink(file, file),
+      left: async (file: string) => basename(await readlink(file)),
+      expected: ".relay-history.json" as unknown,
+      needsNonRoot: false,
+    },
+    {
+      what: "has no read permission",
+      cause: "EACCES",
+      put: async (file: string) => {
+        await writeFile(file, kept);
+        await chmod(file, 0o000);
+      },
+      left: async (file: string) => {
+        await chmod(file, 0o600);
+        return readFile(file, "utf-8");
+      },
+      expected: kept as unknown,
+      // root reads a file whatever its mode
+      needsNonRoot: true,
+    },
+    {
+      what: "is a directory",
+      cause: "EISDIR",
+      put: async (file: string) => {
+        await mkdir(file);
+        await writeFile(join(file, "inside"), "x");
+      },
+      left: (file: string) => readdir(file),
+      expected: ["inside"] as unknown,
+      needsNonRoot: false,
+    },
+  ])("is not written and is reported when it $what", async ({ cause, put, left, expected, needsNonRoot }, { skip }) => {
+    skip(needsNonRoot && process.getuid?.() === 0, "runs as root");
+    const file = join(tmpDir, ".relay-history.json");
+    await put(file);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { recordDeploy, recordInterrupted, getHistory } = await freshHistory();
 
-    expect(record.id).toBe("d-1");
-    const list = await getHistory();
-    expect(list).toHaveLength(1);
+      const outcome = await recordDeploy("myapp", outcomeOk, "api");
+      expect(outcome.historyWarning).toBe(`history entry for myapp was not saved (${cause})`);
+      expect(outcome.record).toMatchObject({ app: "myapp", status: "success" });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(file));
+      // The start-up reconcile keeps its marker on a rejection.
+      await expect(
+        recordInterrupted("myapp", { commitBefore: "a", durationMs: 1 }, "startup-reconcile", { kind: "deploy", markerId: "m-1" }),
+      ).rejects.toThrow(cause);
+      expect(await getHistory()).toEqual([]);
+
+      expect(await left(file)).toEqual(expected);
+      expect(await readdir(tmpDir)).toEqual([".relay-history.json"]);
+    } finally {
+      warn.mockRestore();
+      // Restores the mode a failed row left behind; the link cannot be chmod-ed.
+      await chmod(file, 0o700).catch(() => {});
+    }
+  });
+
+  it.each([
+    { how: "fixed", repair: (file: string) => writeFile(file, kept), before: ["d-7"], after: ["after", "a"] },
+    { how: "removed", repair: (file: string) => rm(file), before: [], after: ["after"] },
+  ])("is read again once it is $how, in the same process", async ({ repair, before, after }) => {
+    const file = join(tmpDir, ".relay-history.json");
+    await writeFile(file, "not json!!!");
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { recordDeploy, getHistory } = await freshHistory();
+      const lost = await recordDeploy("while-unusable", outcomeOk, "api");
+      expect(await getHistory()).toEqual([]);
+
+      await repair(file);
+      expect((await getHistory()).map((r) => r.id)).toEqual(before);
+      const outcome = await recordDeploy("after", outcomeOk, "api");
+
+      expect("historyWarning" in outcome).toBe(false);
+      // The number the unrecorded entry was answered with is not handed out again.
+      expect(outcome.record.id).not.toBe(lost.record.id);
+      // The entry recorded while the file was unusable is not in the history.
+      expect((await getHistory()).map((r) => r.app)).toEqual(after);
+      expect(JSON.parse(await readFile(file, "utf-8"))).toEqual(await getHistory());
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
 
@@ -252,8 +350,7 @@ describe("recordDeploy — deployId", () => {
 
 // save() rewrites the whole file on every record. A plain writeFile that dies
 // halfway (crash, disk full, kill during a deploy) leaves a truncated file
-// behind, which the next load() reads as empty and overwrites, silently losing
-// every earlier record. So save() writes a uniquely named temp file in the
+// behind, which the next load() finds unusable. So save() writes a uniquely named temp file in the
 // target's own directory and renames it over the target: either the old file
 // or the new one is on disk, never a half-written one.
 describe("save: atomic write", () => {

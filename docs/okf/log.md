@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2026-12-25T17:16:26Z, a history file that is there but cannot be used when the relay reads it is left as it is, and every finished deploy or rollback answers with a `historyWarning` naming the cause (`src/services/history.ts`, `docs/operations.md`, `docs/integration.md`, `docs/architecture.md`, `CHANGELOG.md`): three docs read against the change. `deploy-failure-surfaces.md` describes the unusable file in its section on `historyWarning` and names the limit of the remembered read; `apps-dir-contract.md` and `health-check-reality.md` point at other sections of `docs/operations.md` (the APPS_DIR contract, the deploy lifecycle), which did not change. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, health-check-reality.md.
+
 - 2026-12-25T17:05:46Z, lint reports a call that starts git outside `src/deploy/git.ts` (`eslint.config.mjs`, a comment in `src/deploy/git.ts`, `CHANGELOG.md`): one doc read against the change. `deploy-failure-surfaces.md` lists `CHANGELOG.md` as a source and cites no line of it; the new entry changes no statement of the doc. Re-stamped: deploy-failure-surfaces.md.
 
 - 2026-12-25T16:43:50Z, a deploy or rollback request whose JSON body is not an object answers 400 before anything runs (`src/api/routes.ts`, `docs/integration.md`, `CHANGELOG.md`): two docs read against the change. `deploy-failure-surfaces.md` follows the moved `routes.ts` ranges (three lines further down in the deploy handler, six in the rollback handler) and states nothing the new answer contradicts: a blocked deploy, the stream events and the rollback phases are reached only after the body check. `exec-trust-boundary.md` cites `routes.ts` above the edit and needs no text change. Both re-stamped.

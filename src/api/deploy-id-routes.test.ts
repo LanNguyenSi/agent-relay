@@ -5,7 +5,7 @@
  * returns in `recentDeploys`, not just what the route passes along.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtemp, mkdir, rm, readFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -201,13 +201,18 @@ describe("rollback with a deploy id", () => {
   });
 });
 
-// A directory named like the history file makes the rename in the atomic
-// write fail with EISDIR on every attempt, without mocks or privileges.
-// The operation itself still ran to an outcome, so the answer must keep
-// that outcome and only add a historyWarning naming the app and EISDIR.
+// An APPS_DIR that is a symlink to nothing: the history read finds no file (an
+// empty history), and the write cannot create the directory, without mocks and
+// also as root. The operation itself still ran to an outcome, so the answer
+// must keep that outcome and only add a historyWarning naming the app and ENOENT.
 describe("history write failure", () => {
-  function blockHistoryWrites() {
-    return mkdir(join(tmpDir, ".relay-history.json"));
+  async function blockHistoryWrites() {
+    const dangling = join(tmpDir, "apps");
+    await symlink(join(tmpDir, "missing"), dangling);
+    // For the loaded modules and for the ones callMcp loads again.
+    const { env } = await import("../config/env.js");
+    (env as { APPS_DIR: string }).APPS_DIR = dangling;
+    process.env.APPS_DIR = dangling;
   }
 
   function deployOutcome(success: boolean) {
@@ -220,7 +225,7 @@ describe("history write failure", () => {
     };
   }
 
-  const historyWarning = "history entry for demo was not saved (EISDIR)";
+  const historyWarning = "history entry for demo was not saved (ENOENT)";
   const deployIdHeader = { "X-Deploy-Id": "lost-1" };
 
   // The entry the relay still serves after the write was rejected.

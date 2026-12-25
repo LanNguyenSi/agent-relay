@@ -3,7 +3,7 @@ type: invariant
 title: Deploy failure propagation across three surfaces — blocked vs failed vs success
 description: SSE has a dedicated `blocked` event, non-streaming HTTP wraps a blocked result under `{ result }` (PR #45), and MCP returns a plain ok(result) — all three agree that a BLOCKED deploy never calls recordDeploy and so never enters deploy history. `rollbackApp` (PR #73) now returns the same `blocked` shape as a deploy, gated on preflight after `git reset --hard`, and both rollback callers follow the identical wrap/skip-recordDeploy pattern. PR #58 resolves app config before opening the SSE stream so an unknown app is a real 404, not a mid-stream error event.
 tags: [deploy, sse, mcp, api, history, blocked, rollback]
-timestamp: 2026-12-25T17:05:46Z
+timestamp: 2026-12-25T17:16:26Z
 sources:
   - src/api/routes.ts
   - src/mcp/server.ts
@@ -47,4 +47,6 @@ The deploy and rollback routes accept an optional caller-supplied `deployId` (`X
 
 ## A history write that fails adds `historyWarning` and leaves the outcome as it is
 
-When the history file cannot be written after a deploy or a rollback has finished, `recordDeploy` does not reject: it returns the record together with a `historyWarning` string that names the app and the error code (`src/services/history.ts:256#"return { record, historyWarning };"`). All five call sites pass it on: the plain deploy answer and the rollback answer add a top-level `historyWarning`, and the SSE `done` data and both MCP results carry it next to the outcome fields. `success` and the status code stay those of the operation. The record stays in memory and reaches the file with the next successful write. `recordInterrupted` still rejects, because the start-up reconcile removes a marker only when its entry is on disk.
+When the history file cannot be written after a deploy or a rollback has finished, `recordDeploy` does not reject: it returns the record together with a `historyWarning` string that names the app and the error code (`src/services/history.ts:309#"return { record, historyWarning };"`). All five call sites pass it on: the plain deploy answer and the rollback answer add a top-level `historyWarning`, and the SSE `done` data and both MCP results carry it next to the outcome fields. `success` and the status code stay those of the operation. The record stays in memory and reaches the file with the next successful write. `recordInterrupted` still rejects, because the start-up reconcile removes a marker only when its entry is on disk.
+
+A history file that `load` in `src/services/history.ts` reads and finds there but unusable (a read error other than a missing file, invalid JSON, or JSON that is not a list of entries) is not written: `load` is the one place that decides it, and it remembers only a usable or missing file. A file that changes after such a remembered read is not read again (see the Deploy history entry in `docs/operations.md`). Until the file is repaired or removed, `recordDeploy` returns the same `historyWarning`, with the error code, `invalid JSON` or `not a list of entries` as the cause, and keeps the record out of memory, so the served history is empty, and `recordInterrupted` rejects.
