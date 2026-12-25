@@ -5,6 +5,7 @@ import { loadRelayConfig, loadHeadRelayConfig, RelayConfigError } from "../confi
 import { deploy, stepExecOptions, capStepOutput, DeployConflictError, acquireOperationLock, acquireOperationEntry, assertOperationAllowed, isOperationLocked, createDeployMarker, type ActiveOperation } from "../deploy/engine.js";
 import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } from "../deploy/preflight.js";
 import { runExec } from "../deploy/exec.js";
+import { runGit } from "../deploy/git.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "../deploy/timeouts.js";
 import { getUpstreamWithin, lsRemoteBranch, upstreamTuning, type UpstreamInfo } from "./upstream.js";
 import { validateBranch as validateBranchName } from "./branch-name.js";
@@ -283,7 +284,7 @@ export async function listApps(): Promise<Array<{ name: string; configured: bool
       try {
         const config = await loadRelayConfig(dir);
         const [commit, upstream] = await Promise.all([
-          runExec("git", ["rev-parse", "--short", "HEAD"], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS }),
+          runGit("rev-parse", ["--short", "HEAD"], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS }),
           getUpstreamWithin(dir),
         ]);
         // A failed read can still have printed text, which is no commit.
@@ -304,7 +305,7 @@ export async function getAppDetail(name: string) {
   // Both are read-only queries, bounded by the shared COMPOSE_QUERY_TIMEOUT_MS:
   // unbounded they inherit the 300 s step default and a wedged git or docker
   // daemon holds the operation lock for minutes on a detail read.
-  const commit = await runExec("git", ["rev-parse", "--short", "HEAD"], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  const commit = await runGit("rev-parse", ["--short", "HEAD"], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
   const ps = await runExec("docker", ["compose", "-f", config.compose_file, "ps", "--format", "json"], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
   const upstream = await getUpstreamWithin(dir, upstreamTuning.detailBudgetMs);
 
@@ -433,7 +434,7 @@ export async function rollbackApp(
  * checkout whose HEAD is broken; the target lookup is the gate.
  */
 async function readHeadCommit(dir: string): Promise<string> {
-  const read = await runExec("git", ["rev-parse", "HEAD"], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  const read = await runGit("rev-parse", ["HEAD"], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
   return read.exitCode === 0 ? read.stdout.trim() : "";
 }
 
@@ -451,7 +452,7 @@ async function rollbackAppInner(
   // unknown ref fails as before_reset with nothing modified. This also comes
   // before the marker is written: a rollback that cannot name its target never
   // starts to change anything and so leaves no marker.
-  const verify = await runExec("git", ["rev-parse", "--verify", `${target}^{commit}`], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
+  const verify = await runGit("rev-parse", ["--verify", `${target}^{commit}`], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS });
   // A lookup cut off at a limit says nothing about whether the commit exists.
   if (verify.killReason) {
     const limit = verify.killReason === "timeout"
@@ -479,7 +480,7 @@ async function rollbackAppInner(
     // non-zero (or is killed by the step timeout) can already have rewritten
     // part of the working tree, so any failure from here on is after_reset.
     markReset();
-    const checkout = await runExec("git", ["reset", "--hard", target], dir);
+    const checkout = await runGit("reset", ["--hard", target], dir);
     if (checkout.exitCode !== 0) throw new Error("Rollback failed: " + capStepOutput(checkout.stderr));
 
     // Reload .relay.yml against the tree `git reset --hard` just moved to —

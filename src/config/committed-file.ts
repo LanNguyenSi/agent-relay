@@ -1,4 +1,4 @@
-import { runExec, type ExecOptions, type ExecResult } from "../deploy/exec.js";
+import { runGitInCLocale } from "../deploy/git.js";
 import { COMPOSE_QUERY_TIMEOUT_MS } from "../deploy/timeouts.js";
 import { boundedEscapedExcerpt, classifyGitFailure, type GitFailure } from "./git-failure.js";
 
@@ -11,7 +11,7 @@ import { boundedEscapedExcerpt, classifyGitFailure, type GitFailure } from "./gi
 // their `.relay.yml` through here.
 //
 // How the guarantees are built:
-//  - Only `git cat-file` runs, through runExec with an argv array, never a
+//  - Only `git cat-file` runs, through git.ts with an argv array, never a
 //    shell. `cat-file` reads the object database: it applies no filter, no
 //    textconv and no checkout attribute, and it does not touch the index or
 //    the working tree.
@@ -25,10 +25,9 @@ import { boundedEscapedExcerpt, classifyGitFailure, type GitFailure } from "./gi
 //    refused without being read.
 //  - The read itself is bounded too (`maxBufferBytes`), and both calls carry
 //    the shared read-only query timeout.
-//  - git runs under `LC_ALL=C` (through `env`, because runExec builds every
-//    child's environment itself and has no option to set a variable), so its
-//    messages are the untranslated ones that git-failure.ts classifies. The
-//    exit status and the kill reason still decide before any message is read.
+//  - git runs under `LC_ALL=C` (`runGitInCLocale`), so its messages are the
+//    untranslated ones that git-failure.ts classifies. The exit status and
+//    the kill reason still decide before any message is read.
 //  - A committed symlink is not followed: its object holds the link text, and
 //    that text is all that is returned. A directory at the path is a tree
 //    object, which `cat-file blob` refuses.
@@ -60,14 +59,6 @@ export type CommittedReadOutcome =
    */
   | { kind: "unreadable"; failure?: GitFailure };
 
-/**
- * Run git read-only under `LC_ALL=C`. The only difference from
- * `runExec("git", args, ...)` is the locale of git's messages.
- */
-function runGitInCLocale(args: string[], cwd: string, options: ExecOptions): Promise<ExecResult> {
-  return runExec("env", ["LC_ALL=C", "git", ...args], cwd, options);
-}
-
 export interface CommittedReadOptions {
   /** Largest accepted object in bytes; an object of exactly this size is read. */
   maxBytes: number;
@@ -89,7 +80,7 @@ export async function readCommittedFile(
   const { maxBytes } = options;
   const object = `${rev}:./${relPath}`;
 
-  const size = await runGitInCLocale(["cat-file", "-s", object], repoDir, {
+  const size = await runGitInCLocale("cat-file", ["-s", object], repoDir, {
     timeoutMs: COMPOSE_QUERY_TIMEOUT_MS,
   });
   if (size.killReason !== undefined) return { kind: "unreadable", failure: classifyGitFailure(size) };
@@ -101,7 +92,7 @@ export async function readCommittedFile(
   if (!/^[0-9]+$/.test(sizeText)) return { kind: "unreadable" };
   if (Number(sizeText) > maxBytes) return { kind: "too_large" };
 
-  const blob = await runGitInCLocale(["cat-file", "blob", object], repoDir, {
+  const blob = await runGitInCLocale("cat-file", ["blob", object], repoDir, {
     timeoutMs: COMPOSE_QUERY_TIMEOUT_MS,
     maxBufferBytes: maxBytes,
   });
@@ -129,7 +120,7 @@ export type HeadCommitOutcome =
  * never by git's wording.
  */
 export async function resolveHeadCommit(repoDir: string): Promise<HeadCommitOutcome> {
-  const head = await runGitInCLocale(["rev-parse", "--verify", "-q", "HEAD"], repoDir, {
+  const head = await runGitInCLocale("rev-parse", ["--verify", "-q", "HEAD"], repoDir, {
     timeoutMs: COMPOSE_QUERY_TIMEOUT_MS,
   });
   if (head.killReason === undefined && head.exitCode === 0) {

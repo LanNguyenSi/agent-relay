@@ -1,4 +1,4 @@
-import { runExec } from "../deploy/exec.js";
+import { runGit } from "../deploy/git.js";
 import { branchRef, headBranch, validateBranch } from "./branch-name.js";
 
 /**
@@ -80,7 +80,7 @@ async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
 export async function lsRemoteBranch(appDir: string, branch: string): Promise<RemoteOutcome> {
   const ref = branchRef(branch);
   const res = await withSlot(() =>
-    runExec("git", ["ls-remote", "origin", ref], appDir, { timeoutMs: upstreamTuning.lsRemoteTimeoutMs }),
+    runGit("ls-remote", ["origin", ref], appDir, { timeoutMs: upstreamTuning.lsRemoteTimeoutMs }),
   );
   const expiresAt = Date.now() + upstreamTuning.cacheTtlMs;
   if (res.killReason === "timeout") {
@@ -128,9 +128,9 @@ export async function getUpstream(appDir: string): Promise<UpstreamInfo> {
     const local = { timeoutMs: upstreamTuning.localGitTimeoutMs };
     // The deploy engine pulls the checkout's current branch, read the same way
     // (the engine rejects an empty or detached result).
-    const b = await runExec("git", ["rev-parse", "--symbolic-full-name", "HEAD"], appDir, local);
+    const b = await runGit("rev-parse", ["--symbolic-full-name", "HEAD"], appDir, local);
     const branch = b.exitCode === 0 ? headBranch(b.stdout.trim()) : "";
-    const d = await runExec("git", ["rev-parse", "HEAD"], appDir, local);
+    const d = await runGit("rev-parse", ["HEAD"], appDir, local);
     const deployedRaw = d.exitCode === 0 ? d.stdout.trim() : "";
     const deployedCommit = SHA.test(deployedRaw) ? deployedRaw : null;
 
