@@ -13,6 +13,7 @@
  */
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -705,5 +706,161 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     expect(err).toBeInstanceOf(RelayConfigError);
     expect((err as Error).message).toMatch(/not committed/);
     expect(mockRunExec.mock.calls.filter(([command]) => command === "docker")).toEqual([]);
+  });
+
+  /**
+   * The content of a git object of `type` whose id starts with `prefix`, found
+   * by hashing here, so that no git process runs for the misses.
+   */
+  function contentWithPrefix(type: string, prefix: string, make: (n: number) => string, from = 0) {
+    for (let n = from; ; n++) {
+      const content = make(n);
+      const id = createHash("sha1").update(`${type} ${Buffer.byteLength(content)}\0${content}`).digest("hex");
+      if (id.startsWith(prefix)) return { n, id, content };
+    }
+  }
+
+  async function writeObject(type: string, content: string): Promise<string> {
+    const file = join(root, "object");
+    await writeFile(file, content);
+    return git(appDir, "hash-object", "-w", "-t", type, file);
+  }
+
+  /** Blobs in the checkout whose ids start like `id`. */
+  async function writeBlobsSharing(id: string, count: number): Promise<void> {
+    let from = 0;
+    for (let i = 0; i < count; i++) {
+      const blob = contentWithPrefix("blob", id.slice(0, 4), (n) => `filler ${n}\n`, from);
+      from = blob.n + 1;
+      expect(await writeObject("blob", blob.content)).toBe(blob.id);
+    }
+  }
+
+  /** A second commit in the checkout whose id starts like `id`. */
+  async function writeCommitSharing(id: string): Promise<void> {
+    const tree = git(appDir, "rev-parse", "HEAD^{tree}");
+    const who = "relay-test <relay-test@example.invalid> 0 +0000";
+    const twin = contentWithPrefix("commit", id.slice(0, 4), (n) => `tree ${tree}\nauthor ${who}\ncommitter ${who}\n\ntwin ${n}\n`);
+    expect(await writeObject("commit", twin.content)).toBe(twin.id);
+  }
+
+  /** A hex-like branch name that no object of the checkout starts with. */
+  function nameOfNoObject(): string {
+    const ids = git(appDir, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split("\n");
+    return ["beef", "cafe", "dead", "f00d", "feed", "face", "babe", "c0de", "abba", "fade"].find(
+      (name) => !ids.some((id) => id.startsWith(name)),
+    )!;
+  }
+
+  interface Commits {
+    first: string;
+    second: string;
+  }
+
+  interface TargetRow {
+    name: string;
+    /** Changes the checkout and returns the `to_commit` to request. */
+    request: (commits: Commits) => unknown | Promise<unknown>;
+    /** The commit HEAD lands on, or the refusal; HEAD then stays where it was. */
+    lands?: keyof Commits;
+    refused?: RegExp;
+  }
+
+  const targetRows: TargetRow[] = [
+    {
+      name: "a tag named like the start of another commit's id has no say",
+      request: ({ first, second }) => {
+        git(appDir, "tag", first.slice(0, 8), second);
+        return first.slice(0, 8);
+      },
+      lands: "first",
+    },
+    {
+      name: "a tag and a branch named like another commit's full id have no say",
+      request: ({ first, second }) => {
+        git(appDir, "tag", first, second);
+        git(appDir, "branch", first, second);
+        return first;
+      },
+      lands: "first",
+    },
+    {
+      name: "a hex-like branch name is not a commit id",
+      request: ({ first }) => {
+        const branch = nameOfNoObject();
+        git(appDir, "branch", branch, first);
+        return branch;
+      },
+      refused: /unknown commit/,
+    },
+    { name: "an upper-case id", request: ({ first }) => first.slice(0, 12).toUpperCase(), lands: "first" },
+    { name: "HEAD~1", request: () => "HEAD~1", lands: "first" },
+    {
+      name: "a prefix a commit shares with a blob",
+      request: async ({ first }) => {
+        await writeBlobsSharing(first, 1);
+        return first.slice(0, 4);
+      },
+      lands: "first",
+    },
+    {
+      name: "a prefix 32 objects start with, one of them a commit",
+      request: async ({ first }) => {
+        await writeBlobsSharing(first, 31);
+        return first.slice(0, 4);
+      },
+      lands: "first",
+    },
+    {
+      name: "a prefix more than 32 objects start with",
+      request: async ({ first }) => {
+        await writeBlobsSharing(first, 32);
+        return first.slice(0, 4);
+      },
+      refused: /ambiguous commit .* too many objects/,
+    },
+    {
+      name: "a prefix two commits start with",
+      request: async ({ first }) => {
+        await writeCommitSharing(first);
+        return first.slice(0, 4);
+      },
+      refused: /ambiguous commit .* more than one commit/,
+    },
+    {
+      name: "the full id of an annotated tag object",
+      request: ({ first }) => {
+        git(appDir, "tag", "-a", "-m", "annotated", "release", first);
+        return git(appDir, "rev-parse", "release");
+      },
+      refused: /unknown commit/,
+    },
+    { name: "the full id of a tree", request: ({ first }) => git(appDir, "rev-parse", `${first}^{tree}`), refused: /unknown commit/ },
+    { name: "the full id of a blob", request: ({ first }) => git(appDir, "rev-parse", `${first}:.relay.yml`), refused: /unknown commit/ },
+    { name: "a number", request: () => 12345678, refused: /Invalid commit reference/ },
+    { name: "an array", request: ({ first }) => [first], refused: /Invalid commit reference/ },
+  ];
+
+  it.each(targetRows)("rollback to_commit: $name", async ({ request: requestFor, lands, refused }) => {
+    const first = await createApp({ ".relay.yml": relayYml({}) });
+    const second = await publish({ "app.txt": "v2\n" }, "second");
+    git(appDir, "pull", "-q", "origin", "main");
+    const commits = { first, second };
+    const toCommit = await requestFor(commits);
+
+    const res = await request("/apps/myapp/rollback", { method: "POST", body: JSON.stringify({ to_commit: toCommit }) });
+    const body = (await res.json()) as { error?: string; phase?: string; commitAfter?: string };
+
+    const head = git(appDir, "rev-parse", "HEAD");
+    if (lands) {
+      expect({ status: res.status, commitAfter: body.commitAfter, head }).toEqual({
+        status: 200,
+        commitAfter: commits[lands],
+        head: commits[lands],
+      });
+    } else {
+      expect({ status: res.status, phase: body.phase, head }).toEqual({ status: 400, phase: "before_reset", head: second });
+      expect(body.error).toMatch(refused!);
+    }
   });
 });

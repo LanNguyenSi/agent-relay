@@ -72,7 +72,7 @@ export function createMcpServer(): McpServer {
     "Rollback an app to a previous commit, rebuild, and restart.",
     {
       app: z.string().min(1).describe("App directory name"),
-      to_commit: z.string().regex(COMMIT_REF, "Must be a hex SHA or HEAD~N").optional().describe("Target commit SHA (default: HEAD~1)"),
+      to_commit: z.string().regex(COMMIT_REF, "Must be a hex SHA or HEAD~N").optional().describe("Target commit: its id or an unambiguous start of it (4-40 hex characters, never read as a tag or branch name), or HEAD~N (default: HEAD~1)"),
     },
     async ({ app, to_commit }) => {
       try {
