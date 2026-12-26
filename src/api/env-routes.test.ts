@@ -641,15 +641,22 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
   });
 
   // Mode 000 does not stop root from reading.
-  it.skipIf(process.getuid?.() === 0)("answers an unreadable `.env` with 500, no path, and keeps it", async () => {
+  it.skipIf(process.getuid?.() === 0).each<[string, string]>([
+    ["file", file],
+    ["app directory", dir],
+  ])("answers an unreadable `.env` (%s) with 500, no path, and keeps it", async (_label, locked) => {
     await writeFile(file, "A=1\n", "utf8");
-    await chmod(file, 0o000);
-    const res = await putEnv([e("A", "2")]);
-    expect(res.status).toBe(500);
-    const text = await res.text();
-    expect(text).toContain("nothing was changed");
-    expect(text).not.toContain(BASE);
-    await chmod(file, 0o600);
+    const { mode } = await stat(locked);
+    await chmod(locked, 0o000);
+    try {
+      const res = await putEnv([e("A", "2")]);
+      expect(res.status).toBe(500);
+      const text = await res.text();
+      expect(text).toContain("nothing was changed");
+      expect(text).not.toContain(BASE);
+    } finally {
+      await chmod(locked, mode);
+    }
     expect(await readFile(file, "utf8")).toBe("A=1\n");
     expect(await readdir(dir)).toEqual([".env"]);
   });
