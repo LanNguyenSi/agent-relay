@@ -503,6 +503,8 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
     ["a quote that never closes", 'A="open\nB=1\n', [e("A", '"open'), e("B", "1")]],
     ["a value holding the other quote over lines", 'A="it\'s\nB=1"\n', [e("A", "it's\nB=1")]],
     ["a value behind U+0085, which Compose skips as a space", 'A=\u0085"x\nB=1"\n', [e("A", '\u0085"x\nB=1"')]],
+    ["a value behind a no-break space, which Compose skips too", 'A=\u00a0"x\nB=1"\n', [e("A", '\u00a0"x\nB=1"')]],
+    ["an empty quoted value before another quoted one", 'A=""\nB="x"\nC=1\n', [e("A", ""), e("B", "x"), e("C", "1")]],
     ["a second value that opens behind a closing quote", 'A="x" B="m\nC=1\n"\nD=2\n', [e("A", '"x" B="m'), e("D", "2")]],
     ["a repeated key", "A=1\nB=0\nA=2\n", [e("A", "2"), e("B", "0")]],
   ])("GET reads %s, and putting that back changes no byte", async (_label, contents, entries) => {
