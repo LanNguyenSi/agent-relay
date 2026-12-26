@@ -255,9 +255,35 @@ describe("POST deploy / rollback: unreadable or unknown body key", () => {
     });
   }
 
+  // The body read itself can fail (a client that aborts mid-body): the stream
+  // delivers a first chunk and then errors. The read is the first thing the
+  // handler does, so a swallowed read error must not fall back to an empty body
+  // and start the operation. Content-Length, below the cap, keeps the bodyLimit
+  // middleware from consuming the stream first, so the failing read is the
+  // handler's own. The exact status and text are no contract of these routes, so
+  // only "no success" and "nothing started" are asserted.
+  for (const [label, path] of surfaces) {
+    it(`answers a non-success and starts nothing for a ${label} whose body stream errors mid-read`, async () => {
+      const s = spies();
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(`{"bra`));
+          controller.error(new Error("client aborted mid-body"));
+        },
+      });
+      const res = await request(path, {
+        method: "POST",
+        duplex: "half",
+        headers: { "Content-Type": "application/json", "Content-Length": "5" },
+        body,
+      });
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      assertNothingStarted(s);
+    });
+  }
+
   // A key the route does not know (a field of the other route, a near-miss, or
-  // an own `__proto__`) is refused by name. A valid JSON body keeps today's
-  // answer for a non-object.
+  // an own `__proto__`) is refused by name.
   const unknownKeys = [
     ["deploy", "/apps/demo/deploy", '{"branch2":"main"}', "branch2"],
     ["deploy", "/apps/demo/deploy?stream=true", '{"to_commit":"HEAD~1"}', "to_commit"],
