@@ -482,6 +482,7 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
     ["quotes inside a comment or an unquoted value", '# x="\nA=1"\nB=2"\n', [e("A", '1"'), e("B", '2"')]],
     ["an unread value over lines", 'export A="m\nB=1"\nK: "n\nC=2"\na.b="o\nD=3"\n1A="p\nE=4"\nF=5\n', [e("F", "5")]],
     ["a quote that never closes", 'A="open\nB=1\n', [e("A", '"open'), e("B", "1")]],
+    ["a second value that opens behind a closing quote", 'A="x" B="m\nC=1\n"\nD=2\n', [e("A", '"x" B="m'), e("D", "2")]],
     ["a repeated key", "A=1\nB=0\nA=2\n", [e("A", "2"), e("B", "0")]],
   ])("GET reads %s, and putting that back changes no byte", async (_label, contents, entries) => {
     await writeFile(file, contents, "utf8");
