@@ -124,8 +124,12 @@ describe("bodyLimit on /api", () => {
   it("accepts a body exactly at the cap (handler runs, not a 413)", async () => {
     const res = await post(AT_LIMIT);
 
+    // At the cap bodyLimit passes the request to the deploy route, which reads
+    // the body itself (a run of `a` is not valid JSON, so the route answers 400
+    // rather than the 413 bodyLimit would have produced before the handler).
     expect(res.status).not.toBe(413);
-    expect(mockDeployApp).toHaveBeenCalledTimes(1);
+    expect(await res.json()).toEqual({ error: "Invalid JSON body" });
+    expect(mockDeployApp).not.toHaveBeenCalled();
   });
 
   it("enforces the cap on a chunked body with no Content-Length", async () => {
@@ -162,7 +166,8 @@ describe("bodyLimit on /api", () => {
     const res = await post(AT_LIMIT, { contentLength: true });
 
     expect(res.status).not.toBe(413);
-    expect(mockDeployApp).toHaveBeenCalledTimes(1);
+    expect(await res.json()).toEqual({ error: "Invalid JSON body" });
+    expect(mockDeployApp).not.toHaveBeenCalled();
   });
 });
 

@@ -74,6 +74,46 @@ function resolveBranch(body: unknown): BranchResult {
   }
 }
 
+type BodyResult = { ok: true; body: Record<string, unknown> } | { ok: false; error: string };
+
+/**
+ * Body keys each operation route accepts. A key outside its route's list is
+ * refused: a typo, or a field meant for the other route, must not silently read
+ * as absent and start the wrong operation.
+ */
+const DEPLOY_BODY_KEYS = ["branch", "force", "deployId"];
+const ROLLBACK_BODY_KEYS = ["to_commit", "deployId"];
+
+/**
+ * Read the deploy or rollback body once, before the deploy id is resolved, a
+ * lock is taken or a stream opens, so a refusal starts nothing. An empty or
+ * whitespace-only body is an empty object. Invalid JSON is refused: a plain
+ * `c.req.json()` catch hid a syntax error as an empty body and let the operation
+ * run. A JSON value that is not an object keeps the existing answer, and a key
+ * the route does not know is refused by name. `Object.keys` lists an own
+ * `__proto__`, so one is refused like any other unknown key. The types of the
+ * accepted values are not checked here (branch by resolveBranch, the rest
+ * downstream, as before).
+ */
+async function readOperationBody(c: Context, allowedKeys: readonly string[]): Promise<BodyResult> {
+  const text = await c.req.text();
+  if (text.trim().length === 0) return { ok: true, body: {} };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, error: "Invalid JSON body" };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, error: "Request body must be a JSON object" };
+  }
+  const body = parsed as Record<string, unknown>;
+  for (const key of Object.keys(body)) {
+    if (!allowedKeys.includes(key)) return { ok: false, error: `Unknown body key: "${key}"` };
+  }
+  return { ok: true, body };
+}
+
 // ── Auth middleware ─────────────────────────────────────────────────────────
 api.use("*", async (c, next) => {
   const auth = c.req.header("Authorization");
@@ -162,10 +202,9 @@ api.get("/apps/:name", async (c) => {
 // ── POST /api/apps/:name/deploy ────────────────────────────────────────────
 api.post("/apps/:name/deploy", async (c) => {
   const name = c.req.param("name");
-  const body = await c.req.json().catch(() => ({}));
-  if (body === null || typeof body !== "object" || Array.isArray(body)) {
-    return c.json({ error: "Request body must be a JSON object" }, 400);
-  }
+  const read = await readOperationBody(c, DEPLOY_BODY_KEYS);
+  if (!read.ok) return c.json({ error: read.error }, 400);
+  const body = read.body;
   const stream = c.req.query("stream") === "true";
   const idResult = resolveDeployId(c.req.header("X-Deploy-Id"), body);
   if (!idResult.ok) return c.json({ error: idResult.error }, 400);
@@ -249,7 +288,11 @@ api.post("/apps/:name/deploy", async (c) => {
           try {
             const result = await apps.deployAppStreaming(
               name,
-              { branch: body.branch, force: body.force, heldOperation },
+              {
+                branch: body.branch as string | undefined,
+                force: body.force as boolean | undefined,
+                heldOperation,
+              },
               (step) => send("step", step),
             );
 
@@ -292,7 +335,10 @@ api.post("/apps/:name/deploy", async (c) => {
 
   // Regular mode (existing behavior)
   try {
-    const result = await apps.deployApp(name, { branch: body.branch, force: body.force });
+    const result = await apps.deployApp(name, {
+      branch: body.branch as string | undefined,
+      force: body.force as boolean | undefined,
+    });
     if ("blocked" in result && result.blocked) {
       // Wrap the blocked result under `result` so the non-streaming response
       // shape matches the happy path ({ deploy, result }). Clients can branch
@@ -311,17 +357,16 @@ api.post("/apps/:name/deploy", async (c) => {
 // ── POST /api/apps/:name/rollback ──────────────────────────────────────────
 api.post("/apps/:name/rollback", async (c) => {
   const name = c.req.param("name");
-  const body = await c.req.json().catch(() => ({}));
-  if (body === null || typeof body !== "object" || Array.isArray(body)) {
-    return c.json({ error: "Request body must be a JSON object" }, 400);
-  }
+  const read = await readOperationBody(c, ROLLBACK_BODY_KEYS);
+  if (!read.ok) return c.json({ error: read.error }, 400);
+  const body = read.body;
   const idResult = resolveDeployId(c.req.header("X-Deploy-Id"), body);
   if (!idResult.ok) return c.json({ error: idResult.error }, 400);
   // Pass the id only when one was supplied, so records without it stay unchanged.
   const deployIdArg = idResult.deployId === undefined ? [] : [idResult.deployId];
 
   try {
-    const result = await apps.rollbackApp(name, body.to_commit);
+    const result = await apps.rollbackApp(name, body.to_commit as string | undefined);
     if ("blocked" in result && result.blocked) {
       // Same wrapping convention as the deploy blocked branch above: nest
       // under `result` so clients branch on `body.result.blocked` for both
