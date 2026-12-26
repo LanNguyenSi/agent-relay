@@ -24,8 +24,8 @@ import { open } from "node:fs/promises";
 //    as a file of its own.
 //  - The handle is closed in a `finally`.
 
-export type BoundedReadOutcome =
-  | { kind: "content"; content: string }
+export type BoundedReadOutcome<T = string> =
+  | { kind: "content"; content: T }
   | { kind: "missing" }
   | { kind: "symlink" }
   | { kind: "not_regular" }
@@ -48,6 +48,16 @@ export async function readBoundedRegularFile(
   path: string,
   options: BoundedReadOptions,
 ): Promise<BoundedReadOutcome> {
+  const outcome = await readBoundedRegularBytes(path, options);
+  if (outcome.kind !== "content") return outcome;
+  return { kind: "content", content: outcome.content.toString("utf8") };
+}
+
+/** The same read, with the bytes as they are in the file. */
+export async function readBoundedRegularBytes(
+  path: string,
+  options: BoundedReadOptions,
+): Promise<BoundedReadOutcome<Buffer>> {
   const { maxBytes, followSymlinks, refuseHardlinks = false } = options;
   let flags = constants.O_RDONLY | constants.O_NONBLOCK;
   if (!followSymlinks) flags |= constants.O_NOFOLLOW;
@@ -78,7 +88,7 @@ export async function readBoundedRegularFile(
       total += bytesRead;
     }
     if (total > maxBytes) return { kind: "too_large" };
-    return { kind: "content", content: buffer.toString("utf8", 0, total) };
+    return { kind: "content", content: buffer.subarray(0, total) };
   } finally {
     await handle.close();
   }

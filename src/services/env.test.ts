@@ -340,6 +340,33 @@ describe("readAppEnv / writeAppEnv", () => {
     expect(await outsideMode(resolve(dir, ".env"))).toBe("600");
   });
 
+  it("applies two writes of one app one after the other", async () => {
+    await writeFile(resolve(dir, ".env"), "A=1\n", "utf8");
+    // Hold the first write between its read and its rename.
+    let release = () => {};
+    let reached = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    const atTemp = new Promise<void>((r) => (reached = r));
+    let holds = 0;
+    plantAtOpenPath = async () => {
+      if (holds++ > 0) return;
+      reached();
+      await held;
+    };
+    const first = writeAppEnv("demo", [{ key: "A", value: "1" }, { key: "X", value: "1" }]);
+    await atTemp;
+    const second = writeAppEnv("demo", [
+      { key: "Y", value: "1" },
+      { key: "X", value: "1" },
+      { key: "A", value: "1" },
+    ]);
+    // Time for a second write that does not wait to finish.
+    await Promise.race([second, new Promise((r) => setTimeout(r, 200))]);
+    release();
+    await Promise.all([first, second]);
+    expect(await readFile(resolve(dir, ".env"), "utf8")).toBe("A=1\nX=1\nY=1\n");
+  });
+
   describe("sweep of stale temp leftovers", () => {
     const staleName = () => `.env.123.${randomUUID()}.tmp`;
     const age = async (path: string, ms: number) => {
