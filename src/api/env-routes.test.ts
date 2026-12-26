@@ -5,7 +5,9 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFile } from "node:child_process";
-import { link, mkdir, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { api } from "./routes.js";
@@ -374,5 +376,303 @@ describe("/api/apps/:name/env literal values", () => {
     expect(((await res.json()) as { error: string }).error).toMatch(message);
     expect(await getEntries()).toEqual(previous);
     expect(await readdir(dir)).toEqual([".env"]);
+    // A refused PUT does not hold up the next one.
+    expect((await putEnv(previous)).status).toBe(200);
+  });
+});
+
+// Postcondition of a PUT on a file someone else wrote: only the lines of a
+// changed, removed or new key differ afterwards.
+describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
+  const ONE_MIB = 1024 * 1024;
+  const dir = resolve(BASE, APP);
+  const file = resolve(dir, ".env");
+  const e = (key: string, value: string): Entry => ({ key, value });
+  // Rows are latin1 text: one character is one byte of the file.
+  const bytes = (text: string) => Buffer.from(text, "latin1");
+  const fileText = async () => (await readFile(file)).toString("latin1");
+
+  beforeEach(async () => {
+    await mkdir(BASE, { recursive: true });
+    await rm(dir, { recursive: true, force: true });
+    await mkdir(dir);
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+    await rm(resolve(BASE, "outside-routes"), { recursive: true, force: true });
+  });
+
+  const BOM = "\xef\xbb\xbf";
+
+  it.each<[string, string, Entry[], string]>([
+    [
+      "a changed value is written where it stands, and loses its inline comment",
+      "# head\nA=1 # note\n\nB=2\n  C = 3\n",
+      [e("A", "x y"), e("B", "2"), e("C", " 3")],
+      '# head\nA="x y"\n\nB=2\n  C = 3\n',
+    ],
+    ["a key absent from the request loses its line", "A=1\n# c\nB=2\n", [e("B", "2")], "# c\nB=2\n"],
+    ["new keys are appended in request order", "# c\nA=1\n", [e("Z", "26"), e("A", "1"), e("B", "2")], "# c\nA=1\nZ=26\nB=2\n"],
+    [
+      "no entries leave comments, blank lines and unread lines",
+      "# c\nA=1\n\nexport B=2\nnot a line\n",
+      [],
+      "# c\n\nexport B=2\nnot a line\n",
+    ],
+    ["an unchanged repeated key keeps all copies", "A=1\nB=0\nA=2\n", [e("A", "2"), e("B", "0")], "A=1\nB=0\nA=2\n"],
+    [
+      "a changed repeated key is written at its last copy only",
+      "A=1\nB=0\nA=2\nC=0\n",
+      [e("A", "3"), e("B", "0"), e("C", "0")],
+      "B=0\nA=3\nC=0\n",
+    ],
+    ["a repeated key set to an earlier copy's value is changed", "A=1\nB=0\nA=2\n", [e("A", "1"), e("B", "0")], "B=0\nA=1\n"],
+    ["a removed repeated key loses all copies", "A=1\nB=0\nA=2\n", [e("B", "0")], "B=0\n"],
+    ["a CRLF file keeps CRLF and appends it", "A=1\r\n# c\r\nB=2\r\n", [e("A", "9"), e("B", "2"), e("N", "n")], "A=9\r\n# c\r\nB=2\r\nN=n\r\n"],
+    ["a mostly CRLF file appends CRLF", "#\r\n#\r\n#\n", [e("N", "n")], "#\r\n#\r\n#\nN=n\r\n"],
+    ["a mostly LF file appends LF", "#\n#\n#\r\n", [e("N", "n")], "#\n#\n#\r\nN=n\n"],
+    ["a file with as many CRLF as LF appends LF", "#\r\n#\n", [e("N", "n")], "#\r\n#\nN=n\n"],
+    ["a last line without an end stays so", "A=1\nB=2", [e("A", "9"), e("B", "2")], "A=9\nB=2"],
+    ["a changed last line without an end stays so", "A=1\nB=2", [e("A", "1"), e("B", "9")], "A=1\nB=9"],
+    ["appending ends the last line first", "A=1\r\nB=2", [e("A", "1"), e("B", "2"), e("N", "n")], "A=1\r\nB=2\r\nN=n\r\n"],
+    // GET shows the lone CR as part of the value; the appended line end takes it.
+    ["a last line ending in a lone CR takes a new key", "A=1\r", [e("A", "1\r"), e("N", "n")], "A=1\r\nN=n\n"],
+    ["a byte order mark stays in front of a changed first line", `${BOM}A=1\n`, [e("A", "2")], `${BOM}A=2\n`],
+    ["a byte order mark stays when the first line goes", `${BOM}A=1\nB=2\n`, [e("B", "2")], `${BOM}B=2\n`],
+    [
+      "bytes that are not UTF-8 survive in kept lines",
+      "# \xff\nA=\xfe\xc3\nB=1\n",
+      [e("A", "\ufffd\ufffd"), e("B", "2")],
+      "# \xff\nA=\xfe\xc3\nB=2\n",
+    ],
+    ["a changed multi-line value takes one line", 'A="m\nB=1"\nC=1\n', [e("A", "z"), e("C", "1")], "A=z\nC=1\n"],
+    ["a removed multi-line value loses all its lines", "A='m\n\nB=1'\nC=1\n", [e("C", "1")], "C=1\n"],
+    ["a changed multi-line value on a last line without an end stays so", 'A="m\nn"', [e("A", "z")], "A=z"],
+    ["a new key starts the file behind a byte order mark left alone", `${BOM}B=1\n`, [e("A", "1")], `${BOM}A=1\n`],
+    // Lines behind a changed key that set it again, as Compose reads them.
+    ["a changed key loses a later export line", "A=old\nB=1\nexport A=leaked\n", [e("A", "new"), e("B", "1")], "A=new\nB=1\n"],
+    ["a changed key loses a later colon line", "A=old\nA: leaked\n#\n", [e("A", "new")], "A=new\n#\n"],
+    ["a changed key loses later lines holding only its name", "A=old\nA\nexport A \r\nB=1\n", [e("A", "new"), e("B", "1")], "A=new\nB=1\n"],
+    ["a changed key loses a later unread value over lines", 'A=1\nexport A="m\nB=9"\n#\n', [e("A", "2")], "A=2\n#\n"],
+    ["a changed key keeps an earlier export line", "export A=0\nA=1\n", [e("A", "2")], "export A=0\nA=2\n"],
+    ["an unchanged key keeps its later lines", "A=1\nexport A=2\nA: 3\nA\nB=1\n", [e("A", "1"), e("B", "2")], "A=1\nexport A=2\nA: 3\nA\nB=2\n"],
+    ["a removed key keeps its later lines", "A=1\nexport A=2\n", [], "export A=2\n"],
+    ["a new key is written behind an unread line with its name", "export A=1\n", [e("A", "2")], "export A=1\nA=2\n"],
+    [
+      "an assignment behind a closing quote above the changed key stays",
+      'export B="x" A=0\nA=1\n',
+      [e("A", "2")],
+      'export B="x" A=0\nA=2\n',
+    ],
+    [
+      "the lines of an unread multi-line value are not keys",
+      'export A="m\nB=1"\nK: "n\nC=2\n"\n',
+      [e("B", "new")],
+      'export A="m\nB=1"\nK: "n\nC=2\n"\nB=new\n',
+    ],
+    [
+      "a second value behind a closing quote carries the unit on",
+      'export A="x" B="m\nC=1\n"\n',
+      [e("C", "2")],
+      'export A="x" B="m\nC=1\n"\nC=2\n',
+    ],
+    [
+      "a quote that never closes keeps its line and takes a bare value behind it",
+      'A="open\nB=1\n',
+      [e("A", '"open'), e("B", "2"), e("N", "n")],
+      'A="open\nB=2\nN=n\n',
+    ],
+    ["a quote that never closes is replaced with its key", "A='open\nB=1\n", [e("A", "x y"), e("B", "1")], 'A="x y"\nB=1\n'],
+  ])("PUT: %s", async (_label, before, entries, expected) => {
+    await writeFile(file, bytes(before));
+    const res = await putEnv(entries);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ entries });
+    expect(await fileText()).toBe(expected);
+  });
+
+  it.each<[string, string, Entry[]]>([
+    ["a double-quoted value over lines", 'A="a\\tb\nB=1\n\n# c"\nC=2\n', [e("A", "a\tb\nB=1\n\n# c"), e("C", "2")]],
+    ["a single-quoted value over lines", "A='a\\tb\nB=1'\n", [e("A", "a\\tb\nB=1")]],
+    ["a value over CRLF lines", 'A="a\r\nb"\r\nC=2\r\n', [e("A", "a\r\nb"), e("C", "2")]],
+    ["an escaped quote and backslash parity", 'A="a\\"\nB=1\\\\"\nC=2\n', [e("A", 'a"\nB=1\\'), e("C", "2")]],
+    ["an indented key with spaces around `=`", '  A =  "a\nB=1"\n', [e("A", '  "a\nB=1"')]],
+    ["a comment behind the closing quote", 'A="a\nb" # c\n', [e("A", '"a\nb" # c')]],
+    ["quotes inside a comment or an unquoted value", '# x="\nA=1"\nB=2"\n', [e("A", '1"'), e("B", '2"')]],
+    ["an unread value over lines", 'export A="m\nB=1"\nK: "n\nC=2"\na.b="o\nD=3"\n1A="p\nE=4"\nF=5\n', [e("F", "5")]],
+    ["a quote that never closes", 'A="open\nB=1\n', [e("A", '"open'), e("B", "1")]],
+    ["a value holding the other quote over lines", 'A="it\'s\nB=1"\n', [e("A", "it's\nB=1")]],
+    ["a value behind U+0085, which Compose skips as a space", 'A=\u0085"x\nB=1"\n', [e("A", '\u0085"x\nB=1"')]],
+    ["a value behind a no-break space, which Compose skips too", 'A=\u00a0"x\nB=1"\n', [e("A", '\u00a0"x\nB=1"')]],
+    ["an empty quoted value before another quoted one", 'A=""\nB="x"\nC=1\n', [e("A", ""), e("B", "x"), e("C", "1")]],
+    ["a second value that opens behind a closing quote", 'A="x" B="m\nC=1\n"\nD=2\n', [e("A", '"x" B="m'), e("D", "2")]],
+    ["a repeated key", "A=1\nB=0\nA=2\n", [e("A", "2"), e("B", "0")]],
+  ])("GET reads %s, and putting that back changes no byte", async (_label, contents, entries) => {
+    await writeFile(file, contents, "utf8");
+    expect(await getEntries()).toEqual(entries);
+    expect((await putEnv(entries)).status).toBe(200);
+    expect(await readFile(file, "utf8")).toBe(contents);
+  });
+
+  it.each<[string, string, Entry[], RegExp]>([
+    ["a new quoted value behind an open quote", 'A="open\nB=1\n', [e("A", '"open'), e("B", "1"), e("N", "x y")], /never closes/],
+    ["a changed quoted value behind an open quote", "export A='open\nB=1\n", [e("B", "it's")], /never closes/],
+    ["a key set again behind a closing quote", 'A=1\nexport B="x" A=2\n', [e("A", "3")], /sets it again/],
+    ["a key named again behind a closing quote", 'A=1\nB="x" A\n', [e("A", "3"), e("B", '"x" A')], /sets it again/],
+  ])("PUT refuses %s and keeps the file", async (_label, contents, entries, message) => {
+    await writeFile(file, contents, "utf8");
+    const res = await putEnv(entries);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(message);
+    expect(await readFile(file, "utf8")).toBe(contents);
+    expect(await readdir(dir)).toEqual([".env"]);
+  });
+
+  it("keeps the lines compose reads and the API does not, and compose resolves them as before", async (ctx) => {
+    if (!(await composeAvailable())) ctx.skip("`docker compose version` failed: no compose binary to compare with");
+    const kept = [
+      "V1=a # c",
+      "export V2=a",
+      "a.b=1",
+      "a-b=2",
+      "1A=3",
+      "V3: a",
+      "HOME",
+      'V4="first',
+      'W=inner"',
+      'V5="\\0101"',
+      "V6 = a",
+    ];
+    const contents = (other: string) => [...kept, `OTHER=${other}`, ""].join("\n");
+    await writeFile(file, contents("old"), "utf8");
+    const before = await composeEnvironment(dir, ["V1"]);
+    expect(Object.keys(before)).toEqual(expect.arrayContaining(["V2", "a.b", "a-b", "1A", "V3", "HOME", "V4", "V5", "V6"]));
+    expect(before).not.toHaveProperty("W");
+
+    const read = await getEntries();
+    const changed = read.map((entry) => (entry.key === "OTHER" ? e("OTHER", "new") : entry));
+    expect((await putEnv(changed)).status).toBe(200);
+
+    expect(await readFile(file, "utf8")).toBe(contents("new"));
+    expect(await composeEnvironment(dir, ["V1"])).toEqual({ ...before, OTHER: "new" });
+  }, COMPOSE_TEST_TIMEOUT_MS);
+
+  it("a changed value is what compose resolves, whatever stood behind it", async (ctx) => {
+    if (!(await composeAvailable())) ctx.skip("`docker compose version` failed: no compose binary to compare with");
+    await writeFile(file, "A=old\nexport A=leaked\nB=old\nB: leaked\nHOME=old\nHOME\n", "utf8");
+    const keys = ["A", "B", "HOME"];
+    expect((await putEnv(keys.map((key) => e(key, "new")))).status).toBe(200);
+    expect(await composeEnvironment(dir, keys)).toMatchObject({ A: "new", B: "new", HOME: "new" });
+  }, COMPOSE_TEST_TIMEOUT_MS);
+
+  // Files assembled from fragments that exercise the split: comments, blank and
+  // unread lines, quoted values over lines, open quotes, repeated keys, both
+  // line ends, a byte order mark and bytes that are not UTF-8.
+  it("a PUT of what GET shows changes no byte of generated files", async () => {
+    const fragments = [
+      "# c", "# \"", "", "   ", "A=1", "A=2", "B='x'", 'B="y z"', "C=a # c", "D = 4", 'E="m', 'F=n"', "F='", "G=\\", '"', "'",
+      'export H="p', "I: 'q", 'J="a" K="b', "lone", "export L=1", "a.b=2", "M=\xfe", "# \xff", "N=\r",
+    ];
+    let seed = 1;
+    const random = (n: number) => {
+      seed = (seed * 48271) % 2147483647;
+      return seed % n;
+    };
+    const added = e("ADDED", "x y");
+    let refused = 0;
+    for (let round = 0; round < 300; round++) {
+      const lines = Array.from({ length: 1 + random(8) }, () => fragments[random(fragments.length)]! + (random(3) ? "\n" : "\r\n"));
+      const text = (random(5) ? "" : BOM) + lines.join("") + (random(4) ? "" : "Z=end");
+      await writeFile(file, bytes(text));
+      const read = await getEntries();
+
+      expect((await putEnv(read)).status).toBe(200);
+      expect(await fileText()).toBe(text);
+
+      // With a new key the old bytes stay in front and GET adds that key, or
+      // the PUT is refused and nothing changes.
+      const res = await putEnv([...read, added]);
+      if (res.status === 200) {
+        expect((await fileText()).startsWith(text)).toBe(true);
+        expect(await getEntries()).toEqual([...read, added]);
+      } else {
+        refused++;
+        expect(res.status).toBe(400);
+        expect(await fileText()).toBe(text);
+      }
+    }
+    expect(refused).toBeGreaterThan(0);
+    expect(refused).toBeLessThan(150);
+  }, 30_000);
+
+  // `.env` files GET refuses: a PUT starts from nothing and reads none of them.
+  it.each<[string, () => Promise<void>]>([
+    [
+      "with a second hard link",
+      async () => {
+        await writeFile(file, "# from the other name\nOLD=1\n", "utf8");
+        await link(file, resolve(dir, "other"));
+      },
+    ],
+    ["over 1 MiB", () => writeFile(file, "# too large\n".padEnd(ONE_MIB + 1, "#"), "utf8")],
+    [
+      "that is a symlink",
+      async () => {
+        await mkdir(resolve(BASE, "outside-routes"), { recursive: true });
+        await writeFile(resolve(BASE, "outside-routes", "target"), "# outside\nOLD=1\n", "utf8");
+        await symlink(resolve(BASE, "outside-routes", "target"), file);
+      },
+    ],
+    ["that is a FIFO", async () => void (await execFileAsync("mkfifo", [file]))],
+    [
+      "that is a unix socket",
+      async () => {
+        // A socket path has a short length limit: bind nearby, then move it.
+        const short = resolve(tmpdir(), `env-sock-${process.pid}`);
+        await rm(short, { force: true });
+        const server = createServer();
+        await new Promise<void>((done) => server.listen(short, done));
+        await rename(short, file);
+        server.close();
+      },
+    ],
+  ])("PUT replaces a `.env` %s without reading it", async (_label, plant) => {
+    await plant();
+    expect((await putEnv([e("A", "1")])).status).toBe(200);
+    expect(await readFile(file, "utf8")).toBe("A=1\n");
+  });
+
+  // Mode 000 does not stop root from reading.
+  it.skipIf(process.getuid?.() === 0).each<[string, string]>([
+    ["file", file],
+    ["app directory", dir],
+  ])("answers an unreadable `.env` (%s) with 500, no path, and keeps it", async (_label, locked) => {
+    await writeFile(file, "A=1\n", "utf8");
+    const { mode } = await stat(locked);
+    await chmod(locked, 0o000);
+    try {
+      const res = await putEnv([e("A", "2")]);
+      expect(res.status).toBe(500);
+      const text = await res.text();
+      expect(text).toContain("nothing was changed");
+      expect(text).not.toContain(BASE);
+    } finally {
+      await chmod(locked, mode);
+    }
+    expect(await readFile(file, "utf8")).toBe("A=1\n");
+    expect(await readdir(dir)).toEqual([".env"]);
+  });
+
+  it("refuses a PUT whose kept and new lines exceed 1 MiB together", async () => {
+    const contents = "#".repeat(ONE_MIB - 5) + "\n";
+    await writeFile(file, contents, "utf8");
+    // Exactly 1 MiB fits.
+    expect((await putEnv([e("A", "1")])).status).toBe(200);
+    expect((await stat(file)).size).toBe(ONE_MIB);
+    const res = await putEnv([e("A", "22")]);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/1 MiB/);
+    expect((await stat(file)).size).toBe(ONE_MIB);
+    expect(await getEntries()).toEqual([e("A", "1")]);
   });
 });

@@ -141,7 +141,7 @@ The same chain in words:
 | `src/mcp/server.ts` | the 5 `relay_*` tools and their zod input schemas | `src/services`, `src/config/version.ts` |
 | `src/services/apps.ts` | app-name and path containment (`safeAppDir`), app listing and detail, deploy and rollback entrypoints, log fetch | `src/deploy/engine.ts`, `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/deploy/git.ts`, `src/config`, `src/deploy/timeouts.ts`, `src/services/upstream.ts`, `src/services/branch-name.ts` |
 | `src/services/history.ts` | the deploy history file, newest 100 records, atomic writes; also the `interrupted` record (with its `kind` and marker id) for a deploy or rollback the relay died in | `src/config/env.ts`, `src/deploy/timeouts.ts` |
-| `src/services/env.ts` | read and write of each app's `.env` (flat `KEY=VALUE`) | `src/services/apps.ts` for containment, `src/config/bounded-file.ts` |
+| `src/services/env.ts` | read and write of each app's `.env` (flat `KEY=VALUE`); a write replaces only the lines of changed, added and removed keys | `src/services/apps.ts` for containment, `src/config/bounded-file.ts` |
 | `src/services/upstream.ts` | read-only upstream state per app (`git ls-remote`, cached), and the uncached lookup of a deploy's branch | `src/deploy/git.ts`, `src/services/branch-name.ts` |
 | `src/services/cpu.ts` | host CPU usage from `/proc/stat` | -- |
 | `src/services/branch-name.ts`, `src/services/deploy-id.ts` | leaf validators shared across layers; `branch-name.ts` also builds the only form in which a branch reaches git (`refs/heads/<name>`) | -- |

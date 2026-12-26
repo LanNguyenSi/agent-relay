@@ -1,22 +1,23 @@
 /**
  * Read and write .env files for managed apps.
  *
- * Deliberately minimal: a flat list of key=value entries, one per line. No
- * support for export prefixes or interpolation: the panel surfaces a plain
- * key/value editor, so values are literal. The .env format we emit is a
+ * Deliberately minimal: a flat list of key=value entries. No support for
+ * export prefixes or interpolation: the panel surfaces a plain key/value
+ * editor, so values are literal. The .env format we emit is a
  * Compose-compatible subset (https://docs.docker.com/compose/environment-variables/env-file/);
  * line breaks in a value are written as escapes, so it stays on one line.
  *
- * Known limitation: only well-formed `KEY=VALUE` lines survive a read→write
- * round-trip. Comments, blank lines, `export KEY=VALUE` lines, lines whose
- * key is not a valid identifier and lines without `=` are all dropped. Teams that rely on commented .env files should keep
- * the comments elsewhere (e.g. `.env.example`). Documented in docs.
+ * A write edits the file it finds: `envUnits` gives the lines that set a
+ * variable, only the units of changed and removed keys are replaced or
+ * dropped, and new keys are appended. Comments, blank lines and the other lines
+ * the API does not read keep their bytes; an unread line behind a changed key
+ * that sets it again goes too. Documented in docs.
  */
 import { lstat, open, readdir, rename, rm, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { safeAppDir } from "./apps.js";
-import { readBoundedRegularFile } from "../config/bounded-file.js";
+import { readBoundedRegularBytes, readBoundedRegularFile } from "../config/bounded-file.js";
 
 export interface EnvEntry {
   key: string;
@@ -40,33 +41,150 @@ const ENV_ESCAPES: Record<string, string> = {
   v: "\v",
 };
 
-// Parse a .env file. Silently skips blank and comment lines. Lines that do
-// not match `KEY=VALUE` are skipped as well — a noisy parser would make the
-// panel refuse to open existing real-world .env files.
-export function parseEnv(contents: string): EnvEntry[] {
-  const entries: EnvEntry[] = [];
-  const lines = contents.split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = line.indexOf("=");
-    if (eq < 0) continue;
-    const key = line.slice(0, eq).trim();
-    if (!ENV_KEY.test(key)) continue;
-    let value = line.slice(eq + 1);
-    // Strip a single pair of surrounding quotes if present. Escapes are
-    // decoded inside double quotes only, in one pass, so that an escaped
-    // backslash followed by `n` does not turn into a line break.
-    if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
-      value = value
-        .slice(1, -1)
-        .replace(/\\([\\"$nrtabfv])/g, (_, c: string) => ENV_ESCAPES[c]!);
-    } else if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
-      value = value.slice(1, -1);
-    }
-    entries.push({ key, value });
+// A line that sets a variable as Compose reads it, with the lines of a quoted
+// value that runs further. Blank lines, comments and other lines belong to no
+// unit.
+interface EnvUnit {
+  /** Byte offsets in the file; `end` lies behind the line end. */
+  start: number;
+  end: number;
+  /** The line end of the unit's last line. */
+  eol: string;
+  /** The variable of the unit's first statement. */
+  key: string;
+  /** The variables of further statements behind closing quotes. */
+  later: string[];
+  /** What the API reads from the unit; null for a line it does not read. */
+  entry: EnvEntry | null;
+}
+
+// Space as Compose skips it inside a line, U+0085 included.
+const SPACE = "[\\t\\v\\f\\r \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]";
+
+// A statement as Compose reads it: a name, then `=` or `:` and maybe the quote
+// that opens the value, or nothing more on the line (the name alone). Also
+// after `export`, and with names the API does not accept.
+const STATEMENT = new RegExp(
+  `${SPACE}*(?:export${SPACE}+)?([\\p{L}\\p{N}_.\\-[\\]]+)${SPACE}*(?:[=:]${SPACE}*(["'])?|(?![^\\n]))`,
+  "uy",
+);
+
+// Where the quote opened before `from` closes, on this line or a later one. A
+// backslash takes the next character with it.
+function closingQuote(text: string, from: number, quote: string): number {
+  for (let i = from; i < text.length; i++) {
+    if (text[i] === "\\") i++;
+    else if (text[i] === quote) return i;
   }
-  return entries;
+  return -1;
+}
+
+// The line end of the line that holds `at`: where its text stops, and the end.
+function lineEnd(text: string, at: number): { stop: number; eol: string } {
+  const lf = text.indexOf("\n", at);
+  if (lf < 0) return { stop: text.length, eol: "" };
+  return text[lf - 1] === "\r" ? { stop: lf - 1, eol: "\r\n" } : { stop: lf, eol: "\n" };
+}
+
+// The entry the API reads from a line, or from the lines of a multi-line value.
+// Lines that do not match `KEY=VALUE` give none: a noisy parser would make the
+// panel refuse to open existing real-world files.
+function readEntry(text: string): EnvEntry | null {
+  const eq = text.indexOf("=");
+  if (eq < 0) return null;
+  const key = text.slice(0, eq).trim();
+  if (!ENV_KEY.test(key)) return null;
+  let value = text.slice(eq + 1);
+  // Strip a single pair of surrounding quotes if present. Escapes are
+  // decoded inside double quotes only, in one pass, so that an escaped
+  // backslash followed by `n` does not turn into a line break.
+  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+    value = value
+      .slice(1, -1)
+      .replace(/\\([\\"$nrtabfv])/g, (_, c: string) => ENV_ESCAPES[c]!);
+  } else if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
+    value = value.slice(1, -1);
+  }
+  return { key, value };
+}
+
+const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+
+function bomLength(data: Buffer): number {
+  return data.subarray(0, BOM.length).equals(BOM) ? BOM.length : 0;
+}
+
+// The one split reading and writing share: the units in file order. The file is
+// their bytes and the bytes between them, so an edit copies what it does not
+// replace. A quote that never closes adds no line to its unit. Nothing is kept
+// per line: a 1 MiB file of short lines stays cheap.
+function* envUnits(data: Buffer): Generator<EnvUnit> {
+  const skip = bomLength(data);
+  const text = data.toString("utf8", skip);
+  // The start of the current line, in characters and in bytes.
+  let at = 0;
+  let start = skip;
+  while (at < text.length) {
+    STATEMENT.lastIndex = at;
+    let statement = STATEMENT.exec(text);
+    const key = statement?.[1];
+    const later: string[] = [];
+    let last = at;
+    let multiline = false;
+    while (statement) {
+      const quote = statement[2];
+      const close = quote ? closingQuote(text, STATEMENT.lastIndex, quote) : -1;
+      if (close < 0) break;
+      // Only the first statement starts at the line start.
+      if (last === at) multiline = close > lineEnd(text, at).stop;
+      last = close;
+      // Compose reads on behind a closing quote.
+      STATEMENT.lastIndex = close + 1;
+      statement = STATEMENT.exec(text);
+      if (statement) later.push(statement[1]!);
+    }
+
+    const { stop, eol } = lineEnd(text, last);
+    const from = at;
+    let end = start;
+    while (at <= stop && at < text.length) {
+      const lf = text.indexOf("\n", at);
+      at = lf < 0 ? text.length : lf + 1;
+      const byte = data.indexOf("\n", end);
+      end = byte < 0 ? data.length : byte + 1;
+    }
+    if (key !== undefined) {
+      const entry = readEntry(text.slice(from, multiline ? stop : lineEnd(text, from).stop));
+      yield { start, end, eol, key, later, entry };
+    }
+    start = end;
+  }
+}
+
+// The value of each key the API reads; a later unit of a key wins.
+function readValues(data: Buffer): Map<string, string> {
+  const values = new Map<string, string>();
+  for (const { entry } of envUnits(data)) {
+    if (entry) values.set(entry.key, entry.value);
+  }
+  return values;
+}
+
+// The line end most lines of the file use.
+function dominantEol(data: Buffer): string {
+  let crlf = 0;
+  let lf = 0;
+  for (let at = data.indexOf("\n"); at >= 0; at = data.indexOf("\n", at + 1)) {
+    if (data[at - 1] === 0x0d) crlf++;
+    else lf++;
+  }
+  return crlf > lf ? "\r\n" : "\n";
+}
+
+// Parse a .env file: one entry per key the API reads.
+export function parseEnv(contents: string): EnvEntry[] {
+  const values = readValues(Buffer.from(contents, "utf8"));
+  return Array.from(values, ([key, value]) => ({ key, value }));
 }
 
 // Serialize entries back to canonical .env. Values containing whitespace or
@@ -195,7 +313,117 @@ async function sweepStaleEnvTmp(dir: string): Promise<void> {
   if (removed > 0) console.warn(`[env] removed ${removed} stale .env temp file(s) left by an interrupted write`);
 }
 
-// Write the full set of entries atomically: create a uniquely named temp
+// The file that holds `entries`, edited from `current`. A key with the value
+// the API reads keeps all its lines. A changed key is written where its last
+// unit stands; it loses the earlier ones and every line behind that sets it
+// again. A key not in `entries` loses its units. A new key is appended. All
+// other bytes stay where they are.
+function editEnv(current: Buffer, entries: EnvEntry[]): Buffer {
+  const serialized = new Map(entries.map((entry) => [entry.key, serializeEnv([entry]).slice(0, -1)]));
+  const requested = new Map(entries.map((entry) => [entry.key, entry.value]));
+
+  const values = new Map<string, string>();
+  const lastOfKey = new Map<string, number>();
+  for (const { start, entry } of envUnits(current)) {
+    if (!entry) continue;
+    values.set(entry.key, entry.value);
+    lastOfKey.set(entry.key, start);
+  }
+  // The keys whose value is new or different.
+  const changed = new Map([...requested].filter(([key, value]) => values.get(key) !== value));
+  // Whether a statement for `key` in the unit at `start` would override the new
+  // value: it stands behind the place where that is written.
+  const overrides = (key: string, start: number) =>
+    changed.has(key) && start > (lastOfKey.get(key) ?? Infinity);
+
+  const out: Buffer[] = [];
+  let done = 0;
+  const replace = ({ start, end }: EnvUnit, line = "") => {
+    if (start > done) out.push(current.subarray(done, start));
+    if (line) out.push(Buffer.from(line));
+    done = end;
+  };
+  for (const unit of envUnits(current)) {
+    const key = unit.entry?.key;
+    if (key !== undefined && requested.get(key) !== values.get(key)) {
+      const written = requested.has(key) && lastOfKey.get(key) === unit.start;
+      replace(unit, written ? serialized.get(key) + unit.eol : "");
+    } else if (overrides(unit.key, unit.start)) {
+      replace(unit);
+    } else {
+      const set = unit.later.find((later) => overrides(later, unit.start));
+      if (set !== undefined) {
+        throw new Error(
+          `Cannot write ${set}: an assignment behind a closing quote on a later line of the .env file sets it again`,
+        );
+      }
+    }
+  }
+  out.push(current.subarray(done));
+
+  let result = Buffer.concat(out);
+  const added = entries.filter(({ key }) => !values.has(key));
+  if (added.length > 0) {
+    const eol = dominantEol(current);
+    const open = result.length > bomLength(result) && result.at(-1) !== 0x0a;
+    const lines = added.map(({ key }) => serialized.get(key) + eol).join("");
+    result = Buffer.concat([result, Buffer.from(open ? eol + lines : lines)]);
+  }
+
+  // A kept line that opens a quote and never closes it would take in the
+  // quote of a line written behind it, and that line would no longer be read.
+  const after = readValues(result);
+  for (const [key, value] of changed) {
+    if (after.get(key) !== value) {
+      throw new Error(`Cannot write ${key}: a quote in the .env file that never closes would take the line in`);
+    }
+  }
+  return result;
+}
+
+// An existing `.env` that could not be read for a reason readAppEnv has no
+// answer for. The message carries no path: the route returns it to callers.
+export class EnvFileReadError extends Error {
+  constructor(name: string) {
+    super(`Cannot read ${name}'s .env; nothing was changed`);
+    this.name = "EnvFileReadError";
+  }
+}
+
+// The bytes a write edits. A missing file, one readAppEnv refuses and one that
+// is not a regular file count as empty, so the write replaces them without
+// reading through them.
+async function currentEnv(name: string, path: string): Promise<Buffer> {
+  try {
+    const outcome = await readBoundedRegularBytes(path, {
+      maxBytes: ENV_MAX_BYTES,
+      followSymlinks: false,
+      refuseHardlinks: true,
+    });
+    return outcome.kind === "content" ? outcome.content : Buffer.alloc(0);
+  } catch {
+    // A socket cannot even be opened; what is no regular file is replaced.
+    const found = await lstat(path).catch(() => null);
+    if (found && !found.isFile()) return Buffer.alloc(0);
+    throw new EnvFileReadError(name);
+  }
+}
+
+// The last write queued per `.env` path. Writes of one app run one after the
+// other, so each edits what the one before it left.
+const envWrites = new Map<string, Promise<unknown>>();
+
+// Store `entries` in <appDir>/.env, keeping the lines of the keys they leave
+// as they are (see editEnv).
+export async function writeAppEnv(name: string, entries: EnvEntry[]): Promise<void> {
+  const dir = await safeAppDir(name);
+  const path = resolve(dir, ".env");
+  const turn = (envWrites.get(path) ?? Promise.resolve()).then(() => replaceEnvFile(name, dir, entries));
+  envWrites.set(path, turn.catch(() => undefined));
+  await turn;
+}
+
+// Write the edited file atomically: create a uniquely named temp
 // file in the app dir exclusively (`wx` = O_CREAT|O_EXCL, which fails on any
 // existing path, symlink included, so a link planted in the app checkout
 // cannot redirect the write), write and fsync through the handle, force the
@@ -207,22 +435,21 @@ async function sweepStaleEnvTmp(dir: string): Promise<void> {
 // its target: the link is just a file in the app checkout and the secrets
 // land in a fresh regular file the relay owns. A failed write removes the
 // temp file it created (best effort, by its exact path) and rethrows; stale
-// temp files of earlier crashed writes are swept first. A body larger than
+// temp files of earlier crashed writes are swept first. A result larger than
 // ENV_MAX_BYTES is refused before the temp file is created: readAppEnv would
 // not read it back.
-export async function writeAppEnv(name: string, entries: EnvEntry[]): Promise<void> {
-  const dir = await safeAppDir(name);
+async function replaceEnvFile(name: string, dir: string, entries: EnvEntry[]): Promise<void> {
   const path = resolve(dir, ".env");
   await sweepStaleEnvTmp(dir);
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  const body = serializeEnv(entries);
-  if (Buffer.byteLength(body, "utf8") > ENV_MAX_BYTES) {
+  const body = editEnv(await currentEnv(name, path), entries);
+  if (body.length > ENV_MAX_BYTES) {
     throw new Error("The .env file would exceed 1 MiB; reduce the number or size of the values");
   }
   const handle = await open(tmp, "wx", 0o600);
   try {
     await handle.chmod(0o600);
-    await handle.writeFile(body, "utf8");
+    await handle.writeFile(body);
     await handle.sync();
     await handle.close();
     await rename(tmp, path);

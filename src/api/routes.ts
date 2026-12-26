@@ -478,6 +478,7 @@ api.put("/apps/:name/env", async (c) => {
     return c.json({ entries });
   } catch (err) {
     if (err instanceof RelayConfigError) return c.json({ error: err.message }, 404);
+    if (err instanceof appEnv.EnvFileReadError) return c.json({ error: err.message }, 500);
     if (err instanceof Error) return c.json({ error: err.message }, 400);
     throw err;
   }
