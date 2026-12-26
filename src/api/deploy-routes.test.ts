@@ -255,8 +255,8 @@ describe("POST deploy / rollback: unreadable or unknown body key", () => {
     });
   }
 
-  // The body read itself can fail (a client that aborts mid-body): the stream
-  // delivers a first chunk and then errors. The read is the first thing the
+  // The body read itself can fail (a client that aborts mid-body): the body
+  // stream errors on read. The read is the first thing the
   // handler does, so a swallowed read error must not fall back to an empty body
   // and start the operation. Content-Length, below the cap, keeps the bodyLimit
   // middleware from consuming the stream first, so the failing read is the
