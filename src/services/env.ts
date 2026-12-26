@@ -7,10 +7,11 @@
  * Compose-compatible subset (https://docs.docker.com/compose/environment-variables/env-file/);
  * line breaks in a value are written as escapes, so it stays on one line.
  *
- * A write edits the file it finds: `splitEnv` cuts it into units, and only the
- * unit of a changed or removed key is replaced or dropped, and new keys are
- * appended. Comments, blank lines and lines the API does not read keep their
- * bytes. Documented in docs.
+ * A write edits the file it finds: `envUnits` gives the lines that set a
+ * variable, only the units of changed and removed keys are replaced or
+ * dropped, and new keys are appended. Comments, blank lines and the other lines
+ * the API does not read keep their bytes; an unread line behind a changed key
+ * that sets it again goes too. Documented in docs.
  */
 import { lstat, open, readdir, rename, rm, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -40,82 +41,55 @@ const ENV_ESCAPES: Record<string, string> = {
   v: "\v",
 };
 
-// A comment, a blank line, a line the API does not read, or one entry, with
-// the line ends that belong to it. An entry whose quoted value runs over
-// several lines is one unit.
+// A line that sets a variable as Compose reads it, with the lines of a quoted
+// value that runs further. Blank lines, comments and other lines belong to no
+// unit.
 interface EnvUnit {
-  raw: Buffer;
+  /** Byte offsets in the file; `end` lies behind the line end. */
+  start: number;
+  end: number;
   /** The line end of the unit's last line. */
-  end: string;
-  /** What the API reads from the unit; null for a unit it does not read. */
+  eol: string;
+  /** The variable of the unit's first statement. */
+  key: string;
+  /** The variables of further statements behind closing quotes. */
+  later: string[];
+  /** What the API reads from the unit; null for a line it does not read. */
   entry: EnvEntry | null;
 }
 
-interface EnvLine {
-  raw: Buffer;
-  /** The line without its end; bytes that are not UTF-8 are replaced here only. */
-  text: string;
-  end: string;
+// Space as Compose skips it inside a line, U+0085 included.
+const SPACE = "[\\t\\v\\f\\r \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]";
+
+// A statement as Compose reads it: a name, then `=` or `:` and maybe the quote
+// that opens the value, or nothing more on the line (the name alone). Also
+// after `export`, and with names the API does not accept.
+const STATEMENT = new RegExp(
+  `${SPACE}*(?:export${SPACE}+)?([\\p{L}\\p{N}_.\\-[\\]]+)${SPACE}*(?:[=:]${SPACE}*(["'])?|(?![^\\n]))`,
+  "uy",
+);
+
+// Where the quote opened before `from` closes, on this line or a later one. A
+// backslash takes the next character with it.
+function closingQuote(text: string, from: number, quote: string): number {
+  for (let i = from; i < text.length; i++) {
+    if (text[i] === "\\") i++;
+    else if (text[i] === quote) return i;
+  }
+  return -1;
 }
 
-// Only LF ends a line, alone or after a CR.
-function splitLines(data: Buffer): EnvLine[] {
-  const lines: EnvLine[] = [];
-  let start = 0;
-  while (start < data.length) {
-    const lf = data.indexOf("\n", start);
-    const next = lf < 0 ? data.length : lf + 1;
-    const end = lf < 0 ? "" : lf > start && data[lf - 1] === 0x0d ? "\r\n" : "\n";
-    lines.push({ raw: data.subarray(start, next), text: data.toString("utf8", start, next - end.length), end });
-    start = next;
-  }
-  return lines;
-}
-
-// A statement as Compose reads it, up to the quote that opens its value: also
-// after `export`, with `:` for `=`, and with keys the API does not read.
-const QUOTED_VALUE_START = /\s*(?:export\s+)?[\p{L}\p{N}_.\-[\]]+\s*[=:]\s*(["'])/uy;
-
-// Where the quote opened before `from` on line `first` closes. A backslash
-// takes the next character with it; a line end does the same for a last one.
-function closingQuote(lines: EnvLine[], first: number, from: number, quote: string) {
-  for (let line = first; line < lines.length; line++) {
-    const { text } = lines[line]!;
-    for (let i = line === first ? from : 0; i < text.length; i++) {
-      if (text[i] === "\\") i++;
-      else if (text[i] === quote) return { line, after: i + 1 };
-    }
-  }
-  return null;
-}
-
-// The last line of the unit that starts on line `first`, and whether the value
-// of its first statement runs over lines. Compose reads on behind a closing
-// quote, so a later statement on that line can carry the unit further. A quote
-// that never closes adds no line.
-function unitExtent(lines: EnvLine[], first: number): { last: number; multiline: boolean } {
-  let last = first;
-  let from = 0;
-  let multiline = false;
-  for (let statement = 0; ; statement++) {
-    QUOTED_VALUE_START.lastIndex = from;
-    const open = QUOTED_VALUE_START.exec(lines[last]!.text);
-    if (!open) break;
-    const close = closingQuote(lines, last, QUOTED_VALUE_START.lastIndex, open[1]!);
-    if (!close) break;
-    if (statement === 0) multiline = close.line > first;
-    last = close.line;
-    from = close.after;
-  }
-  return { last, multiline };
+// The line end of the line that holds `at`: where its text stops, and the end.
+function lineEnd(text: string, at: number): { stop: number; eol: string } {
+  const lf = text.indexOf("\n", at);
+  if (lf < 0) return { stop: text.length, eol: "" };
+  return text[lf - 1] === "\r" ? { stop: lf - 1, eol: "\r\n" } : { stop: lf, eol: "\n" };
 }
 
 // The entry the API reads from a line, or from the lines of a multi-line value.
-// Blank lines, comments and lines that do not match `KEY=VALUE` give none: a
-// noisy parser would make the panel refuse to open existing real-world files.
+// Lines that do not match `KEY=VALUE` give none: a noisy parser would make the
+// panel refuse to open existing real-world files.
 function readEntry(text: string): EnvEntry | null {
-  const trimmed = text.trim();
-  if (!trimmed || trimmed.startsWith("#")) return null;
   const eq = text.indexOf("=");
   if (eq < 0) return null;
   const key = text.slice(0, eq).trim();
@@ -136,35 +110,80 @@ function readEntry(text: string): EnvEntry | null {
 
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 
-// The one split reading and writing share: `bom` and the units' `raw` joined
-// give the file again. `eol` is the line end most lines use.
-function splitEnv(data: Buffer): { bom: Buffer; units: EnvUnit[]; eol: string } {
-  const bom = data.subarray(0, data.subarray(0, BOM.length).equals(BOM) ? BOM.length : 0);
-  const lines = splitLines(data.subarray(bom.length));
-  const units: EnvUnit[] = [];
-  for (let first = 0; first < lines.length; ) {
-    const { last, multiline } = unitExtent(lines, first);
-    const own = lines.slice(first, last + 1);
-    // A multi-line value keeps its inner line ends, as Compose reads it.
-    const text = multiline
-      ? own.map((line, i) => (i < own.length - 1 ? line.text + line.end : line.text)).join("")
-      : own[0]!.text;
-    units.push({ raw: Buffer.concat(own.map((line) => line.raw)), end: lines[last]!.end, entry: readEntry(text) });
-    first = last + 1;
+function bomLength(data: Buffer): number {
+  return data.subarray(0, BOM.length).equals(BOM) ? BOM.length : 0;
+}
+
+// The one split reading and writing share: the units in file order. The file is
+// their bytes and the bytes between them, so an edit copies what it does not
+// replace. A quote that never closes adds no line to its unit. Nothing is kept
+// per line: a 1 MiB file of short lines stays cheap.
+function* envUnits(data: Buffer): Generator<EnvUnit> {
+  const skip = bomLength(data);
+  const text = data.toString("utf8", skip);
+  // The start of the current line, in characters and in bytes.
+  let at = 0;
+  let start = skip;
+  while (at < text.length) {
+    STATEMENT.lastIndex = at;
+    let statement = STATEMENT.exec(text);
+    const key = statement?.[1];
+    const later: string[] = [];
+    let last = at;
+    let multiline = false;
+    while (statement) {
+      const quote = statement[2];
+      const close = quote ? closingQuote(text, STATEMENT.lastIndex, quote) : -1;
+      if (close < 0) break;
+      // Only the first statement starts at the line start.
+      if (last === at) multiline = close > lineEnd(text, at).stop;
+      last = close;
+      // Compose reads on behind a closing quote.
+      STATEMENT.lastIndex = close + 1;
+      statement = STATEMENT.exec(text);
+      if (statement) later.push(statement[1]!);
+    }
+
+    const { stop, eol } = lineEnd(text, last);
+    const from = at;
+    let end = start;
+    while (at <= stop && at < text.length) {
+      const lf = text.indexOf("\n", at);
+      at = lf < 0 ? text.length : lf + 1;
+      const byte = data.indexOf("\n", end);
+      end = byte < 0 ? data.length : byte + 1;
+    }
+    if (key !== undefined) {
+      const entry = readEntry(text.slice(from, multiline ? stop : lineEnd(text, from).stop));
+      yield { start, end, eol, key, later, entry };
+    }
+    start = end;
   }
-  const crlf = lines.filter((line) => line.end === "\r\n").length;
-  const lf = lines.filter((line) => line.end === "\n").length;
-  return { bom, units, eol: crlf > lf ? "\r\n" : "\n" };
 }
 
 // The value of each key the API reads; a later unit of a key wins.
-function readValues(units: EnvUnit[]): Map<string, string> {
-  return new Map(units.flatMap(({ entry }) => (entry ? [[entry.key, entry.value] as const] : [])));
+function readValues(data: Buffer): Map<string, string> {
+  const values = new Map<string, string>();
+  for (const { entry } of envUnits(data)) {
+    if (entry) values.set(entry.key, entry.value);
+  }
+  return values;
+}
+
+// The line end most lines of the file use.
+function dominantEol(data: Buffer): string {
+  let crlf = 0;
+  let lf = 0;
+  for (let at = data.indexOf("\n"); at >= 0; at = data.indexOf("\n", at + 1)) {
+    if (data[at - 1] === 0x0d) crlf++;
+    else lf++;
+  }
+  return crlf > lf ? "\r\n" : "\n";
 }
 
 // Parse a .env file: one entry per key the API reads.
 export function parseEnv(contents: string): EnvEntry[] {
-  const values = readValues(splitEnv(Buffer.from(contents, "utf8")).units);
+  const values = readValues(Buffer.from(contents, "utf8"));
   return Array.from(values, ([key, value]) => ({ key, value }));
 }
 
@@ -295,34 +314,67 @@ async function sweepStaleEnvTmp(dir: string): Promise<void> {
 }
 
 // The file that holds `entries`, edited from `current`. A key with the value
-// the API reads keeps all its units; a changed key is written where its last
-// unit stands and loses the earlier ones; a key not in `entries` loses all of
-// them; a new key is appended. Every other unit keeps its bytes and its place.
+// the API reads keeps all its lines. A changed key is written where its last
+// unit stands; it loses the earlier ones and every line behind that sets it
+// again. A key not in `entries` loses its units. A new key is appended. All
+// other bytes stay where they are.
 function editEnv(current: Buffer, entries: EnvEntry[]): Buffer {
   const serialized = new Map(entries.map((entry) => [entry.key, serializeEnv([entry]).slice(0, -1)]));
   const requested = new Map(entries.map((entry) => [entry.key, entry.value]));
-  const { bom, units, eol } = splitEnv(current);
-  const values = readValues(units);
-  const lastOfKey = new Map(units.flatMap((unit) => (unit.entry ? [[unit.entry.key, unit] as const] : [])));
+
+  const values = new Map<string, string>();
+  const lastOfKey = new Map<string, number>();
+  for (const { start, entry } of envUnits(current)) {
+    if (!entry) continue;
+    values.set(entry.key, entry.value);
+    lastOfKey.set(entry.key, start);
+  }
+  // The keys whose value is new or different.
+  const changed = new Map([...requested].filter(([key, value]) => values.get(key) !== value));
+  // Whether a statement for `key` in the unit at `start` would override the new
+  // value: it stands behind the place where that is written.
+  const overrides = (key: string, start: number) =>
+    changed.has(key) && start > (lastOfKey.get(key) ?? Infinity);
 
   const out: Buffer[] = [];
-  for (const unit of units) {
+  let done = 0;
+  const replace = ({ start, end }: EnvUnit, line = "") => {
+    if (start > done) out.push(current.subarray(done, start));
+    if (line) out.push(Buffer.from(line));
+    done = end;
+  };
+  for (const unit of envUnits(current)) {
     const key = unit.entry?.key;
-    if (key === undefined || requested.get(key) === values.get(key)) out.push(unit.raw);
-    else if (requested.has(key) && lastOfKey.get(key) === unit) out.push(Buffer.from(serialized.get(key) + unit.end));
+    if (key !== undefined && requested.get(key) !== values.get(key)) {
+      const written = requested.has(key) && lastOfKey.get(key) === unit.start;
+      replace(unit, written ? serialized.get(key) + unit.eol : "");
+    } else if (overrides(unit.key, unit.start)) {
+      replace(unit);
+    } else {
+      const set = unit.later.find((later) => overrides(later, unit.start));
+      if (set !== undefined) {
+        throw new Error(
+          `Cannot write ${set}: an assignment behind a closing quote on a later line of the .env file sets it again`,
+        );
+      }
+    }
   }
+  out.push(current.subarray(done));
+
+  let result = Buffer.concat(out);
   const added = entries.filter(({ key }) => !values.has(key));
   if (added.length > 0) {
-    if (out.length > 0 && out.at(-1)!.at(-1) !== 0x0a) out.push(Buffer.from(eol));
-    for (const { key } of added) out.push(Buffer.from(serialized.get(key) + eol));
+    const eol = dominantEol(current);
+    const open = result.length > bomLength(result) && result.at(-1) !== 0x0a;
+    const lines = added.map(({ key }) => serialized.get(key) + eol).join("");
+    result = Buffer.concat([result, Buffer.from(open ? eol + lines : lines)]);
   }
-  const result = Buffer.concat([bom, ...out]);
 
   // A kept line that opens a quote and never closes it would take in the
   // quote of a line written behind it, and that line would no longer be read.
-  const after = readValues(splitEnv(result).units);
-  for (const { key, value } of entries) {
-    if (values.get(key) !== value && after.get(key) !== value) {
+  const after = readValues(result);
+  for (const [key, value] of changed) {
+    if (after.get(key) !== value) {
       throw new Error(`Cannot write ${key}: a quote in the .env file that never closes would take the line in`);
     }
   }
@@ -338,8 +390,9 @@ export class EnvFileReadError extends Error {
   }
 }
 
-// The bytes a write edits. A missing file and one readAppEnv refuses count as
-// empty, so the write replaces them without reading through them.
+// The bytes a write edits. A missing file, one readAppEnv refuses and one that
+// is not a regular file count as empty, so the write replaces them without
+// reading through them.
 async function currentEnv(name: string, path: string): Promise<Buffer> {
   try {
     const outcome = await readBoundedRegularBytes(path, {
@@ -349,6 +402,9 @@ async function currentEnv(name: string, path: string): Promise<Buffer> {
     });
     return outcome.kind === "content" ? outcome.content : Buffer.alloc(0);
   } catch {
+    // A socket cannot even be opened; what is no regular file is replaced.
+    const found = await lstat(path).catch(() => null);
+    if (found && !found.isFile()) return Buffer.alloc(0);
     throw new EnvFileReadError(name);
   }
 }

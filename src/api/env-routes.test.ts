@@ -5,7 +5,9 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFile } from "node:child_process";
-import { chmod, link, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { api } from "./routes.js";
@@ -445,6 +447,23 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
     ],
     ["a changed multi-line value takes one line", 'A="m\nB=1"\nC=1\n', [e("A", "z"), e("C", "1")], "A=z\nC=1\n"],
     ["a removed multi-line value loses all its lines", "A='m\n\nB=1'\nC=1\n", [e("C", "1")], "C=1\n"],
+    ["a changed multi-line value on a last line without an end stays so", 'A="m\nn"', [e("A", "z")], "A=z"],
+    ["a new key starts the file behind a byte order mark left alone", `${BOM}B=1\n`, [e("A", "1")], `${BOM}A=1\n`],
+    // Lines behind a changed key that set it again, as Compose reads them.
+    ["a changed key loses a later export line", "A=old\nB=1\nexport A=leaked\n", [e("A", "new"), e("B", "1")], "A=new\nB=1\n"],
+    ["a changed key loses a later colon line", "A=old\nA: leaked\n#\n", [e("A", "new")], "A=new\n#\n"],
+    ["a changed key loses later lines holding only its name", "A=old\nA\nexport A \r\nB=1\n", [e("A", "new"), e("B", "1")], "A=new\nB=1\n"],
+    ["a changed key loses a later unread value over lines", 'A=1\nexport A="m\nB=9"\n#\n', [e("A", "2")], "A=2\n#\n"],
+    ["a changed key keeps an earlier export line", "export A=0\nA=1\n", [e("A", "2")], "export A=0\nA=2\n"],
+    ["an unchanged key keeps its later lines", "A=1\nexport A=2\nA: 3\nA\nB=1\n", [e("A", "1"), e("B", "2")], "A=1\nexport A=2\nA: 3\nA\nB=2\n"],
+    ["a removed key keeps its later lines", "A=1\nexport A=2\n", [], "export A=2\n"],
+    ["a new key is written behind an unread line with its name", "export A=1\n", [e("A", "2")], "export A=1\nA=2\n"],
+    [
+      "an assignment behind a closing quote above the changed key stays",
+      'export B="x" A=0\nA=1\n',
+      [e("A", "2")],
+      'export B="x" A=0\nA=2\n',
+    ],
     [
       "the lines of an unread multi-line value are not keys",
       'export A="m\nB=1"\nK: "n\nC=2\n"\n',
@@ -482,6 +501,8 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
     ["quotes inside a comment or an unquoted value", '# x="\nA=1"\nB=2"\n', [e("A", '1"'), e("B", '2"')]],
     ["an unread value over lines", 'export A="m\nB=1"\nK: "n\nC=2"\na.b="o\nD=3"\n1A="p\nE=4"\nF=5\n', [e("F", "5")]],
     ["a quote that never closes", 'A="open\nB=1\n', [e("A", '"open'), e("B", "1")]],
+    ["a value holding the other quote over lines", 'A="it\'s\nB=1"\n', [e("A", "it's\nB=1")]],
+    ["a value behind U+0085, which Compose skips as a space", 'A=\u0085"x\nB=1"\n', [e("A", '\u0085"x\nB=1"')]],
     ["a second value that opens behind a closing quote", 'A="x" B="m\nC=1\n"\nD=2\n', [e("A", '"x" B="m'), e("D", "2")]],
     ["a repeated key", "A=1\nB=0\nA=2\n", [e("A", "2"), e("B", "0")]],
   ])("GET reads %s, and putting that back changes no byte", async (_label, contents, entries) => {
@@ -491,14 +512,16 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
     expect(await readFile(file, "utf8")).toBe(contents);
   });
 
-  it.each<[string, string, Entry[]]>([
-    ["a new quoted value", 'A="open\nB=1\n', [e("A", '"open'), e("B", "1"), e("N", "x y")]],
-    ["a changed quoted value", "export A='open\nB=1\n", [e("B", "it's")]],
-  ])("PUT refuses %s behind a quote that never closes and keeps the file", async (_label, contents, entries) => {
+  it.each<[string, string, Entry[], RegExp]>([
+    ["a new quoted value behind an open quote", 'A="open\nB=1\n', [e("A", '"open'), e("B", "1"), e("N", "x y")], /never closes/],
+    ["a changed quoted value behind an open quote", "export A='open\nB=1\n", [e("B", "it's")], /never closes/],
+    ["a key set again behind a closing quote", 'A=1\nexport B="x" A=2\n', [e("A", "3")], /sets it again/],
+    ["a key named again behind a closing quote", 'A=1\nB="x" A\n', [e("A", "3"), e("B", '"x" A')], /sets it again/],
+  ])("PUT refuses %s and keeps the file", async (_label, contents, entries, message) => {
     await writeFile(file, contents, "utf8");
     const res = await putEnv(entries);
     expect(res.status).toBe(400);
-    expect(((await res.json()) as { error: string }).error).toMatch(/never closes/);
+    expect(((await res.json()) as { error: string }).error).toMatch(message);
     expect(await readFile(file, "utf8")).toBe(contents);
     expect(await readdir(dir)).toEqual([".env"]);
   });
@@ -530,6 +553,14 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
 
     expect(await readFile(file, "utf8")).toBe(contents("new"));
     expect(await composeEnvironment(dir, ["V1"])).toEqual({ ...before, OTHER: "new" });
+  }, COMPOSE_TEST_TIMEOUT_MS);
+
+  it("a changed value is what compose resolves, whatever stood behind it", async (ctx) => {
+    if (!(await composeAvailable())) ctx.skip("`docker compose version` failed: no compose binary to compare with");
+    await writeFile(file, "A=old\nexport A=leaked\nB=old\nB: leaked\nHOME=old\nHOME\n", "utf8");
+    const keys = ["A", "B", "HOME"];
+    expect((await putEnv(keys.map((key) => e(key, "new")))).status).toBe(200);
+    expect(await composeEnvironment(dir, keys)).toMatchObject({ A: "new", B: "new", HOME: "new" });
   }, COMPOSE_TEST_TIMEOUT_MS);
 
   // Files assembled from fragments that exercise the split: comments, blank and
@@ -591,6 +622,18 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
       },
     ],
     ["that is a FIFO", async () => void (await execFileAsync("mkfifo", [file]))],
+    [
+      "that is a unix socket",
+      async () => {
+        // A socket path has a short length limit: bind nearby, then move it.
+        const short = resolve(tmpdir(), `env-sock-${process.pid}`);
+        await rm(short, { force: true });
+        const server = createServer();
+        await new Promise<void>((done) => server.listen(short, done));
+        await rename(short, file);
+        server.close();
+      },
+    ],
   ])("PUT replaces a `.env` %s without reading it", async (_label, plant) => {
     await plant();
     expect((await putEnv([e("A", "1")])).status).toBe(200);
