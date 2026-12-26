@@ -181,10 +181,13 @@ describe("POST deploy / rollback — non-object body", () => {
     });
   }
 
-  // A missing body and a body that is not valid JSON both read as an empty object.
+  // An absent body, an empty body and a whitespace-only body all read as an
+  // empty object. A body that is not valid JSON no longer does: it is refused
+  // (see the unreadable-body block below).
   const emptyObjectBodies = [
     ["no body", {}],
-    ["a body that is not valid JSON", { headers: { "Content-Type": "application/json" }, body: "{" }],
+    ["an empty body", { body: "" }],
+    ["a whitespace-only body", { body: "  \n\t " }],
   ] as const;
 
   for (const [label, init] of emptyObjectBodies) {
@@ -202,6 +205,145 @@ describe("POST deploy / rollback — non-object body", () => {
       const res = await request("/apps/demo/rollback", { method: "POST", ...init });
       expect(res.status).toBe(200);
       expect(rollback).toHaveBeenCalledWith("demo", undefined);
+    });
+  }
+});
+
+// A body the shared reader cannot use: it is refused with a plain JSON 400 and
+// starts nothing (no deploy id resolved, no lock, no stream), for the plain and
+// streamed deploy and the rollback alike.
+describe("POST deploy / rollback: unreadable or unknown body key", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  function spies() {
+    const ok = { success: true, steps: [], durationMs: 1, commitBefore: "a", commitAfter: "b" };
+    return {
+      deploy: vi.spyOn(apps, "deployApp").mockResolvedValue(ok as never),
+      deployStreaming: vi.spyOn(apps, "deployAppStreaming").mockResolvedValue(ok as never),
+      rollback: vi.spyOn(apps, "rollbackApp").mockResolvedValue({ success: true, commitBefore: "a", commitAfter: "b" } as never),
+      lock: vi.spyOn(apps, "acquireOperationEntry").mockReturnValue({ entry: {}, release: () => {} } as never),
+    };
+  }
+  function assertNothingStarted(s: ReturnType<typeof spies>) {
+    expect(s.deploy).not.toHaveBeenCalled();
+    expect(s.deployStreaming).not.toHaveBeenCalled();
+    expect(s.rollback).not.toHaveBeenCalled();
+    expect(s.lock).not.toHaveBeenCalled();
+  }
+
+  const surfaces = [
+    ["plain deploy", "/apps/demo/deploy"],
+    ["stream deploy", "/apps/demo/deploy?stream=true"],
+    ["rollback", "/apps/demo/rollback"],
+  ] as const;
+
+  // Not valid JSON: the old `c.req.json()` catch read it as an empty object and
+  // started the operation; now it is refused.
+  for (const [label, path] of surfaces) {
+    it(`answers 400 Invalid JSON body for a ${label} that is not valid JSON`, async () => {
+      const s = spies();
+      const res = await request(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{ not json",
+      });
+      expect(res.status).toBe(400);
+      expect(res.headers.get("content-type")).toContain("application/json");
+      expect(res.headers.get("content-type")).not.toContain("text/event-stream");
+      expect(await res.json()).toEqual({ error: "Invalid JSON body" });
+      assertNothingStarted(s);
+    });
+  }
+
+  // The body read itself can fail (a client that aborts mid-body): the body
+  // stream errors on read. The read is the first thing the
+  // handler does, so a swallowed read error must not fall back to an empty body
+  // and start the operation. Content-Length, below the cap, keeps the bodyLimit
+  // middleware from consuming the stream first, so the failing read is the
+  // handler's own. The exact status and text are no contract of these routes, so
+  // only "no success" and "nothing started" are asserted.
+  for (const [label, path] of surfaces) {
+    it(`answers a non-success and starts nothing for a ${label} whose body stream errors mid-read`, async () => {
+      const s = spies();
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(`{"bra`));
+          controller.error(new Error("client aborted mid-body"));
+        },
+      });
+      const res = await request(path, {
+        method: "POST",
+        duplex: "half",
+        headers: { "Content-Type": "application/json", "Content-Length": "5" },
+        body,
+      });
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      assertNothingStarted(s);
+    });
+  }
+
+  // A key the route does not know (a field of the other route, a near-miss, or
+  // an own `__proto__`) is refused by name.
+  const unknownKeys = [
+    ["deploy", "/apps/demo/deploy", '{"branch2":"main"}', "branch2"],
+    ["deploy", "/apps/demo/deploy?stream=true", '{"to_commit":"HEAD~1"}', "to_commit"],
+    ["deploy", "/apps/demo/deploy", '{"__proto__":"x"}', "__proto__"],
+    ["rollback", "/apps/demo/rollback", '{"branch":"main"}', "branch"],
+    ["rollback", "/apps/demo/rollback", '{"__proto__":"x"}', "__proto__"],
+  ] as const;
+  for (const [route, path, raw, key] of unknownKeys) {
+    it(`refuses a ${route} body with the unknown key ${key}`, async () => {
+      const s = spies();
+      const res = await request(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: raw,
+      });
+      expect(res.status).toBe(400);
+      expect(res.headers.get("content-type")).not.toContain("text/event-stream");
+      expect(await res.json()).toEqual({ error: `Unknown body key: "${key}"` });
+      assertNothingStarted(s);
+    });
+  }
+
+  // The key check runs before resolveDeployId: a body carrying both an unknown
+  // key and an invalid deploy id is refused for the key, not the id.
+  for (const [route, path] of [
+    ["deploy", "/apps/demo/deploy"],
+    ["rollback", "/apps/demo/rollback"],
+  ] as const) {
+    it(`refuses the unknown ${route} key before resolving the deploy id`, async () => {
+      const s = spies();
+      const res = await request(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deployId: "bad id", sneaky: 1 }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'Unknown body key: "sneaky"' });
+      assertNothingStarted(s);
+    });
+  }
+
+  // A body of only known keys still runs.
+  for (const [label, path, raw, args] of [
+    ["plain deploy", "/apps/demo/deploy", '{"force":true}', { branch: undefined, force: true }],
+    ["plain deploy", "/apps/demo/deploy", '{"branch":"feat/x","deployId":"d-1"}', { branch: "feat/x", force: undefined }],
+    ["rollback", "/apps/demo/rollback", '{"to_commit":"HEAD~1","deployId":"d-2"}', "HEAD~1"],
+  ] as const) {
+    it(`still runs a ${label} of only known keys`, async () => {
+      const s = spies();
+      const res = await request(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: raw,
+      });
+      expect(res.status).not.toBe(400);
+      if (label === "rollback") {
+        expect(s.rollback).toHaveBeenCalledWith("demo", args);
+      } else {
+        expect(s.deploy).toHaveBeenCalledWith("demo", args);
+      }
     });
   }
 });

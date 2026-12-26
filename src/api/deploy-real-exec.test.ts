@@ -153,10 +153,11 @@ async function commitApp(relayYml: Record<string, unknown>): Promise<void> {
 }
 
 // A POST deploys with `force`: the fixture's compose file has no Traefik labels.
+// A rollback accepts no `force`, so it POSTs an empty body instead.
 async function api(
   method: string,
   path: string,
-  body: unknown = method === "POST" ? { force: true } : undefined,
+  body: unknown = method === "POST" ? (path === "deploy" ? { force: true } : {}) : undefined,
 ): Promise<Record<string, unknown>> {
   const res = await createApp().request(`/api/apps/${APP}/${path}`, {
     method,
