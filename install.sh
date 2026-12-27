@@ -753,7 +753,7 @@ agent_relay_check_existing_token_length() {
     judged=0
   fi
   if [ "$judged" -eq 0 ]; then
-    err "AUTH_TOKEN in ${relay_dir}/.env cannot be checked: the file does not show how many characters docker compose reads (a character outside printable ASCII, a \$ or a backslash outside a single-quoted value, or quotes that do not enclose the whole value). Set a new token (generate one with: openssl rand -hex 32), or, for a value of printable ASCII, put it in single quotes (compose then reads it literally, so clients must send exactly that), then re-run. Nothing was written or started."
+    err "AUTH_TOKEN in ${relay_dir}/.env cannot be checked: the file does not show how many characters docker compose reads (a character outside printable ASCII, a \$ or a backslash outside a single-quoted value, or quotes that do not enclose the whole value; a tab or a non-ASCII character in a comment on that line counts too). Set a new token (generate one with: openssl rand -hex 32), or, for a value of printable ASCII, put it in single quotes (compose then reads it literally, so clients must send exactly that), then re-run. Nothing was written or started."
   fi
   if [ "${#shown}" -lt 32 ]; then
     err "AUTH_TOKEN in ${relay_dir}/.env is too short: docker compose reads only ${#shown} characters, but the relay needs at least 32. Edit ${relay_dir}/.env, set AUTH_TOKEN to a value of at least 32 characters (generate one with: openssl rand -hex 32), then re-run. Nothing was written or started."
