@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-27
+
 ### Added
 
 - **`.relay.yml` gained `health_retries` and `health_interval_seconds`.** The deploy health-check window is now tunable per app: attempts (integer 1-30) and seconds between attempts (integer 1-60), with the previous behaviour (5 attempts, 5 s) kept as the defaults, and schema error messages in the same style as `step_timeout_seconds`. The auto-rollback health check uses the same values from the pre-deploy config (see [docs/integration.md](docs/integration.md)).
