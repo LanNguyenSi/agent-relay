@@ -511,7 +511,6 @@ _check_len() {
     "\"${a32}\\\"\""
     "${a32}"$'\xc3\xa4'
     "'${a32}"$'\xc3\xa4'"'"
-    "${a32}"$'\xe4'
     "${a32}"$'\t'"x"
     "\"${a32}"
     "'${a32}"
@@ -531,6 +530,16 @@ _check_len() {
     [[ "${output//$RELAY_DIR/}" != *vvv* ]]
     cmp "$RELAY_DIR/.env" "${RELAY_DIR}/before"
   done
+}
+
+# GNU grep in a UTF-8 locale drops a line with such a byte ("binary file
+# matches"), which would read as no token at all and replace it.
+@test "check_existing_token_length: an invalid byte in a UTF-8 locale does not hide the token" {
+  printf 'AUTH_TOKEN=%s\xe4\n' "$(printf 'v%.0s' $(seq 1 32))" > "$RELAY_DIR/.env"
+  export LC_ALL=C.UTF-8
+  _check_len
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"cannot be checked"* ]]
 }
 
 @test "check_existing_token_length: accepts the shapes whose length the file shows" {
