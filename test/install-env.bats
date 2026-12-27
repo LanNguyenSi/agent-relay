@@ -407,6 +407,116 @@ _display() {
   echo "$body" | grep -qE '^agent_relay_write_env "\$RELAY_DIR"$'
 }
 
+# The length check stands in the main flow before the first line that installs,
+# creates or starts something: the Docker install of Step 1 (the earliest of the
+# three lines the grep below lists). If the check moved below any of them, the
+# test fails.
+@test "install.sh checks the token length before the first change on the host" {
+  body="$(sed -n '/^if \[ "\${INSTALL_SH_SOURCE_ONLY:-}" = "1" \]/,$p' "$INSTALL_SH")"
+  guard_line="$(echo "$body" | grep -nE '^agent_relay_check_existing_token_length "\$RELAY_DIR"$' | head -n1 | cut -d: -f1)"
+  change_line="$(echo "$body" | grep -nE '^  curl -fsSL https://get\.docker\.com \| bash$|^agent_relay_bootstrap_traefik "/opt/traefik"$|^mkdir -p "\$RELAY_DIR" "\$APPS_DIR"$' | head -n1 | cut -d: -f1)"
+  [ -n "$guard_line" ] && [ -n "$change_line" ]
+  [ "$guard_line" -lt "$change_line" ]
+}
+
+# agent_relay_check_existing_token_length: reads the AUTH_TOKEN of an existing
+# <relay_dir>/.env itself and refuses a compose-read value shorter than 32
+# characters. The message names AUTH_TOKEN and the 32 minimum and how to replace
+# it, and never echoes the token.
+_check_len() {
+  run bash -c "
+    INSTALL_SH_SOURCE_ONLY=1 . '${INSTALL_SH}'
+    agent_relay_check_existing_token_length '${RELAY_DIR}'
+  " 2>&1
+}
+
+@test "check_existing_token_length: no .env passes (fresh install)" {
+  _check_len
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "check_existing_token_length: .env without a token line passes (token is generated later)" {
+  printf 'APPS_DIR=/apps\nPORT=8222\n' > "$RELAY_DIR/.env"
+  _check_len
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "check_existing_token_length: refuses a 31-character token without touching the file" {
+  printf 'AUTH_TOKEN=%s\n' "$(printf 'q%.0s' $(seq 1 31))" > "$RELAY_DIR/.env"
+  cp "$RELAY_DIR/.env" "${RELAY_DIR}/before"
+  _check_len
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"AUTH_TOKEN"* ]]
+  [[ "$output" == *"${RELAY_DIR}/.env"* ]]
+  [[ "$output" == *"31 characters"* ]]
+  [[ "$output" == *"at least 32"* ]]
+  [[ "$output" == *"openssl rand -hex 32"* ]]
+  [[ "$output" == *"Nothing was written or started"* ]]
+  # The token value is never printed. The message does name the file, whose path
+  # is a random temp directory, so the path is removed first and no marker
+  # character may be left.
+  local without_path="${output//$RELAY_DIR/}"
+  [[ "$without_path" != *q* ]]
+  cmp "$RELAY_DIR/.env" "${RELAY_DIR}/before"
+}
+
+@test "check_existing_token_length: accepts a 32-character token (the minimum)" {
+  printf 'AUTH_TOKEN=%s\n' "$(printf 'r%.0s' $(seq 1 32))" > "$RELAY_DIR/.env"
+  _check_len
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "check_existing_token_length: accepts a 64-character hex token as generated" {
+  printf 'AUTH_TOKEN=%s\n' "$(printf 's%.0s' $(seq 1 64))" > "$RELAY_DIR/.env"
+  _check_len
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "check_existing_token_length: measures the compose-read value, not the raw line" {
+  # A 30-char value wrapped in quotes plus a trailing comment: compose reads 30
+  # characters, so it is refused even though the line is longer than 32.
+  printf 'AUTH_TOKEN="%s" # note\n' "$(printf 't%.0s' $(seq 1 30))" > "$RELAY_DIR/.env"
+  _check_len
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"30 characters"* ]]
+  # The same shape with 32 characters read by compose is accepted.
+  printf 'AUTH_TOKEN="%s" # note\n' "$(printf 't%.0s' $(seq 1 32))" > "$RELAY_DIR/.env"
+  _check_len
+  [ "$status" -eq 0 ]
+}
+
+@test "check_existing_token_length: an unreadable .env stops the run" {
+  printf 'AUTH_TOKEN=%s\n' "$(printf 'u%.0s' $(seq 1 40))" > "$RELAY_DIR/.env"
+  chmod 000 "$RELAY_DIR/.env"
+  # Running as root (CI containers) reads it anyway; skip the mode then.
+  if [ "$(id -u)" -eq 0 ]; then skip; fi
+  _check_len
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"cannot read"* ]]
+}
+
+@test "re-run over an existing short-token .env stops at the length check before the env write" {
+  printf 'AUTH_TOKEN=shorttok\nCUSTOM=keepme\n' > "$RELAY_DIR/.env"
+  cp "$RELAY_DIR/.env" "${RELAY_DIR}/before"
+  run bash -c "
+    INSTALL_SH_SOURCE_ONLY=1 . '${INSTALL_SH}'
+    RELAY_PORT=8222
+    agent_relay_check_existing_token_length '${RELAY_DIR}'
+    AUTH_TOKEN=\"\$(agent_relay_resolve_token '${RELAY_DIR}')\"
+    agent_relay_write_env '${RELAY_DIR}'
+    echo WRITTEN
+  " 2>&1
+  [ "$status" -ne 0 ]
+  [[ "$output" != *WRITTEN* ]]
+  [[ "$output" == *"AUTH_TOKEN"* ]]
+  # The existing .env is byte-for-byte untouched: nothing was written.
+  cmp "$RELAY_DIR/.env" "${RELAY_DIR}/before"
+}
+
 @test "install.sh banners print the compose-read token, not the raw .env value" {
   body="$(sed -n '/^if \[ "\${INSTALL_SH_SOURCE_ONLY:-}" = "1" \]/,$p' "$INSTALL_SH")"
   [ "$(echo "$body" | grep -cF '"$(agent_relay_display_token "$AUTH_TOKEN")"')" -eq 2 ]

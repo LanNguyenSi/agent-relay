@@ -33,6 +33,12 @@ const gitArgv = vi.hoisted(() => (command: string, args: string[]): string[] | u
 const hooks = vi.hoisted(() => ({
   /** Runs right after a real git command returned, before the caller sees its result. */
   afterGit: undefined as undefined | ((args: string[], cwd: string) => Promise<void>),
+  /**
+   * When it answers a git argv with a result, that git command is not run: the
+   * answer stands in for one that never got an answer (a lookup cut off by its
+   * time limit or output limit). Return undefined to let the real command run.
+   */
+  forceKill: undefined as undefined | ((gitArgs: string[]) => { stdout: string; stderr: string; exitCode: number; killReason: "timeout" | "maxbuffer" } | undefined),
 }));
 
 vi.mock("../deploy/exec.js", async () => {
@@ -44,6 +50,8 @@ vi.mock("../deploy/exec.js", async () => {
       // The relay's read-only git queries run as `env LC_ALL=C git ...`.
       const gitArgs = gitArgv(command, args);
       if (gitArgs !== undefined) {
+        const forced = hooks.forceKill?.(gitArgs);
+        if (forced) return forced;
         const result = await actual.runExec(command, args, cwd, opts);
         await hooks.afterGit?.(gitArgs, cwd);
         return result;
@@ -219,6 +227,7 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     root = await mkdtemp(resolve(tmpdir(), "agent-relay-committed-deploy-"));
     originalAppsDir = env.APPS_DIR;
     hooks.afterGit = undefined;
+    hooks.forceKill = undefined;
     resetOperationLockForTests();
     clearUpstreamCache();
     mockRunExec.mockClear();
@@ -227,6 +236,7 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
 
   afterEach(async () => {
     hooks.afterGit = undefined;
+    hooks.forceKill = undefined;
     env.APPS_DIR = originalAppsDir;
     resetOperationLockForTests();
     await rm(root, { recursive: true, force: true });
@@ -823,6 +833,20 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
         return first.slice(0, 4);
       },
       refused: /not looked up: git cat-file failed: /,
+    },
+    {
+      name: "a commit id whose disambiguate lookup is cut off by the time limit",
+      request: ({ first }) => {
+        const target = first.slice(0, 12);
+        // Only the target's own lookup is cut off; the commit-before read that
+        // runs first still goes through real git.
+        hooks.forceKill = (gitArgs) =>
+          gitArgs[0] === "rev-parse" && gitArgs[1] === `--disambiguate=${target}`
+            ? { stdout: "", stderr: "", exitCode: 130, killReason: "timeout" }
+            : undefined;
+        return target;
+      },
+      refused: /not looked up: git rev-parse timed out after 30000 ms/,
     },
     {
       name: "a prefix a commit shares with a blob",

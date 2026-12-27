@@ -9,7 +9,8 @@
 #   - logging (json-file, 10m x 3) is set; the image carries a HEALTHCHECK
 #
 # Required .env on VPS:
-#   AUTH_TOKEN=<relay-token>
+#   AUTH_TOKEN=<relay-token, at least 32 characters; the relay will not start
+#     below that, generate one with: openssl rand -hex 32>
 #   APPS_DIR=/apps
 
 services:

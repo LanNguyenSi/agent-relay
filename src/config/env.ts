@@ -38,6 +38,17 @@ function isPlainPort(value: unknown): boolean {
   return false;
 }
 
+// The bearer token gates every write the relay does (deploy, rollback, env
+// write, self-update), so a short one is the one secret worth a brute-force.
+// An AUTH_TOKEN shorter than 32 characters stops the relay at start-up: the
+// message names the variable and the minimum and never echoes the value (the
+// value comes from the environment, and loadEnv prints the issue to stderr
+// before exiting, so as with PORT nothing raw from the environment reaches the
+// log). A value of exactly 32 characters and up is accepted; the installer
+// generates 64 hex characters with `openssl rand -hex 32`.
+const AUTH_TOKEN_ERROR =
+  "AUTH_TOKEN must be at least 32 characters (generate one with: openssl rand -hex 32)";
+
 export const envSchema = z.object({
   PORT: z.preprocess(
     (value) => (typeof value === "string" && /^[ \t\n\r]*$/.test(value) ? undefined : value),
@@ -46,7 +57,7 @@ export const envSchema = z.object({
       .transform((value) => (typeof value === "string" ? Number(value) : (value as number)))
       .default(8222),
   ),
-  AUTH_TOKEN: z.string().min(1, "AUTH_TOKEN is required"),
+  AUTH_TOKEN: z.string().min(32, AUTH_TOKEN_ERROR),
   APPS_DIR: z.string().default("/apps"),
 });
 

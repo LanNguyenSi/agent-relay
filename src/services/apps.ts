@@ -284,8 +284,13 @@ export async function listApps(): Promise<Array<{ name: string; configured: bool
     const dirs = names.filter((n): n is string => n !== null);
 
     return Promise.all(dirs.map(async (name) => {
-      const dir = resolve(env.APPS_DIR, name);
       try {
+        // Resolve every entry through the same containment check every write path
+        // uses, so an entry that points outside APPS_DIR (an escaping symlink, or
+        // a name that is not a valid app name) is listed as unconfigured and
+        // never has its config read or git run in it. safeAppDir is inside this
+        // per-entry try on purpose: one refused entry must not end the listing.
+        const dir = await safeAppDir(name);
         const config = await loadRelayConfig(dir);
         const [commit, upstream] = await Promise.all([
           runGit("rev-parse", ["--short", "HEAD"], dir, { timeoutMs: COMPOSE_QUERY_TIMEOUT_MS }),
