@@ -419,19 +419,22 @@ describe("listApps reads nothing outside APPS_DIR", () => {
     await rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it("lists an escaping symlink as configured:false without reading its config or running git there", async () => {
+  it("lists an escaping symlink and a refused name as configured:false without reading its config or running git there", async () => {
     await mkdir(resolve(appsDir, "good"));
     // A real directory outside APPS_DIR, reached through an APPS_DIR symlink.
     const outside = resolve(tmpRoot, "outside-target");
     await mkdir(outside, { recursive: true });
     const outsideReal = await realpath(outside);
     await symlink(outside, resolve(appsDir, "escape"));
+    // A directory inside APPS_DIR whose name safeAppDir refuses.
+    await mkdir(resolve(appsDir, "bad.name"));
 
     const listed = await listApps();
     const goodReal = resolve(appsReal, "good");
 
     // The escaping entry is reported as unconfigured and carries nothing else.
     expect(listed.find((a) => a.name === "escape")).toEqual({ name: "escape", configured: false });
+    expect(listed.find((a) => a.name === "bad.name")).toEqual({ name: "bad.name", configured: false });
     // The contained entry is still listed as configured.
     expect(listed.find((a) => a.name === "good")).toMatchObject({ name: "good", configured: true });
 
@@ -444,6 +447,7 @@ describe("listApps reads nothing outside APPS_DIR", () => {
     for (const cwd of [...configCwds, ...gitCwds]) {
       expect(cwd).not.toBe(resolve(appsDir, "escape"));
       expect(cwd).not.toBe(outsideReal);
+      expect(cwd).not.toBe(resolve(appsReal, "bad.name"));
       expect(cwd.startsWith(outsideReal + "/")).toBe(false);
     }
   });

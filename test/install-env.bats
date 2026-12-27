@@ -499,22 +499,60 @@ _check_len() {
   [[ "$output" == *"cannot read"* ]]
 }
 
-@test "re-run over an existing short-token .env stops at the length check before the env write" {
-  printf 'AUTH_TOKEN=shorttok\nCUSTOM=keepme\n' > "$RELAY_DIR/.env"
-  cp "$RELAY_DIR/.env" "${RELAY_DIR}/before"
-  run bash -c "
-    INSTALL_SH_SOURCE_ONLY=1 . '${INSTALL_SH}'
-    RELAY_PORT=8222
-    agent_relay_check_existing_token_length '${RELAY_DIR}'
-    AUTH_TOKEN=\"\$(agent_relay_resolve_token '${RELAY_DIR}')\"
-    agent_relay_write_env '${RELAY_DIR}'
-    echo WRITTEN
-  " 2>&1
-  [ "$status" -ne 0 ]
-  [[ "$output" != *WRITTEN* ]]
-  [[ "$output" == *"AUTH_TOKEN"* ]]
-  # The existing .env is byte-for-byte untouched: nothing was written.
-  cmp "$RELAY_DIR/.env" "${RELAY_DIR}/before"
+@test "check_existing_token_length: refuses a line whose length cannot be judged from the file" {
+  local a32 value
+  a32="$(printf 'v%.0s' $(seq 1 32))"
+  local rows=(
+    "${a32}\$HOME"
+    "${a32}\${HOME}"
+    "\"${a32}\${HOME}\""
+    "${a32}\\n"
+    "\"${a32}\\t\""
+    "\"${a32}\\\"\""
+    "${a32}"$'\xc3\xa4'
+    "'${a32}"$'\xc3\xa4'"'"
+    "${a32}"$'\xe4'
+    "${a32}"$'\t'"x"
+    "\"${a32}"
+    "'${a32}"
+    "'${a32}\\'"
+    "\"vvv\"${a32}"
+    "'vvv'${a32}"
+  )
+  for value in "${rows[@]}"; do
+    printf 'AUTH_TOKEN=%s\n' "$value" > "$RELAY_DIR/.env"
+    cp "$RELAY_DIR/.env" "${RELAY_DIR}/before"
+    _check_len
+    echo "row: $value -> $status $output"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"cannot be checked"* ]]
+    [[ "$output" == *"openssl rand -hex 32"* ]]
+    [[ "$output" == *"single quotes"* ]]
+    [[ "${output//$RELAY_DIR/}" != *vvv* ]]
+    cmp "$RELAY_DIR/.env" "${RELAY_DIR}/before"
+  done
+}
+
+@test "check_existing_token_length: accepts the shapes whose length the file shows" {
+  local a32 value
+  a32="$(printf 'w%.0s' $(seq 1 32))"
+  local rows=(
+    "${a32}"
+    "\"${a32}\""
+    "'${a32}'"
+    "'${a32}\$HOME\${X}'"
+    "'${a32}\\n'"
+    "\"${a32}\" # costs \$5 \\o/"
+    "${a32} # costs \$5 \\o/"
+    "'${a32}' # it's \$5"
+  )
+  for value in "${rows[@]}"; do
+    printf 'AUTH_TOKEN=%s\n' "$value" > "$RELAY_DIR/.env"
+    _check_len
+    echo "row: $value -> $status $output"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+  done
 }
 
 @test "install.sh banners print the compose-read token, not the raw .env value" {
