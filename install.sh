@@ -2,11 +2,13 @@
 # agent-relay VPS bootstrap installer (adaptive modes)
 # Usage (non-root, no env vars; /apps must already be a root-created symlink to APPS_DIR,
 # see the APPS_DIR host/container contract in docs/operations.md):
-#   curl -sSL https://raw.githubusercontent.com/LanNguyenSi/agent-relay/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/LanNguyenSi/agent-relay/main/install.sh | bash
 #
-# Usage (root with env vars — download first so vars reach the elevated shell, not curl):
-#   curl -sSL https://raw.githubusercontent.com/LanNguyenSi/agent-relay/main/install.sh -o /tmp/agent-relay-install.sh
-#   sudo RELAY_DOMAIN=relay.example.com TRAEFIK_EMAIL=you@example.com bash /tmp/agent-relay-install.sh
+# Usage (root with env vars: download first so the vars reach the elevated shell,
+#   not curl; into a fresh mktemp -d directory, and run only once it downloaded):
+#   d="$(mktemp -d)" &&
+#   curl -fsSL https://raw.githubusercontent.com/LanNguyenSi/agent-relay/main/install.sh -o "$d/install.sh" &&
+#   sudo RELAY_DOMAIN=relay.example.com TRAEFIK_EMAIL=you@example.com bash "$d/install.sh"
 #   (NOTE: VAR=x curl ... | sudo bash is wrong — VAR binds to curl, not to the bash running the script,
 #    and sudo resets the environment by default.)
 #
@@ -647,23 +649,33 @@ COMPOSE_EOF
 # optional leading space, optional `export `, optional space around `=`.
 AGENT_RELAY_MANAGED_KEY_RE='^[[:space:]]*(export[[:space:]]+)?(AUTH_TOKEN|APPS_DIR|PORT)[[:space:]]*='
 
-# Print the auth token: the LAST AUTH_TOKEN line of <relay_dir>/.env (compose
-# env_file parsing is last-wins) with `export `, spaces around `=` and trailing
-# space removed, else a freshly generated one. The value is RAW: quotes and an
-# inline comment the operator wrote are kept, so agent_relay_write_env writes
+# Print the RAW AUTH_TOKEN value of <relay_dir>/.env: the LAST AUTH_TOKEN line
+# (compose env_file parsing is last-wins) with `export `, spaces around `=` and
+# trailing space removed; empty when the file or the line is absent. Quotes and
+# an inline comment the operator wrote are kept, so agent_relay_write_env writes
 # the line back byte for byte and a re-run never changes what compose reads.
-# For showing the token use agent_relay_display_token.
-# Status lines go to stderr.
-agent_relay_resolve_token() {
+# For showing the token use agent_relay_display_token. An unreadable .env must
+# stop the run: falling through would replace the token that every connected
+# client uses.
+agent_relay_read_env_token() {
   local relay_dir="$1" token=""
   if [ -f "$relay_dir/.env" ]; then
-    # An unreadable .env must stop the run: falling through would replace the
-    # token that every connected client uses.
     [ -r "$relay_dir/.env" ] || err "cannot read $relay_dir/.env; fix its owner or mode and re-run"
-    token="$(grep -E '^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*=' "$relay_dir/.env" \
+    # C locale and -a: a byte that is not valid text in the run's locale stays
+    # in the value instead of turning the line into no line at all.
+    token="$(LC_ALL=C grep -a -E '^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*=' "$relay_dir/.env" \
       | tail -n 1 \
-      | sed -E 's/^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*=[[:space:]]*//; s/[[:space:]]+$//' || true)"
+      | LC_ALL=C sed -E 's/^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*=[[:space:]]*//; s/[[:space:]]+$//' || true)"
   fi
+  printf '%s\n' "$token"
+}
+
+# Print the auth token: the raw value of <relay_dir>/.env
+# (agent_relay_read_env_token), else a freshly generated one.
+# Status lines go to stderr.
+agent_relay_resolve_token() {
+  local relay_dir="$1" token
+  token="$(agent_relay_read_env_token "$relay_dir")"
   if [ -n "$token" ]; then
     log "Using existing auth token" >&2
   else
@@ -704,6 +716,47 @@ agent_relay_display_token() {
     v="${v%% \#*}"
     v="${v%"${v##*[![:space:]]}"}"
     printf '%s\n' "$v"
+  fi
+}
+
+# Stop the install, before it changes anything on the host, when an existing
+# <relay_dir>/.env already holds a bearer token too short to stand behind the
+# API: the value docker compose actually reads (the raw line minus its quotes or
+# trailing comment, as agent_relay_display_token derives it) must be at least 32
+# characters, the same floor src/config/env.ts enforces when the relay starts,
+# so the installer never leaves an existing .env the relay refuses to boot on.
+# Judged on the compose-read value, not the raw line, so quotes or an inline
+# comment are not counted. The check does not imitate compose: a line whose
+# length it cannot judge from the file is refused. That is a character outside
+# printable ASCII anywhere in it, `$` or a backslash outside a single-quoted
+# value, and a value that opens with a quote but is not enclosed by it (an
+# unclosed quote, text after the closing quote).
+# Without a .env, or without a token in it, there is nothing to check: the
+# token is generated later, right before it is written. An unreadable .env stops the run (agent_relay_read_env_token). The message
+# names the variable and the minimum and never echoes the value (only its
+# length).
+agent_relay_check_existing_token_length() {
+  local relay_dir="$1" raw shown judged=1
+  # A single quote preceded by a backslash does not close the value for compose.
+  local sq_re="^'([^']*[^'\\\\])?'[[:space:]]*(#.*)?\$"
+  local dq_re='^"[^"\\$]*"[[:space:]]*(#.*)?$'
+  raw="$(agent_relay_read_env_token "$relay_dir")"
+  [ -n "$raw" ] || return 0
+  shown="$(agent_relay_display_token "$raw")"
+  if printf '%s' "$raw" | LC_ALL=C grep -a '[^ -~]' >/dev/null; then
+    judged=0
+  elif [[ "$raw" == \'* ]]; then
+    [[ "$raw" =~ $sq_re ]] || judged=0
+  elif [[ "$raw" == \"* ]]; then
+    [[ "$raw" =~ $dq_re ]] || judged=0
+  elif [[ "$shown" == *'$'* || "$shown" == *\\* ]]; then
+    judged=0
+  fi
+  if [ "$judged" -eq 0 ]; then
+    err "AUTH_TOKEN in ${relay_dir}/.env cannot be checked: the file does not show how many characters docker compose reads (a character outside printable ASCII, a \$ or a backslash outside a single-quoted value, or quotes that do not enclose the whole value; a tab or a non-ASCII character in a comment on that line counts too). Set a new token (generate one with: openssl rand -hex 32), or, for a value of printable ASCII, put it in single quotes (compose then reads it literally, so clients must send exactly that), then re-run. Nothing was written or started."
+  fi
+  if [ "${#shown}" -lt 32 ]; then
+    err "AUTH_TOKEN in ${relay_dir}/.env is too short: docker compose reads only ${#shown} characters, but the relay needs at least 32. Edit ${relay_dir}/.env, set AUTH_TOKEN to a value of at least 32 characters (generate one with: openssl rand -hex 32), then re-run. Nothing was written or started."
   fi
 }
 
@@ -984,6 +1037,13 @@ validate_value RELAY_PORT          "$RELAY_PORT"          '[0-9]+'
 validate_value PEBBLE_URL          "$PEBBLE_URL"          '[A-Za-z0-9._:/~?=&%-]+'
 agent_relay_validate_traefik_image
 agent_relay_validate_apps_dir
+
+# The token length check stands with the other early validations: it is the
+# first change point of the run (Step 1 installs Docker when missing), and a
+# relay started on a token shorter than 32 characters does not come up
+# (src/config/env.ts refuses it), so the operator must hear it before anything
+# is installed, created or started.
+agent_relay_check_existing_token_length "$RELAY_DIR"
 
 case "$TRAEFIK_CA" in
   letsencrypt|staging|pebble|self-signed) ;;
@@ -1292,7 +1352,9 @@ BANNER
   fi
 fi
 
-# Preserve existing token or generate new one
+# Preserve existing token or generate new one. Its length was already checked
+# against the 32-character floor in the pre-checks; a generated token always
+# passes it.
 AUTH_TOKEN="$(agent_relay_resolve_token "$RELAY_DIR")"
 
 agent_relay_write_env "$RELAY_DIR"

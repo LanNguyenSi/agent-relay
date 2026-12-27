@@ -51,7 +51,9 @@ afterAll(() => {
 
 /** Which side wins for one PORT value: the parsed port, or the rejection path. */
 function relayOutcome(port: string | undefined): { accepted: true; port: number } | { accepted: false; path: string[] } {
-  const env: Record<string, string> = { AUTH_TOKEN: "test-token" };
+  // 36 characters: clears the AUTH_TOKEN 32-character minimum so only PORT
+  // decides the outcome here.
+  const env: Record<string, string> = { AUTH_TOKEN: "test-token-x".repeat(3) };
   if (port !== undefined) env.PORT = port;
   const result = envSchema.safeParse(env);
   if (result.success) return { accepted: true, port: result.data.PORT };

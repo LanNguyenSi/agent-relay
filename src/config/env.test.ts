@@ -24,8 +24,8 @@
  * (The old "v3 parity" case, PORT="" -> 0, was the bug: Number("") === 0
  * means "any free port" while the container healthcheck probes 8222.)
  * Error message texts are pinned verbatim because env.ts prints them to
- * stderr before exiting; the AUTH_TOKEN custom message must survive, the
- * default texts are the v4 ones captured at migration time. For PORT
+ * stderr before exiting; the AUTH_TOKEN minimum-length message must survive,
+ * the default texts are the v4 ones captured at migration time. For PORT
  * rejections every case now pins the one PORT_ERROR message and the ["PORT"]
  * path (the schema no longer routes different shapes to different zod checks).
  */
@@ -38,8 +38,20 @@ import { envSchema } from "./env.js";
 const PORT_ERROR =
   "PORT must be plain decimal digits from 1 to 65535, with no sign, no leading zero and no surrounding spaces (an empty value uses 8222)";
 
+// The one message every too-short AUTH_TOKEN carries, pinned verbatim for the
+// same reason: it names the variable and the 32-character minimum and never the
+// value, so a rejected token cannot leak into the start-up log.
+const AUTH_TOKEN_ERROR =
+  "AUTH_TOKEN must be at least 32 characters (generate one with: openssl rand -hex 32)";
+
+// A valid bearer token for the cases that only care about PORT or APPS_DIR: 36
+// characters, so it clears the 32-character minimum (the length rule itself is
+// pinned in the AUTH_TOKEN describe below). Same value as the one
+// vitest.setup.ts gives the whole suite, so every test reads the same token.
+const TEST_TOKEN = "test-token-x".repeat(3);
+
 function parsePort(env: Record<string, string>) {
-  return envSchema.safeParse({ AUTH_TOKEN: "test-token", ...env });
+  return envSchema.safeParse({ AUTH_TOKEN: TEST_TOKEN, ...env });
 }
 
 function assertRefused(port: string) {
@@ -132,18 +144,46 @@ describe("envSchema required/default fields", () => {
     expect(issue?.message).toBe("Invalid input: expected string, received undefined");
   });
 
-  it("rejects an empty AUTH_TOKEN with the identical custom message", () => {
-    const result = envSchema.safeParse({ AUTH_TOKEN: "" });
-    expect(result.success).toBe(false);
-    const issue = result.error?.issues[0];
-    expect(issue?.path).toEqual(["AUTH_TOKEN"]);
-    expect(issue?.message).toBe("AUTH_TOKEN is required");
-  });
-
   it("applies the APPS_DIR default /apps", () => {
-    const result = envSchema.safeParse({ AUTH_TOKEN: "t" });
+    const result = envSchema.safeParse({ AUTH_TOKEN: TEST_TOKEN });
     expect(result.success).toBe(true);
     expect(result.data?.APPS_DIR).toBe("/apps");
+  });
+});
+
+// The bearer token gates every write the relay does, so a value shorter than 32
+// characters stops the relay at start-up. One message names the variable and the
+// minimum and never the value; 32 characters is the lowest accepted length.
+// Each input combination is one table row (empty, one short value of each
+// length class, the 31/32 boundary, a long value), and the message must hold no
+// part of the rejected value (the relay prints it to stderr before exiting).
+describe("envSchema AUTH_TOKEN length (minimum 32)", () => {
+  const refused: Array<[string, string]> = [
+    ["empty", ""],
+    ["one character", "t"],
+    ["a 31-character value", "a".repeat(31)],
+  ];
+
+  for (const [name, token] of refused) {
+    it(`refuses an AUTH_TOKEN of ${name} with the accepted-length message and the AUTH_TOKEN path`, () => {
+      const result = envSchema.safeParse({ AUTH_TOKEN: token });
+      expect(result.success, `expected the ${name} token to be refused`).toBe(false);
+      const issues = result.error?.issues ?? [];
+      expect(issues, "a refused AUTH_TOKEN is one issue").toHaveLength(1);
+      expect(issues[0]?.path).toEqual(["AUTH_TOKEN"]);
+      expect(issues[0]?.message).toBe(AUTH_TOKEN_ERROR);
+      // Equality with this constant message is itself the proof that nothing of
+      // the value is echoed: the refused text never depends on the token.
+    });
+  }
+
+  it.each([
+    ["exactly 32 characters", "a".repeat(32)],
+    ["a 64-character hex token", "0123456789abcdef".repeat(4)],
+  ])("accepts an AUTH_TOKEN of %s", (_name, token) => {
+    const result = envSchema.safeParse({ AUTH_TOKEN: token });
+    expect(result.success).toBe(true);
+    expect(result.data?.AUTH_TOKEN).toBe(token);
   });
 });
 
@@ -237,7 +277,7 @@ describe("envSchema PORT blankness is ASCII-only", () => {
     const savedAuthToken = process.env.AUTH_TOKEN;
     const value = "\u00a0";
     process.env.PORT = value;
-    if (!process.env.AUTH_TOKEN) process.env.AUTH_TOKEN = "test-token";
+    if (!process.env.AUTH_TOKEN) process.env.AUTH_TOKEN = TEST_TOKEN;
     try {
       const result = envSchema.safeParse(process.env);
       expect(result.success).toBe(false);
@@ -265,7 +305,7 @@ describe("envSchema PORT blankness is ASCII-only", () => {
 // message as the string form.
 describe("envSchema PORT numeric input", () => {
   function parseNumeric(port: unknown) {
-    return envSchema.safeParse({ AUTH_TOKEN: "test-token", PORT: port });
+    return envSchema.safeParse({ AUTH_TOKEN: TEST_TOKEN, PORT: port });
   }
 
   it.each([1, 9000, 65535])("accepts the integer %s", (port) => {

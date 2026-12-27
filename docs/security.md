@@ -8,7 +8,7 @@ All `/api` endpoints require `Authorization: Bearer <AUTH_TOKEN>`. The exception
 
 The relay's build identity (package `version` and the `revision` commit SHA) is reported only by the authenticated `GET /api/health`, so an anonymous caller cannot tell which build an internet-facing relay runs.
 
-The installer writes the token file `$RELAY_DIR/.env` with mode `600` inside a `700` directory, so other local users cannot read the bearer token.
+The installer writes the token file `$RELAY_DIR/.env` with mode `600` inside a `700` directory, so other local users cannot read the bearer token. Because this one token is the whole secret in front of arbitrary shell, the relay refuses to start with an `AUTH_TOKEN` shorter than 32 characters (the start-up error names the variable and the minimum, never the value), and `install.sh` stops, before it installs Docker, creates a directory or starts a container, when the value an existing `$RELAY_DIR/.env` gives docker compose is that short, or when the file does not show that length (a character outside printable ASCII, `$` or a backslash outside a single-quoted value, quotes that do not enclose the whole value); the value is never printed either; `install.sh` and `openssl rand -hex 32` generate a 64-character token.
 
 The auth model is intentionally minimal: one bearer token, constant-time compared. No rate limits, no TLS termination, no mTLS. TLS is the responsibility of whatever sits in front of the relay (Traefik in `greenfield` / `existing-traefik` modes; nginx or Caddy in `port-only`). See [docs/operations.md](operations.md) for install modes.
 
@@ -36,6 +36,7 @@ The step fails, and neither a post-pull pre-flight nor a build, a `post_update` 
 - git cannot fast-forward: the checkout has commits the branch lacks, or a requested `branch` does not descend from the checkout.
 - the branch's commit is behind the checkout, whether the branch was requested or is the checked-out one. The message points to the rollback. A branch at the commit already checked out is a normal deploy.
 - the checked-out branch has `=` in its name, because its `mergeOptions` cannot be emptied then.
+- the name of the checked-out branch is refused by the same validation a supplied `branch` goes through: a detached checkout (git reports exactly `HEAD`), an empty read, a `HEAD` that points outside `refs/heads/` (its full name comes back unchanged), or a name outside `[A-Za-z0-9][A-Za-z0-9._/-]*`. The step says `Invalid branch name` and nothing is pulled; there is no fallback to `main`.
 - the branch name or the checkout cannot be read, git refuses the pull for another reason (for example local changes in the way), or HEAD cannot be read afterwards or is not on that commit (for example after a git hook of the checkout committed). The result's `commitAfter` names what is checked out then, or `unknown`.
 
 The `pre_update` commands of the commit that was checked out run before this step, also when it then fails. A `branch` in a deploy request has to name a branch on `origin`: a value starting with `refs/`, or a name `origin` has no branch of, is refused with `400` before any hook. A lookup that fails or times out at that point does not refuse with `400`; the pull step looks the branch up again.

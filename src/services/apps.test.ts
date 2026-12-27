@@ -383,6 +383,76 @@ describe("safeAppDir", () => {
   });
 });
 
+// listApps must resolve every APPS_DIR entry through safeAppDir, so the listing
+// reads nothing outside APPS_DIR: an escaping symlink is listed as
+// configured:false and neither its config is read nor git is run in it. Catches
+// the regression where listApps used resolve(env.APPS_DIR, name) and so read the
+// config and ran git at whatever an escaping entry pointed to.
+describe("listApps reads nothing outside APPS_DIR", () => {
+  let tmpRoot: string;
+  let appsDir: string;
+  let appsReal: string;
+  let originalAppsDir: string;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    tmpRoot = await mkdtemp(resolve(tmpdir(), "agent-relay-listapps-"));
+    appsDir = resolve(tmpRoot, "apps");
+    await mkdir(appsDir, { recursive: true });
+    appsReal = await realpath(appsDir);
+    originalAppsDir = env.APPS_DIR;
+    env.APPS_DIR = appsDir;
+    mockLoadRelayConfig.mockResolvedValue({
+      name: "good",
+      health: "/health",
+      compose_file: "docker-compose.yml",
+      pre_update: [],
+      post_update: [],
+      rollback: true,
+    });
+    // Any git query answers a commit; every call's cwd is recorded below.
+    mockRunExec.mockImplementation(async () => ({ stdout: "abc1234\n", stderr: "", exitCode: 0 }));
+  });
+
+  afterEach(async () => {
+    env.APPS_DIR = originalAppsDir;
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("lists an escaping symlink and a refused name as configured:false without reading its config or running git there", async () => {
+    await mkdir(resolve(appsDir, "good"));
+    // A real directory outside APPS_DIR, reached through an APPS_DIR symlink.
+    const outside = resolve(tmpRoot, "outside-target");
+    await mkdir(outside, { recursive: true });
+    const outsideReal = await realpath(outside);
+    await symlink(outside, resolve(appsDir, "escape"));
+    // A directory inside APPS_DIR whose name safeAppDir refuses.
+    await mkdir(resolve(appsDir, "bad.name"));
+
+    const listed = await listApps();
+    const goodReal = resolve(appsReal, "good");
+
+    // The escaping entry is reported as unconfigured and carries nothing else.
+    expect(listed.find((a) => a.name === "escape")).toEqual({ name: "escape", configured: false });
+    expect(listed.find((a) => a.name === "bad.name")).toEqual({ name: "bad.name", configured: false });
+    // The contained entry is still listed as configured.
+    expect(listed.find((a) => a.name === "good")).toMatchObject({ name: "good", configured: true });
+
+    const configCwds = mockLoadRelayConfig.mock.calls.map(([dir]) => dir);
+    const gitCwds = mockRunExec.mock.calls.map(([, , cwd]) => cwd);
+
+    // The contained app was read at its resolved path; the escaping entry was
+    // never read and never had git run in it, at the symlink or its target.
+    expect(configCwds).toContain(goodReal);
+    for (const cwd of [...configCwds, ...gitCwds]) {
+      expect(cwd).not.toBe(resolve(appsDir, "escape"));
+      expect(cwd).not.toBe(outsideReal);
+      expect(cwd).not.toBe(resolve(appsReal, "bad.name"));
+      expect(cwd.startsWith(outsideReal + "/")).toBe(false);
+    }
+  });
+});
+
 // Coverage for fetchLogs migrated call sites: compose_file is the element
 // immediately after the -f flag in the runExec arg array, never shell-interpolated.
 describe("fetchLogs — compose_file passed as literal arg-array element", () => {

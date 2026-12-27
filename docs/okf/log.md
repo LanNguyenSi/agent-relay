@@ -1,6 +1,8 @@
 # Log
 
 <!-- Add new entries at the top, newest first. -->
+- 2026-12-27T12:31:34Z, token length check, contained app listing and moved lines: the claims on safeAppDir, rollbackApp and the exec trust boundary were re-read against the code. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, health-check-reality.md, path-containment-idiom.md.
+
 - 2026-12-26T12:28:44Z, a `PUT` of an app's env edits the existing `.env` and keeps the lines it does not change (`src/services/env.ts`, `src/config/bounded-file.ts`, one line in `src/api/routes.ts`, `docs/integration.md`, `docs/architecture.md`, `CHANGELOG.md`): two docs read against the change. The new line in `routes.ts` stands behind every range they cite, and neither states how the env routes read or write the file. Re-stamped: deploy-failure-surfaces.md, exec-trust-boundary.md.
 
 - 2026-12-26T11:46:51Z, a deploy or rollback body that is not valid JSON or carries an unknown key answers 400 before anything runs (`src/api/routes.ts`, `docs/integration.md`, `CHANGELOG.md`): two docs read against the change. `deploy-failure-surfaces.md` follows the moved `routes.ts` ranges and states nothing the new answers contradict; `exec-trust-boundary.md` follows one moved range. Re-stamped: deploy-failure-surfaces.md, exec-trust-boundary.md.

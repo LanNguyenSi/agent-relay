@@ -31,10 +31,11 @@ AI-driven VPS deployment relay: an MCP server and HTTP API that lets Claude Code
 On a fresh x86_64 (amd64) Ubuntu/Debian VPS, as root via sudo (the installer installs Docker if missing; it needs the Compose v2 plugin):
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/LanNguyenSi/agent-relay/main/install.sh -o /tmp/agent-relay-install.sh
+d="$(mktemp -d)" &&
+curl -fsSL https://raw.githubusercontent.com/LanNguyenSi/agent-relay/main/install.sh -o "$d/install.sh" &&
 sudo RELAY_DOMAIN=relay.example.com \
      TRAEFIK_EMAIL=you@example.com \
-     bash /tmp/agent-relay-install.sh
+     bash "$d/install.sh"
 ```
 
 When this resolves to `greenfield` (port 80 free), the relay port (8222) is also published as plain HTTP: on `127.0.0.1` when a TLS route exists (`RELAY_DOMAIN` with `TRAEFIK_EMAIL` or `TRAEFIK_CA=self-signed`), on all host interfaces otherwise, and on `RELAY_BIND` when you set it; see [docs/security.md](docs/security.md#api-authentication).
@@ -44,8 +45,9 @@ When this resolves to `greenfield` (port 80 free), the relay port (8222) is also
 For a loopback, no-TLS install without a domain, set `RELAY_MODE=port-only`:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/LanNguyenSi/agent-relay/main/install.sh -o /tmp/agent-relay-install.sh
-sudo RELAY_MODE=port-only bash /tmp/agent-relay-install.sh
+d="$(mktemp -d)" &&
+curl -fsSL https://raw.githubusercontent.com/LanNguyenSi/agent-relay/main/install.sh -o "$d/install.sh" &&
+sudo RELAY_MODE=port-only bash "$d/install.sh"
 ```
 
 The installer prints a generated `AUTH_TOKEN` on success. It also supports a non-root install for users in the `docker` group; see [docs/operations.md](docs/operations.md#non-root-install) for the requirements, and [docs/operations.md](docs/operations.md#apps_dir-hostcontainer-contract) for the `APPS_DIR` host/container contract the installer enforces (the relay runs `docker compose` from inside its container, and the docker daemon resolves bind mounts against the host's `/apps`, so it must be the same directory as `APPS_DIR`).
