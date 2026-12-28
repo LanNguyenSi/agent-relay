@@ -1,6 +1,8 @@
 # Log
 
 <!-- Add new entries at the top, newest first. -->
+- 2026-12-28T12:23:00Z, the 0.11.0 release cut moved the `[Unreleased]` section of `CHANGELOG.md` under `[0.11.0]`; no entry changed. The claim that rests on the changelog (blocked deploy response under `result`, PR #45, `[0.4.0]` section) still resolves. Re-stamped: deploy-failure-surfaces.md.
+
 - 2026-12-28T07:34:47Z, `install.sh` keeps or refuses a preset `AUTH_TOKEN`, reads a token written with a colon or behind a byte order mark, and the shipped compose files mount no SSH directory (`install.sh`, `docs/operations.md`, `docs/security.md`, `CHANGELOG.md`): five docs read against the change. `apps-dir-contract.md` follows the moved range of the `/apps` check; none of the others states how the installer handles the token or the mount. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, health-check-reality.md.
 
 - 2026-12-28T06:27:27Z, `health_port` is an integer from 1 to 65535 and standalone pre-flight requests for one app that overlap share one run (`src/config/relay.ts`, `src/services/apps.ts`, `docs/integration.md`, `docs/security.md`, `CHANGELOG.md`): four docs read against the change. `deploy-phase-model.md` names the function that starts the shared run, `path-containment-idiom.md` follows the moved lines in `relay.ts`; the statements of the two others hold. Re-stamped: deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, path-containment-idiom.md.
