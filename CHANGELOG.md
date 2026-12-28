@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-28
+
 ### Changed
 
 - **`.relay.yml` `health_port` is now a TCP port.** The field takes an integer from 1 to 65535, with error messages in the same style as `step_timeout_seconds` and `health_retries`: `0`, a negative value, a fraction and anything above 65535 are refused, and an absent field keeps the default port list (`3000, 3001, 4000, 5000, 8000, 8080`) as before (see [docs/integration.md](docs/integration.md)). Upgrade note: an app whose checked-out commit holds a value the schema now refuses, `0` among them (it meant the default port list so far), is refused before the pull, so a deploy cannot fetch the commit that fixes its own `.relay.yml`: correct the file on the host with a manual pull, or roll back to a commit with a valid value.
