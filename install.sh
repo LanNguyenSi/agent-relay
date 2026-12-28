@@ -21,6 +21,13 @@
 #                     refused (it would turn the HTTPS relay into plain HTTP) unless RELAY_REWRITE=1.
 #
 # Env-var surface:
+#   AUTH_TOKEN             Optional bearer token for the API and MCP; empty counts as unset. When <RELAY_DIR>/.env holds
+#                          no token, this value is written there and used (without it one is generated).
+#                          At least 32 characters, all out of A-Z a-z 0-9 . _ ~ + / = -.
+#                          When .env already holds a token, AUTH_TOKEN must equal the value docker compose reads
+#                          from it, and the line stays as it is. A too short value, another character or another
+#                          token stops the run before any file or container is changed; rotate the token in .env.
+#                          Pass it in the environment (sudo resets the environment by default).
 #   RELAY_DOMAIN           FQDN for TLS routing (required in existing-traefik; optional in greenfield:
 #                          without it no TLS route is created and the relay is served only as plain
 #                          HTTP on RELAY_PORT)
@@ -74,6 +81,9 @@ set -euo pipefail
 RELAY_DIR="${RELAY_DIR:-}"  # actual default set after root detection below
 APPS_DIR="${APPS_DIR:-}"    # actual default set after root detection below
 RELAY_PORT="${RELAY_PORT:-8222}"
+# What the operator set as AUTH_TOKEN, saved before the run assigns AUTH_TOKEN
+# its own value further down. Empty counts as unset.
+AGENT_RELAY_PRESET_TOKEN="${AUTH_TOKEN:-}"
 TRAEFIK_EMAIL="${TRAEFIK_EMAIL:-}"
 RELAY_DOMAIN="${RELAY_DOMAIN:-}"
 RELAY_MODE="${RELAY_MODE:-auto}"
@@ -649,6 +659,12 @@ COMPOSE_EOF
 # optional leading space, optional `export `, optional space around `=`.
 AGENT_RELAY_MANAGED_KEY_RE='^[[:space:]]*(export[[:space:]]+)?(AUTH_TOKEN|APPS_DIR|PORT)[[:space:]]*='
 
+# Print <file> without a UTF-8 byte order mark at its start. docker compose
+# skips that mark, so the first line of such a .env counts for it.
+agent_relay_env_content() {
+  LC_ALL=C sed $'1s/^\xef\xbb\xbf//' "$1"
+}
+
 # Print the RAW AUTH_TOKEN value of <relay_dir>/.env: the LAST AUTH_TOKEN line
 # (compose env_file parsing is last-wins) with `export `, spaces around `=` and
 # trailing space removed; empty when the file or the line is absent. Quotes and
@@ -663,7 +679,8 @@ agent_relay_read_env_token() {
     [ -r "$relay_dir/.env" ] || err "cannot read $relay_dir/.env; fix its owner or mode and re-run"
     # C locale and -a: a byte that is not valid text in the run's locale stays
     # in the value instead of turning the line into no line at all.
-    token="$(LC_ALL=C grep -a -E '^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*=' "$relay_dir/.env" \
+    token="$(agent_relay_env_content "$relay_dir/.env" \
+      | LC_ALL=C grep -a -E '^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*=' \
       | tail -n 1 \
       | LC_ALL=C sed -E 's/^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*=[[:space:]]*//; s/[[:space:]]+$//' || true)"
   fi
@@ -671,13 +688,17 @@ agent_relay_read_env_token() {
 }
 
 # Print the auth token: the raw value of <relay_dir>/.env
-# (agent_relay_read_env_token), else a freshly generated one.
+# (agent_relay_read_env_token), else the preset AUTH_TOKEN
+# (agent_relay_check_preset_token has judged it), else a freshly generated one.
 # Status lines go to stderr.
 agent_relay_resolve_token() {
   local relay_dir="$1" token
   token="$(agent_relay_read_env_token "$relay_dir")"
   if [ -n "$token" ]; then
     log "Using existing auth token" >&2
+  elif [ -n "$AGENT_RELAY_PRESET_TOKEN" ]; then
+    token="$AGENT_RELAY_PRESET_TOKEN"
+    log "Using the auth token from AUTH_TOKEN" >&2
   else
     token="$(openssl rand -hex 32)"
     log "Generated auth token" >&2
@@ -732,9 +753,10 @@ agent_relay_display_token() {
 # value, and a value that opens with a quote but is not enclosed by it (an
 # unclosed quote, text after the closing quote).
 # Without a .env, or without a token in it, there is nothing to check: the
-# token is generated later, right before it is written. An unreadable .env stops the run (agent_relay_read_env_token). The message
-# names the variable and the minimum and never echoes the value (only its
-# length).
+# token is taken from AUTH_TOKEN or generated later, right before it is
+# written. An unreadable .env stops the run (agent_relay_read_env_token). The
+# message names the variable and the minimum and never echoes the value (only
+# its length).
 agent_relay_check_existing_token_length() {
   local relay_dir="$1" raw shown judged=1
   # A single quote preceded by a backslash does not close the value for compose.
@@ -760,6 +782,32 @@ agent_relay_check_existing_token_length() {
   fi
 }
 
+# Stop the install, before it changes any file or container, when AUTH_TOKEN was
+# preset for this run and cannot be used: a character outside
+# A-Z a-z 0-9 . _ ~ + / = -, fewer than 32 characters, or not the token that
+# <relay_dir>/.env already holds (compared with the value docker compose reads,
+# agent_relay_display_token, not with the raw line). Compose reads a value of
+# these characters unquoted as it stands, so what is written is what is used.
+# Runs after agent_relay_check_existing_token_length, which has refused a .env
+# line that cannot be judged. No message carries a token value.
+agent_relay_check_preset_token() {
+  local relay_dir="$1" raw
+  # C locale: the ranges below then match ASCII only.
+  local LC_ALL=C
+  [ -n "$AGENT_RELAY_PRESET_TOKEN" ] || return 0
+  if ! [[ "$AGENT_RELAY_PRESET_TOKEN" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+    err "AUTH_TOKEN set for this run has a character outside A-Z a-z 0-9 . _ ~ + / = -. Unset AUTH_TOKEN, or set it to such a value (generate one with: openssl rand -hex 32), then re-run. Nothing was written or started."
+  fi
+  if [ "${#AGENT_RELAY_PRESET_TOKEN}" -lt 32 ]; then
+    err "AUTH_TOKEN set for this run is too short: ${#AGENT_RELAY_PRESET_TOKEN} characters, but the relay needs at least 32. Unset AUTH_TOKEN, or set it to a longer value (generate one with: openssl rand -hex 32), then re-run. Nothing was written or started."
+  fi
+  raw="$(agent_relay_read_env_token "$relay_dir")"
+  [ -n "$raw" ] || return 0
+  if [ "$AGENT_RELAY_PRESET_TOKEN" != "$(agent_relay_display_token "$raw")" ]; then
+    err "AUTH_TOKEN is set for this run, but ${relay_dir}/.env holds another token, and the installer does not replace it. To keep the token of that file, unset AUTH_TOKEN and re-run. To rotate it, set AUTH_TOKEN in ${relay_dir}/.env to a new value of at least 32 characters (openssl rand -hex 32), run docker compose up -d --force-recreate in ${relay_dir}, and give the new token to every client. Nothing was written or started."
+  fi
+}
+
 # Write <relay_dir>/.env: the bearer token must never be readable by group or
 # other. Uses globals: AUTH_TOKEN, RELAY_PORT.
 # - <relay_dir> is mode 700.
@@ -771,17 +819,22 @@ agent_relay_check_existing_token_length() {
 #   (AUTH_TOKEN, APPS_DIR, PORT) are written AFTER them with the installer's
 #   values: compose env_file parsing is last-wins, and a managed key repeated
 #   in the old file is dropped as well. The merge is line-based.
+# - A UTF-8 byte order mark at the start of the old file is not carried over
+#   (agent_relay_env_content), so it cannot hide a managed key on line one.
 # - The AUTH_TOKEN value is written as it was resolved (the raw value of the
-#   old line, or a generated hex token), unmodified, so the line is kept byte
-#   for byte across re-runs.
+#   old line, the preset AUTH_TOKEN, or a generated hex token), unmodified, so
+#   the line is kept byte for byte across re-runs.
 agent_relay_write_env() {
-  local relay_dir="$1" env_file tmp extra=""
+  local relay_dir="$1" env_file tmp content extra=""
   env_file="$relay_dir/.env"
   chmod 700 "$relay_dir"
   if [ -f "$env_file" ]; then
     [ -r "$env_file" ] || err "cannot read $env_file; fix its owner or mode and re-run"
-    # grep exits 1 when nothing is kept (fine); any other status is a read error.
-    extra="$(grep -vE "$AGENT_RELAY_MANAGED_KEY_RE" "$env_file")" || [ $? -eq 1 ] || return 1
+    # Read apart from grep: in one pipeline a failed read would look like
+    # grep's "nothing kept" and drop every custom line.
+    content="$(agent_relay_env_content "$env_file")" || return 1
+    # grep exits 1 when nothing is kept (fine); any other status is an error.
+    extra="$(printf '%s\n' "$content" | grep -vE "$AGENT_RELAY_MANAGED_KEY_RE")" || [ $? -eq 1 ] || return 1
   fi
   tmp="$(umask 077 && mktemp "$relay_dir/.env.XXXXXX")" || return 1
   if ! {
@@ -1038,12 +1091,14 @@ validate_value PEBBLE_URL          "$PEBBLE_URL"          '[A-Za-z0-9._:/~?=&%-]
 agent_relay_validate_traefik_image
 agent_relay_validate_apps_dir
 
-# The token length check stands with the other early validations: it is the
-# first change point of the run (Step 1 installs Docker when missing), and a
-# relay started on a token shorter than 32 characters does not come up
-# (src/config/env.ts refuses it), so the operator must hear it before anything
-# is installed, created or started.
+# The token checks stand with the other early validations: they run before the
+# first change point of the run (Step 1 installs Docker when missing). A relay
+# started on a token shorter than 32 characters does not come up
+# (src/config/env.ts refuses it), and a preset AUTH_TOKEN that the run would
+# not use must not pass for the token in use, so the operator hears both before
+# anything is installed, created or started.
 agent_relay_check_existing_token_length "$RELAY_DIR"
+agent_relay_check_preset_token "$RELAY_DIR"
 
 case "$TRAEFIK_CA" in
   letsencrypt|staging|pebble|self-signed) ;;
@@ -1352,9 +1407,9 @@ BANNER
   fi
 fi
 
-# Preserve existing token or generate new one. Its length was already checked
-# against the 32-character floor in the pre-checks; a generated token always
-# passes it.
+# Preserve the existing token, else take the preset AUTH_TOKEN, else generate
+# one. The first two were checked against the 32-character floor in the
+# pre-checks; a generated token always passes it.
 AUTH_TOKEN="$(agent_relay_resolve_token "$RELAY_DIR")"
 
 agent_relay_write_env "$RELAY_DIR"

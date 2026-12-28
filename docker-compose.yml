@@ -11,7 +11,11 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${APPS_HOST_DIR:-./apps}:/apps
-      - ${SSH_DIR:-/root/.ssh}:/root/.ssh:ro
+      # SSH credentials for private SSH git remotes, off by default. Warning:
+      # every deploy hook of every app can read what is mounted here. To turn it
+      # on, uncomment the line and set SSH_DIR to a directory that holds only a
+      # deploy key and known_hosts (unset, it mounts /root/.ssh).
+      # - ${SSH_DIR:-/root/.ssh}:/root/.ssh:ro
     restart: unless-stopped
     logging:
       driver: json-file

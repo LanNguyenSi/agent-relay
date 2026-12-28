@@ -1,16 +1,22 @@
 #!/usr/bin/env bats
-# Tests for agent_relay_write_env in install.sh (mode and re-run key merge).
-# The real install.sh is sourced via INSTALL_SH_SOURCE_ONLY=1.
+# Tests for agent_relay_write_env in install.sh (mode and re-run key merge), and
+# for the token a whole installer run uses (preset AUTH_TOKEN, a .env behind a
+# byte order mark).
+# The real install.sh is sourced via INSTALL_SH_SOURCE_ONLY=1, or run whole with
+# id, docker, mkdir and hostname shims.
 
 INSTALL_SH="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)/install.sh"
 
 setup() {
   RELAY_DIR="$(mktemp -d)"
   chmod 755 "$RELAY_DIR"
+  WORK="$(mktemp -d)"
+  # A token in the developer's shell would be a preset one.
+  unset AUTH_TOKEN
 }
 
 teardown() {
-  rm -rf "$RELAY_DIR"
+  rm -rf "$RELAY_DIR" "$WORK"
 }
 
 # Run agent_relay_write_env under umask 022 (the typical root default).
@@ -607,19 +613,204 @@ _check_len() {
   [ -z "$(ls -A "$RELAY_DIR" | grep '^\.env\.')" ]
 }
 
-@test "env: a grep read error on the old .env fails the write and keeps the file" {
-  printf 'AUTH_TOKEN=keep\nCUSTOM=1\n' > "$RELAY_DIR/.env"
-  chmod 600 "$RELAY_DIR/.env"
-  STUB_DIR="$(mktemp -d)"
-  printf '#!/bin/sh\necho "grep: read error" >&2\nexit 2\n' > "$STUB_DIR/grep"
-  chmod 755 "$STUB_DIR/grep"
-  run bash -c "
-    INSTALL_SH_SOURCE_ONLY=1 . '${INSTALL_SH}'
-    AUTH_TOKEN=new RELAY_PORT=8222
-    PATH='${STUB_DIR}':\"\$PATH\" agent_relay_write_env '${RELAY_DIR}'
-  "
-  rm -rf "$STUB_DIR"
+# grep filters the old file, sed reads it (and drops a byte order mark).
+@test "env: a grep or sed error on the old .env fails the write and keeps the file" {
+  local tool
+  for tool in grep sed; do
+    echo "row: $tool"
+    printf 'AUTH_TOKEN=keep\nCUSTOM=1\n' > "$RELAY_DIR/.env"
+    chmod 600 "$RELAY_DIR/.env"
+    STUB_DIR="$(mktemp -d)"
+    printf '#!/bin/sh\necho "%s: read error" >&2\nexit 2\n' "$tool" > "$STUB_DIR/$tool"
+    chmod 755 "$STUB_DIR/$tool"
+    run bash -c "
+      INSTALL_SH_SOURCE_ONLY=1 . '${INSTALL_SH}'
+      AUTH_TOKEN=new RELAY_PORT=8222
+      PATH='${STUB_DIR}':\"\$PATH\" agent_relay_write_env '${RELAY_DIR}'
+    "
+    rm -rf "$STUB_DIR"
+    [ "$status" -ne 0 ]
+    [ "$(cat "$RELAY_DIR/.env")" = "$(printf 'AUTH_TOKEN=keep\nCUSTOM=1')" ]
+    [ -z "$(ls -A "$RELAY_DIR" | grep '^\.env\.')" ]
+  done
+}
+
+# ─── the whole installer: which token it uses ────────────────────────────────
+
+# Run install.sh itself, non-root and port-only, against $RELAY_DIR: <preset> is
+# the AUTH_TOKEN of the run, "-" leaves it unset. Every docker call is logged to
+# $WORK/docker-calls.
+_install() {
+  local preset="$1" bin="${WORK}/bin"
+  local -a preset_env=(-u AUTH_TOKEN)
+  [ "$preset" = "-" ] || preset_env=("AUTH_TOKEN=${preset}")
+  mkdir -p "$bin" "${WORK}/home"
+  printf '#!/bin/sh\n[ "$1" = "-u" ] && echo 1000 && exit 0\nexec /usr/bin/id "$@"\n' > "${bin}/id"
+  printf '#!/bin/sh\necho "$*" >> "%s"\n[ "$1" = "--version" ] && echo "Docker version 24.0.0, build abc123"\nexit 0\n' \
+    "${WORK}/docker-calls" > "${bin}/docker"
+  printf '#!/bin/sh\necho 192.0.2.1\n' > "${bin}/hostname"
+  # APPS_DIR=/apps needs no symlink; the shim drops the mkdir of /apps, the one
+  # write that would leave the temp directories.
+  printf '#!/usr/bin/env bash\na=(); for x in "$@"; do [ "$x" = /apps ] || a+=("$x"); done\nexec /bin/mkdir "${a[@]}"\n' \
+    > "${bin}/mkdir"
+  chmod +x "${bin}/id" "${bin}/docker" "${bin}/hostname" "${bin}/mkdir"
+  : > "${WORK}/docker-calls"
+  run env -u RELAY_DOMAIN -u RELAY_BIND -u RELAY_REWRITE -u RELAY_FORCE_RECREATE -u RELAY_PORT \
+    -u TRAEFIK_EMAIL -u TRAEFIK_CA -u PEBBLE_URL -u TRAEFIK_IMAGE "${preset_env[@]}" \
+    PATH="${bin}:${PATH}" HOME="${WORK}/home" RELAY_DIR="$RELAY_DIR" APPS_DIR=/apps RELAY_MODE=port-only \
+    bash "$INSTALL_SH" 2>&1
+}
+
+# 32 characters, the minimum, holding every character of the allowed set that is
+# not a letter or a digit.
+PRESET='~Preset.token_value+with/marks=-'
+BOM=$'\xef\xbb\xbf'
+
+@test "installer: without a token in .env a preset AUTH_TOKEN is written and used; empty counts as unset" {
+  [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
+  [ "${#PRESET}" -eq 32 ]
+  # <old .env, "-" for none> <preset, "-" for unset> <token expected: preset or generated>
+  local -a rows=(
+    "-"                      "$PRESET" preset
+    "FOO=bar"                "$PRESET" preset
+    "AUTH_TOKEN="            "$PRESET" preset
+    "${BOM}FOO=bar"          "$PRESET" preset
+    "-"                      ""        generated
+    "FOO=bar"                ""        generated
+    "-"                      "-"       generated
+  )
+  local i old preset want line
+  for ((i = 0; i < ${#rows[@]}; i += 3)); do
+    old="${rows[i]}" preset="${rows[i + 1]}" want="${rows[i + 2]}"
+    echo "row: old=$old preset=$preset want=$want"
+    rm -f "$RELAY_DIR/.env"
+    [ "$old" = "-" ] || printf '%s\n' "$old" > "$RELAY_DIR/.env"
+    _install "$preset"
+    [ "$status" -eq 0 ]
+    [ "$(_count_key AUTH_TOKEN)" = "1" ]
+    line="$(grep '^AUTH_TOKEN=' "$RELAY_DIR/.env")"
+    if [ "$want" = preset ]; then
+      [ "$line" = "AUTH_TOKEN=$PRESET" ]
+    else
+      [[ "$line" =~ ^AUTH_TOKEN=[0-9a-f]{64}$ ]]
+    fi
+  done
+  # The written value is the value compose reads. This stays last: without
+  # docker compose it reports the test as skipped, after the rows above ran.
+  printf 'FOO=bar\n' > "$RELAY_DIR/.env"
+  _install "$PRESET"
+  [ "$status" -eq 0 ]
+  _compose_sees_token "$PRESET"
+}
+
+@test "installer: a token in .env is kept byte for byte with no preset or an equal one" {
+  [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
+  local t; t="$(printf 'k%.0s' $(seq 1 32))"
+  # <token line> <preset>
+  local -a rows=(
+    "AUTH_TOKEN=$t"                "-"
+    "AUTH_TOKEN=$t"                ""
+    "AUTH_TOKEN=$t"                "$t"
+    "AUTH_TOKEN=\"$t\" # note"     "$t"
+    "AUTH_TOKEN='$t'"              "$t"
+    "AUTH_TOKEN=$t # note"         "$t"
+    "export AUTH_TOKEN = $t"       "$t"
+  )
+  local i line preset raw
+  for ((i = 0; i < ${#rows[@]}; i += 2)); do
+    line="${rows[i]}" preset="${rows[i + 1]}"
+    echo "row: line=$line preset=$preset"
+    printf '%s\n' "$line" > "$RELAY_DIR/.env"
+    # The installer's own form of the line: `export ` and spaces around = gone.
+    raw="${line#export }"
+    raw="${raw/ = /=}"
+    _install "$preset"
+    [ "$status" -eq 0 ]
+    [ "$(_count_key AUTH_TOKEN)" = "1" ]
+    grep -Fqx -- "$raw" "$RELAY_DIR/.env"
+  done
+}
+
+# docker compose skips a byte order mark at the start of .env, so the token
+# behind it is the one in use.
+@test "installer: a .env behind a byte order mark keeps its token, one AUTH_TOKEN line and its other lines" {
+  [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
+  local t; t="$(printf 'b%.0s' $(seq 1 32))"
+  # <old file after the mark> <preset> <expected lines before APPS_DIR and PORT>
+  local -a rows=(
+    "AUTH_TOKEN=$t"$'\n# note\nFOO=bar'    "-"  $'# note\nFOO=bar\n'"AUTH_TOKEN=$t"
+    "AUTH_TOKEN=$t"                        "$t" "AUTH_TOKEN=$t"
+    $'FOO=bar\n'"AUTH_TOKEN=$t"            "-"  $'FOO=bar\n'"AUTH_TOKEN=$t"
+    $'# note\n'"export AUTH_TOKEN=\"$t\""  "$t" $'# note\n'"AUTH_TOKEN=\"$t\""
+  )
+  local i body preset kept
+  for ((i = 0; i < ${#rows[@]}; i += 3)); do
+    body="${rows[i]}" preset="${rows[i + 1]}" kept="${rows[i + 2]}"
+    echo "row: body=$body preset=$preset"
+    printf '%s%s\n' "$BOM" "$body" > "$RELAY_DIR/.env"
+    _install "$preset"
+    [ "$status" -eq 0 ]
+    printf '%s\nAPPS_DIR=/apps\nPORT=8222\n' "$kept" > "${WORK}/expected"
+    cmp "${WORK}/expected" "$RELAY_DIR/.env"
+  done
+}
+
+# <preset> <old .env, "-" for none> <locale> <text the message must hold>: the run
+# must stop, change no file and no container, and show neither token.
+_assert_refused() {
+  local preset="$1" old="$2" locale="$3" message="$4" before mode
+  rm -f "$RELAY_DIR/.env"
+  [ "$old" = "-" ] || printf '%s\n' "$old" > "$RELAY_DIR/.env"
+  before="$(cd "$RELAY_DIR" && ls -lAn . && cat .env 2>/dev/null)" || true
+  mode="$(_mode "$RELAY_DIR")"
+  LC_ALL="$locale" _install "$preset"
   [ "$status" -ne 0 ]
-  [ "$(cat "$RELAY_DIR/.env")" = "$(printf 'AUTH_TOKEN=keep\nCUSTOM=1')" ]
-  [ -z "$(ls -A "$RELAY_DIR" | grep '^\.env\.')" ]
+  [[ "$output" == *"$message"* ]]
+  [[ "$output" == *"Nothing was written or started."* ]]
+  # The preset value and the value of the file never appear.
+  [[ "$output" != *"$preset"* ]]
+  [[ "$output" != *ssss* ]]
+  [ "$(cd "$RELAY_DIR" && ls -lAn . && cat .env 2>/dev/null)" = "$before" ]
+  [ "$(_mode "$RELAY_DIR")" = "$mode" ]
+  # Only the non-root probe: nothing of Step 1 or later ran.
+  [ "$(cat "${WORK}/docker-calls")" = "info" ]
+}
+
+@test "installer: a preset AUTH_TOKEN other than the token in .env stops before any change" {
+  [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
+  local t; t="$(printf 's%.0s' $(seq 1 32))"
+  local message="/.env holds another token"
+  # Custom line after the managed keys: a rewrite of the file would move it.
+  local -a rows=(
+    "AUTH_TOKEN=$t"$'\nPORT=1\nFOO=bar'
+    "AUTH_TOKEN=\"$t\" # note"
+    "export AUTH_TOKEN = $t"
+    "AUTH_TOKEN=$PRESET"$'\n'"AUTH_TOKEN=$t"
+    "${BOM}AUTH_TOKEN=$t"
+    "AUTH_TOKEN=${PRESET}x"
+  )
+  local old
+  for old in "${rows[@]}"; do
+    echo "row: $old"
+    _assert_refused "$PRESET" "$old" C "$message"
+    [[ "$output" == *"unset AUTH_TOKEN"* ]]
+    [[ "$output" == *"To rotate it, set AUTH_TOKEN in ${RELAY_DIR}/.env"* ]]
+    [[ "$output" == *"docker compose up -d --force-recreate"* ]]
+  done
+}
+
+@test "installer: a preset AUTH_TOKEN that is too short or has another character stops before any change" {
+  [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
+  local a31 a32 bad value
+  a31="$(printf 'q%.0s' $(seq 1 31))"
+  a32="${a31}q"
+  _assert_refused "$a31" - C "is too short: 31 characters, but the relay needs at least 32"
+  local outside="has a character outside A-Z a-z 0-9 . _ ~ + / = -"
+  for bad in ' ' $'\t' $'\n' $'\r' '"' "'" '#' '$' '\' ':' '!' '@' ',' '*' '%' $'\xc3\xa4'; do
+    value="${a32}${bad}"
+    printf 'row: %q\n' "$value"
+    _assert_refused "$value" - en_US.UTF-8 "$outside"
+  done
+  # A token that .env already holds is not exempt from the rules.
+  _assert_refused "${a32}!" "AUTH_TOKEN=${a32}!" C "$outside"
 }

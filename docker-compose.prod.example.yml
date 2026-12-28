@@ -30,7 +30,11 @@ services:
     env_file: .env
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - /root/.ssh:/root/.ssh:ro
+      # SSH credentials for private SSH git remotes, off by default. Warning:
+      # every deploy hook of every app can read what is mounted here. To turn it
+      # on, uncomment the line and put the path of a directory that holds only a
+      # deploy key and known_hosts in place of /root/.ssh on the left side.
+      # - /root/.ssh:/root/.ssh:ro
       # APPS_HOST_DIR (required) is where your app repos live on the host. The docker
       # daemon resolves deployed apps' own bind mounts against the HOST's
       # /apps (DooD), so host /apps must be this SAME directory, e.g. via a
