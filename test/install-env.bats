@@ -82,7 +82,7 @@ _mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 
 # Count lines that set a managed key in any form compose accepts.
 _count_key() {
-  grep -cE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$RELAY_DIR/.env"
+  grep -cE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*[=:]" "$RELAY_DIR/.env"
 }
 
 @test "env: 'export KEY=' forms of managed keys are dropped, installer value is the only one" {
@@ -703,51 +703,60 @@ BOM=$'\xef\xbb\xbf'
   _compose_sees_token "$PRESET"
 }
 
-@test "installer: a token in .env is kept byte for byte with no preset or an equal one" {
+@test "installer: the value of a token in .env is kept byte for byte with no preset or an equal one" {
   [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
   local t; t="$(printf 'k%.0s' $(seq 1 32))"
-  # <token line> <preset>
+  # <token line> <preset> <value the written AUTH_TOKEN= line holds>
+  # The `:` rows are forms docker compose reads like `=`.
   local -a rows=(
-    "AUTH_TOKEN=$t"                "-"
-    "AUTH_TOKEN=$t"                ""
-    "AUTH_TOKEN=$t"                "$t"
-    "AUTH_TOKEN=\"$t\" # note"     "$t"
-    "AUTH_TOKEN='$t'"              "$t"
-    "AUTH_TOKEN=$t # note"         "$t"
-    "export AUTH_TOKEN = $t"       "$t"
+    "AUTH_TOKEN=$t"                "-"  "$t"
+    "AUTH_TOKEN=$t"                ""   "$t"
+    "AUTH_TOKEN=$t"                "$t" "$t"
+    "AUTH_TOKEN=\"$t\" # note"     "$t" "\"$t\" # note"
+    "AUTH_TOKEN='$t'"              "$t" "'$t'"
+    "AUTH_TOKEN=$t # note"         "$t" "$t # note"
+    "export AUTH_TOKEN = $t"       "$t" "$t"
+    "AUTH_TOKEN: $t"               "-"  "$t"
+    "AUTH_TOKEN: $t"               "$t" "$t"
+    "AUTH_TOKEN:$t"                "-"  "$t"
+    "export AUTH_TOKEN :"$'\t'"$t"  "$t" "$t"
+    "  AUTH_TOKEN : \"$t\" # note"  "$t" "\"$t\" # note"
+    "AUTH_TOKEN: $t"$'\r'          "$t" "$t"
   )
-  local i line preset raw
-  for ((i = 0; i < ${#rows[@]}; i += 2)); do
-    line="${rows[i]}" preset="${rows[i + 1]}"
-    echo "row: line=$line preset=$preset"
+  local i line preset value
+  for ((i = 0; i < ${#rows[@]}; i += 3)); do
+    line="${rows[i]}" preset="${rows[i + 1]}" value="${rows[i + 2]}"
+    printf 'row: line=%q preset=%s\n' "$line" "$preset"
     printf '%s\n' "$line" > "$RELAY_DIR/.env"
-    # The installer's own form of the line: `export ` and spaces around = gone.
-    raw="${line#export }"
-    raw="${raw/ = /=}"
     _install "$preset"
     [ "$status" -eq 0 ]
     [ "$(_count_key AUTH_TOKEN)" = "1" ]
-    grep -Fqx -- "$raw" "$RELAY_DIR/.env"
+    grep -Fqx -- "AUTH_TOKEN=$value" "$RELAY_DIR/.env"
   done
 }
 
-# docker compose skips a byte order mark at the start of .env, so the token
-# behind it is the one in use.
-@test "installer: a .env behind a byte order mark keeps its token, one AUTH_TOKEN line and its other lines" {
+# docker compose skips a byte order mark at the start of .env and reads `KEY:
+# value` like `KEY=value`, so such a token is the one in use. A custom line in
+# either form, and the bytes of a mark inside a value, stay as they are.
+@test "installer: a .env with a byte order mark or a colon keeps its token, one AUTH_TOKEN line and its other lines" {
   [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
   local t; t="$(printf 'b%.0s' $(seq 1 32))"
-  # <old file after the mark> <preset> <expected lines before APPS_DIR and PORT>
+  local custom=$'FOO: bar\nAUTH_TOKEN_OLD:x\nBAZ=a:b'
+  # <old file> <preset> <expected lines before APPS_DIR and PORT>
   local -a rows=(
-    "AUTH_TOKEN=$t"$'\n# note\nFOO=bar'    "-"  $'# note\nFOO=bar\n'"AUTH_TOKEN=$t"
-    "AUTH_TOKEN=$t"                        "$t" "AUTH_TOKEN=$t"
-    $'FOO=bar\n'"AUTH_TOKEN=$t"            "-"  $'FOO=bar\n'"AUTH_TOKEN=$t"
-    $'# note\n'"export AUTH_TOKEN=\"$t\""  "$t" $'# note\n'"AUTH_TOKEN=\"$t\""
+    "${BOM}AUTH_TOKEN=$t"$'\n# note\nFOO=bar'    "-"  $'# note\nFOO=bar\n'"AUTH_TOKEN=$t"
+    "${BOM}AUTH_TOKEN=$t"                        "$t" "AUTH_TOKEN=$t"
+    "${BOM}"$'FOO=bar\n'"AUTH_TOKEN=$t"          "-"  $'FOO=bar\n'"AUTH_TOKEN=$t"
+    "${BOM}"$'# note\n'"export AUTH_TOKEN=\"$t\"" "$t" $'# note\n'"AUTH_TOKEN=\"$t\""
+    "${BOM}AUTH_TOKEN: $t"                       "-"  "AUTH_TOKEN=$t"
+    "PORT: 9999"$'\nAPPS_DIR :/srv\n'"AUTH_TOKEN: $t"$'\n'"$custom" "-" "$custom"$'\n'"AUTH_TOKEN=$t"
+    "FOO=a${BOM}b"$'\n'"AUTH_TOKEN=$t"           "-"  "FOO=a${BOM}b"$'\n'"AUTH_TOKEN=$t"
   )
   local i body preset kept
   for ((i = 0; i < ${#rows[@]}; i += 3)); do
     body="${rows[i]}" preset="${rows[i + 1]}" kept="${rows[i + 2]}"
     echo "row: body=$body preset=$preset"
-    printf '%s%s\n' "$BOM" "$body" > "$RELAY_DIR/.env"
+    printf '%s\n' "$body" > "$RELAY_DIR/.env"
     _install "$preset"
     [ "$status" -eq 0 ]
     printf '%s\nAPPS_DIR=/apps\nPORT=8222\n' "$kept" > "${WORK}/expected"
@@ -788,6 +797,9 @@ _assert_refused() {
     "AUTH_TOKEN=$PRESET"$'\n'"AUTH_TOKEN=$t"
     "${BOM}AUTH_TOKEN=$t"
     "AUTH_TOKEN=${PRESET}x"
+    "AUTH_TOKEN: $t"$'\nPORT=1\nFOO=bar'
+    "AUTH_TOKEN:$t"
+    "export AUTH_TOKEN : $t"
   )
   local old
   for old in "${rows[@]}"; do
@@ -810,6 +822,16 @@ _assert_refused() {
     value="${a32}${bad}"
     printf 'row: %q\n' "$value"
     _assert_refused "$value" - en_US.UTF-8 "$outside"
+  done
+  # Anywhere in the value, not only at its end: an unmatched line break would
+  # write further lines into .env.
+  local -a placed=(
+    " $a32" "!$a32" $'\n'"$a32"
+    "${a32:0:16} ${a32:16}" "${a32:0:16}!${a32:16}" "$a32"$'\n'"FOO=$a32"
+  )
+  for value in "${placed[@]}"; do
+    printf 'row: %q\n' "$value"
+    _assert_refused "$value" - C "$outside"
   done
   # A token that .env already holds is not exempt from the rules.
   _assert_refused "${a32}!" "AUTH_TOKEN=${a32}!" C "$outside"

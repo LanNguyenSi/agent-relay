@@ -25,7 +25,7 @@
 #                          no token, this value is written there and used (without it one is generated).
 #                          At least 32 characters, all out of A-Z a-z 0-9 . _ ~ + / = -.
 #                          When .env already holds a token, AUTH_TOKEN must equal the value docker compose reads
-#                          from it, and the line stays as it is. A too short value, another character or another
+#                          from it, and that value stays as it is. A too short value, another character or another
 #                          token stops the run before any file or container is changed; rotate the token in .env.
 #                          Pass it in the environment (sudo resets the environment by default).
 #   RELAY_DOMAIN           FQDN for TLS routing (required in existing-traefik; optional in greenfield:
@@ -655,9 +655,11 @@ COMPOSE_EOF
   esac
 }
 
-# Key line of a managed key in any form docker compose env_file accepts:
-# optional leading space, optional `export `, optional space around `=`.
-AGENT_RELAY_MANAGED_KEY_RE='^[[:space:]]*(export[[:space:]]+)?(AUTH_TOKEN|APPS_DIR|PORT)[[:space:]]*='
+# Key line of a managed key as docker compose env_file reads it: optional
+# leading white space, optional `export`, the key, optional white space, then
+# `=` or `:`. White space here is what [[:space:]] matches; compose also skips
+# some non-ASCII spaces, which the installer does not look for.
+AGENT_RELAY_MANAGED_KEY_RE='^[[:space:]]*(export[[:space:]]+)?(AUTH_TOKEN|APPS_DIR|PORT)[[:space:]]*[=:]'
 
 # Print <file> without a UTF-8 byte order mark at its start. docker compose
 # skips that mark, so the first line of such a .env counts for it.
@@ -666,10 +668,11 @@ agent_relay_env_content() {
 }
 
 # Print the RAW AUTH_TOKEN value of <relay_dir>/.env: the LAST AUTH_TOKEN line
-# (compose env_file parsing is last-wins) with `export `, spaces around `=` and
-# trailing space removed; empty when the file or the line is absent. Quotes and
-# an inline comment the operator wrote are kept, so agent_relay_write_env writes
-# the line back byte for byte and a re-run never changes what compose reads.
+# (compose env_file parsing is last-wins) with `export `, the `=` or `:` and the
+# white space around it, and trailing white space removed; empty when the file
+# or the line is absent. Quotes and an inline comment the operator wrote are
+# kept, so agent_relay_write_env writes that value back byte for byte after
+# `AUTH_TOKEN=` and a re-run never changes what compose reads.
 # For showing the token use agent_relay_display_token. An unreadable .env must
 # stop the run: falling through would replace the token that every connected
 # client uses.
@@ -680,9 +683,9 @@ agent_relay_read_env_token() {
     # C locale and -a: a byte that is not valid text in the run's locale stays
     # in the value instead of turning the line into no line at all.
     token="$(agent_relay_env_content "$relay_dir/.env" \
-      | LC_ALL=C grep -a -E '^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*=' \
+      | LC_ALL=C grep -a -E '^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*[=:]' \
       | tail -n 1 \
-      | LC_ALL=C sed -E 's/^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*=[[:space:]]*//; s/[[:space:]]+$//' || true)"
+      | LC_ALL=C sed -E 's/^[[:space:]]*(export[[:space:]]+)?AUTH_TOKEN[[:space:]]*[=:][[:space:]]*//; s/[[:space:]]+$//' || true)"
   fi
   printf '%s\n' "$token"
 }
@@ -823,7 +826,7 @@ agent_relay_check_preset_token() {
 #   (agent_relay_env_content), so it cannot hide a managed key on line one.
 # - The AUTH_TOKEN value is written as it was resolved (the raw value of the
 #   old line, the preset AUTH_TOKEN, or a generated hex token), unmodified, so
-#   the line is kept byte for byte across re-runs.
+#   the value is kept byte for byte across re-runs.
 agent_relay_write_env() {
   local relay_dir="$1" env_file tmp content extra=""
   env_file="$relay_dir/.env"
