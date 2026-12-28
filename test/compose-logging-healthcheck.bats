@@ -121,6 +121,18 @@ _have_compose() {
   [ "$status" -ne 0 ]
 }
 
+# Every deploy hook can read what the relay container mounts, so SSH credentials
+# are mounted only when the operator turns the commented line on.
+@test "the shipped compose files mount no SSH directory; the mount is a commented line" {
+  local file active
+  for file in docker-compose.yml docker-compose.prod.example.yml; do
+    echo "row: $file"
+    active="$(grep -vE '^[[:space:]]*#' "${ROOT}/${file}")"
+    [[ "$active" != *.ssh* ]]
+    grep -qE '^      # - [^ ]+:/root/\.ssh:ro$' "${ROOT}/${file}"
+  done
+}
+
 @test "prod example requires APPS_HOST_DIR for the apps mount" {
   grep -qF '      - ${APPS_HOST_DIR:?set APPS_HOST_DIR to the host directory of your app repos (see docs/operations.md)}:/apps' \
     "${ROOT}/docker-compose.prod.example.yml"
