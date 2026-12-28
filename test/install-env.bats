@@ -741,7 +741,7 @@ BOM=$'\xef\xbb\xbf'
 @test "installer: a .env with a byte order mark or a colon keeps its token, one AUTH_TOKEN line and its other lines" {
   [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
   local t; t="$(printf 'b%.0s' $(seq 1 32))"
-  local custom=$'FOO: bar\nAUTH_TOKEN_OLD:x\nBAZ=a:b'
+  local custom=$'FOO: bar\nAUTH_TOKEN_OLD:x\nBAZ=a:b\nMY_PORT=5\n# PORT=1\n# AUTH_TOKEN=old'
   # <old file> <preset> <expected lines before APPS_DIR and PORT>
   local -a rows=(
     "${BOM}AUTH_TOKEN=$t"$'\n# note\nFOO=bar'    "-"  $'# note\nFOO=bar\n'"AUTH_TOKEN=$t"
