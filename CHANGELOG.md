@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`.relay.yml` `health_port` is now a TCP port.** The field takes an integer from 1 to 65535, with error messages in the same style as `step_timeout_seconds` and `health_retries`: `0`, a negative value, a fraction and anything above 65535 are refused, and an absent field keeps the default port list (`3000, 3001, 4000, 5000, 8000, 8080`) as before (see [docs/integration.md](docs/integration.md)). Upgrade note: an app whose checked-out commit holds a value the schema now refuses, `0` among them (it meant the default port list so far), is refused before the pull, so a deploy cannot fetch the commit that fixes its own `.relay.yml`: correct the file on the host with a manual pull, or roll back to a commit with a valid value.
+- **Simultaneous pre-flight requests for one app share one run.** `GET /api/apps/:name/preflight` and the MCP `relay_preflight` tool that overlap for one app start the 9 checks once and all get that answer, a failure included. A request that arrives after the run has ended starts a new one and nothing is cached; different apps run independently and there is no limit across apps; the pre-flight inside a deploy or a rollback is unchanged and starts its own run (see [docs/integration.md](docs/integration.md) and [docs/security.md](docs/security.md)).
+
 ## [0.10.0] - 2026-12-27
 
 ### Added
