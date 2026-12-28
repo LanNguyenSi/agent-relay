@@ -622,7 +622,9 @@ export async function fetchLogs(name: string, lines?: number, service?: string) 
 // the run on both outcomes, so nothing is cached: the next call reads
 // `.relay.yml` and the disk again. Different apps never wait for each other,
 // and nothing bounds the number of apps running at once: each run is the
-// bounded read-only checks themselves.
+// bounded checks themselves. They deploy nothing, but they are not free of
+// writes: in a containerized relay the mount probe writes a marker file into
+// APPS_DIR, starts a throwaway container to read it and removes the file.
 // The deploy and the rollback are not involved: `deploy/engine.ts` and
 // `rollbackApp` call `runPreflightChecks` directly, so they never join a run
 // here nor wait for one.

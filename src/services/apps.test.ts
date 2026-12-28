@@ -9,6 +9,12 @@ import type { RelayConfig } from "../config/relay.js";
 import type { PreflightReport } from "../deploy/preflight.js";
 
 // Mock exec and relay so fetchLogs tests don't require a real docker + compose file on disk.
+// The real file system, with `realpath` observable: resolving the app directory
+// is all a call that joins a shared pre-flight run does.
+vi.mock("node:fs/promises", async () => {
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  return { ...actual, realpath: vi.fn(actual.realpath) };
+});
 vi.mock("../deploy/exec.js", () => ({
   runExec: vi.fn(),
   runShell: vi.fn(),
@@ -1497,6 +1503,22 @@ describe("runPreflight: one run per app at a time", () => {
     checks: [{ name: "health_defined", passed: true, message, critical: true }],
   });
 
+  // Starts a call that is expected to join a run in flight and returns once it
+  // has: both `realpath` calls of the directory resolution have returned, and
+  // one turn of the event loop has let the call act on the result. A call that
+  // does not join has started its own run by then.
+  const startJoining = async (name: string) => {
+    const resolutions = vi.mocked(realpath).mock.results;
+    const before = resolutions.length;
+    const call = runPreflight(name);
+    // A rejection is asserted by the test itself, later.
+    call.catch(() => undefined);
+    await vi.waitFor(() => expect(resolutions.length).toBe(before + 2));
+    await Promise.allSettled(resolutions.slice(before).map((r) => r.value));
+    await new Promise((resolveTick) => setImmediate(resolveTick));
+    return { call };
+  };
+
   beforeEach(async () => {
     vi.clearAllMocks();
     runs = [];
@@ -1537,8 +1559,7 @@ describe("runPreflight: one run per app at a time", () => {
     const first = runPreflight("myapp");
     await vi.waitFor(() => expect(runs).toHaveLength(1));
 
-    const second = runPreflight("myapp");
-    await new Promise((resolveTick) => setTimeout(resolveTick, 50));
+    const { call: second } = await startJoining("myapp");
     expect(runs).toHaveLength(1);
     // The .relay.yml is read inside the run, so joining reads nothing.
     expect(mockLoadRelayConfig).toHaveBeenCalledTimes(1);
@@ -1552,9 +1573,7 @@ describe("runPreflight: one run per app at a time", () => {
   it("gives two calls that overlap for one app the same rejection", async () => {
     const first = runPreflight("myapp");
     await vi.waitFor(() => expect(runs).toHaveLength(1));
-    const second = runPreflight("myapp");
-    // Let the second call reach the run that is in flight before it ends.
-    await new Promise((resolveTick) => setTimeout(resolveTick, 50));
+    const { call: second } = await startJoining("myapp");
 
     const failure = new Error("docker is not reachable");
     runs[0]!.reject(failure);
@@ -1584,30 +1603,56 @@ describe("runPreflight: one run per app at a time", () => {
     });
   }
 
-  it("runs one battery per app for two different apps and does not make one wait for the other", async () => {
-    const mine = runPreflight("myapp");
+  // The config is read inside the shared run, so a failed read ends the run too.
+  it("starts a new run for the next call after the config could not be read", async () => {
+    const failure = new Error(".relay.yml is not readable");
+    mockLoadRelayConfig.mockRejectedValueOnce(failure);
+    await expect(runPreflight("myapp")).rejects.toBe(failure);
+
+    const next = runPreflight("myapp");
+    next.catch(() => undefined);
     await vi.waitFor(() => expect(runs).toHaveLength(1));
-
-    const other = runPreflight("other");
-    await vi.waitFor(() => expect(runs).toHaveLength(2));
-    const otherAnswer = report("other answered");
-    runs[1]!.resolve(otherAnswer);
-    // The second app answers while the first app's run is still open.
-    await expect(other).resolves.toBe(otherAnswer);
-
-    const mineAnswer = report("myapp answered");
-    runs[0]!.resolve(mineAnswer);
-    await expect(mine).resolves.toBe(mineAnswer);
+    const answer = report("after the failed read");
+    runs[0]!.resolve(answer);
+    await expect(next).resolves.toBe(answer);
   });
+
+  // The other app's run ends both ways: neither may remove myapp's entry.
+  for (const settled of ["fulfilled", "rejected"] as const) {
+    it(`runs one battery per app for two apps, and the other app's ${settled} run leaves the first shared`, async () => {
+      const mine = runPreflight("myapp");
+      await vi.waitFor(() => expect(runs).toHaveLength(1));
+
+      const other = runPreflight("other");
+      await vi.waitFor(() => expect(runs).toHaveLength(2));
+      // The second app answers while the first app's run is still open.
+      const otherOutcome = new Error("other failed");
+      if (settled === "fulfilled") {
+        const otherAnswer = report("other answered");
+        runs[1]!.resolve(otherAnswer);
+        await expect(other).resolves.toBe(otherAnswer);
+      } else {
+        runs[1]!.reject(otherOutcome);
+        await expect(other).rejects.toBe(otherOutcome);
+      }
+
+      const { call: mineAgain } = await startJoining("myapp");
+      expect(runs).toHaveLength(2);
+
+      const mineAnswer = report("myapp answered");
+      runs[0]!.resolve(mineAnswer);
+      await expect(mine).resolves.toBe(mineAnswer);
+      await expect(mineAgain).resolves.toBe(mineAnswer);
+    });
+  }
 
   it("shares one run between two names that resolve to the same app directory", async () => {
     const byDir = runPreflight("myapp");
     await vi.waitFor(() => expect(runs).toHaveLength(1));
 
-    const byLink = runPreflight("alias");
     // A run of its own would read the working-tree .relay.yml first; a call
     // that joins the run in flight reads nothing.
-    await new Promise((resolveTick) => setTimeout(resolveTick, 50));
+    const { call: byLink } = await startJoining("alias");
     expect(runs).toHaveLength(1);
     expect(mockLoadRelayConfig).toHaveBeenCalledTimes(1);
 

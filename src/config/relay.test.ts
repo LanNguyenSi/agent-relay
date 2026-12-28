@@ -473,82 +473,25 @@ health_interval_seconds: .inf
   // which is what makes src/deploy/engine.ts try its default port list
   // (3000, 3001, 4000, 5000, 8000, 8080) instead of a single port.
   describe("health_port", () => {
-    it("is undefined when absent", () => {
-      const config = parseRelayConfig(`
+    // A string in `expected` is the issue text of a refused value. 0 used to
+    // parse and reach the health check as a falsy value, where
+    // src/deploy/engine.ts read it as "no port configured".
+    it.each([
+      { line: "", expected: undefined },
+      { line: "health_port: 1", expected: 1 },
+      { line: "health_port: 65535", expected: 65535 },
+      { line: "health_port: 0", expected: "health_port must be at least 1" },
+      { line: "health_port: -1", expected: "health_port must be at least 1" },
+      { line: "health_port: 65536", expected: "health_port must be at most 65535" },
+      { line: "health_port: 0.5", expected: "health_port must be an integer" },
+    ])("parses '$line' as $expected", ({ line, expected }) => {
+      const parse = () => parseRelayConfig(`
 name: app
 health: /health
+${line}
 `);
-      expect(config.health_port).toBeUndefined();
-    });
-
-    it("accepts a valid port", () => {
-      const config = parseRelayConfig(`
-name: app
-health: /health
-health_port: 8080
-`);
-      expect(config.health_port).toBe(8080);
-    });
-
-    it("accepts the lower boundary value 1", () => {
-      const config = parseRelayConfig(`
-name: app
-health: /health
-health_port: 1
-`);
-      expect(config.health_port).toBe(1);
-    });
-
-    it("accepts the upper boundary value 65535", () => {
-      const config = parseRelayConfig(`
-name: app
-health: /health
-health_port: 65535
-`);
-      expect(config.health_port).toBe(65535);
-    });
-
-    // 0 used to parse and reach the health check as a falsy value, where
-    // src/deploy/engine.ts read it as "no port configured" and used the
-    // default list. A port 0 is not a port a container listens on.
-    it("rejects 0 with the custom min text", () => {
-      expect(() =>
-        parseRelayConfig(`
-name: app
-health: /health
-health_port: 0
-`),
-      ).toThrow("health_port must be at least 1");
-    });
-
-    it("rejects a negative value", () => {
-      expect(() =>
-        parseRelayConfig(`
-name: app
-health: /health
-health_port: -1
-`),
-      ).toThrow(/health_port/);
-    });
-
-    it("rejects 65536, one past the upper boundary, with the custom max text", () => {
-      expect(() =>
-        parseRelayConfig(`
-name: app
-health: /health
-health_port: 65536
-`),
-      ).toThrow("health_port must be at most 65535");
-    });
-
-    it("rejects a fraction with the custom integer text", () => {
-      expect(() =>
-        parseRelayConfig(`
-name: app
-health: /health
-health_port: 0.5
-`),
-      ).toThrow("health_port must be an integer");
+      if (typeof expected === "string") expect(parse).toThrow(expected);
+      else expect(parse().health_port).toBe(expected);
     });
 
     // An infinite health_port stays pinned by "rejects an infinite health_port"
