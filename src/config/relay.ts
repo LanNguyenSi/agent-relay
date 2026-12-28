@@ -34,7 +34,12 @@ const COMPOSE_FILE_PATTERN = /^[A-Za-z0-9._/-]+$/;
 export const relayConfigSchema = z.object({
   name: z.string().min(1, "name is required"),
   health: z.string().min(1, "health endpoint is required").regex(/^\//, "health must be a path starting with '/'"),
-  health_port: z.number().optional(),
+  health_port: z
+    .number({ error: "health_port must be a number" })
+    .int("health_port must be an integer")
+    .min(1, "health_port must be at least 1")
+    .max(65535, "health_port must be at most 65535")
+    .optional(),
   compose_file: z
     .string()
     .regex(

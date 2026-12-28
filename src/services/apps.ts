@@ -614,8 +614,45 @@ export async function fetchLogs(name: string, lines?: number, service?: string) 
   return { app: name, lines: n, logs: result.stdout };
 }
 
-export async function runPreflight(name: string) {
+// Standalone pre-flight runs that are in flight now, keyed by the RESOLVED app
+// directory (`safeAppDir`'s answer, not the name in the request: two names can
+// reach one directory through a symlink, and one directory must not be checked
+// twice at once). Two requests for one app that overlap share the run that is
+// already going and get its answer, a rejection included. The entry goes with
+// the run on both outcomes, so nothing is cached: the next call reads
+// `.relay.yml` and the disk again. Different apps never wait for each other,
+// and nothing bounds the number of apps running at once: each run is the
+// bounded checks themselves. They deploy nothing, but they are not free of
+// writes: in a containerized relay the mount probe writes a marker file into
+// APPS_DIR, starts a throwaway container to read it and removes the file.
+// The deploy and the rollback are not involved: `deploy/engine.ts` and
+// `rollbackApp` call `runPreflightChecks` directly, so they never join a run
+// here nor wait for one.
+const preflightRuns = new Map<string, Promise<PreflightReport>>();
+
+// One shared run: the config is read inside it, so every caller of a run sees
+// the same `.relay.yml`. The entry is removed on both outcomes from inside the
+// run, and one promise carries the answer (no `finally` chain, so a rejection
+// has no second promise nobody handles).
+async function sharedPreflightRun(dir: string): Promise<PreflightReport> {
+  try {
+    const config = await loadRelayConfig(dir);
+    const report = await runPreflightChecks({ appDir: dir, config });
+    preflightRuns.delete(dir);
+    return report;
+  } catch (err) {
+    preflightRuns.delete(dir);
+    throw err;
+  }
+}
+
+export async function runPreflight(name: string): Promise<PreflightReport> {
   const dir = await safeAppDir(name);
-  const config = await loadRelayConfig(dir);
-  return runPreflightChecks({ appDir: dir, config });
+  const shared = preflightRuns.get(dir);
+  if (shared !== undefined) return shared;
+  // The entry is registered before the run can settle: `sharedPreflightRun`'s
+  // first step awaits, so its removal always finds the entry here.
+  const run = sharedPreflightRun(dir);
+  preflightRuns.set(dir, run);
+  return run;
 }

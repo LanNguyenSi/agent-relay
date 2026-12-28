@@ -467,6 +467,38 @@ health_interval_seconds: .inf
     });
   });
 
+  // Same shape and message style as health_retries. The field names one
+  // container-internal TCP port, so the bounds are a TCP port's own (1-65535)
+  // and a fraction is not a port at all. An absent field stays undefined,
+  // which is what makes src/deploy/engine.ts try its default port list
+  // (3000, 3001, 4000, 5000, 8000, 8080) instead of a single port.
+  describe("health_port", () => {
+    // A string in `expected` is the issue text of a refused value. 0 used to
+    // parse and reach the health check as a falsy value, where
+    // src/deploy/engine.ts read it as "no port configured".
+    it.each([
+      { line: "", expected: undefined },
+      { line: "health_port: 1", expected: 1 },
+      { line: "health_port: 65535", expected: 65535 },
+      { line: "health_port: 0", expected: "health_port must be at least 1" },
+      { line: "health_port: -1", expected: "health_port must be at least 1" },
+      { line: "health_port: 65536", expected: "health_port must be at most 65535" },
+      { line: "health_port: 0.5", expected: "health_port must be an integer" },
+    ])("parses '$line' as $expected", ({ line, expected }) => {
+      const parse = () => parseRelayConfig(`
+name: app
+health: /health
+${line}
+`);
+      if (typeof expected === "string") expect(parse).toThrow(expected);
+      else expect(parse().health_port).toBe(expected);
+    });
+
+    // An infinite health_port stays pinned by "rejects an infinite health_port"
+    // below; a non-number is pinned by "health_port wrong type ..." in the
+    // issue-texts block.
+  });
+
   // Both fields together parse independently (each keeps its own value).
   it("parses health_retries and health_interval_seconds together", () => {
     const config = parseRelayConfig(`
@@ -532,14 +564,14 @@ health: /up
       expect(config.health).toBe("/up");
     });
 
-    it("health_port wrong type uses the default wrong-type text", () => {
+    it("health_port wrong type uses the custom wrong-type text", () => {
       expect(() =>
         parseRelayConfig(`
 name: app
 health: /health
 health_port: "x"
 `),
-      ).toThrow("health_port: Invalid input: expected number, received string");
+      ).toThrow("health_port: health_port must be a number");
     });
 
     it("compose_file charset violation keeps the identical custom message", () => {

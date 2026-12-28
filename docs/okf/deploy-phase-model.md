@@ -3,7 +3,7 @@ type: invariant
 title: Deploy preflight phase model — which checks run when, and rollback's config source
 description: runPreflightChecks splits its 9 checks across pre-pull/post-pull/all phases by when each check has signal; force bypasses only non-critical checks; only (PR #73) restricts the battery to named checks regardless of phase, skipping the excluded checks' runExec calls entirely rather than just discarding their results — both rollback gates use it to run only the three critical rollback checks; auto-rollback always reruns against prePullConfig/preCommandConfig, never the post-pull reloaded config, even when the new commit disabled rollback, while the standalone rollbackApp re-reads .relay.yml from the commit it resets to.
 tags: [deploy, preflight, phases, rollback, force, only]
-timestamp: 2026-12-27T12:31:34Z
+timestamp: 2026-12-28T06:27:27Z
 sources:
   - src/deploy/preflight.ts
   - src/deploy/engine.ts
@@ -89,7 +89,7 @@ report) and by the `only` assertions in both `apps.test.ts`'s and
 
 ## Command-mode deploys and the standalone/MCP preflight view
 
-Command-mode (`.relay.yml` with a `command:` field) has no natural pre/post-pull split — the command is opaque, so `customCommandDeploy` runs preflight once, pre-command, with no `phase` argument (`engine.ts:612#"const preflight = await runPreflightChecks({ appDir, config: preCommandConfig"`), which defaults to `"all"`. The same default applies to the two read-only entry points that inspect current disk state without deploying: `runPreflight` in `src/services/apps.ts:617-621` (backing both the standalone `GET /api/apps/:name/preflight` HTTP route and the MCP `relay_preflight` tool) calls `runPreflightChecks({ appDir, config })` with no `phase`, so it always runs the full 9-check battery against whatever is on disk right now.
+Command-mode (`.relay.yml` with a `command:` field) has no natural pre/post-pull split — the command is opaque, so `customCommandDeploy` runs preflight once, pre-command, with no `phase` argument (`engine.ts:612#"const preflight = await runPreflightChecks({ appDir, config: preCommandConfig"`), which defaults to `"all"`. The same default applies to the two entry points that inspect current disk state without deploying: `runPreflight` in `src/services/apps.ts` (backing both the standalone `GET /api/apps/:name/preflight` HTTP route and the MCP `relay_preflight` tool) starts its runs through `sharedPreflightRun`, which calls `runPreflightChecks` with no `phase` (`apps.ts:639-640#"const report = await runPreflightChecks({ appDir: dir, config });"`), so every run it starts is the full 9-check battery against whatever is on disk right now. It is also the only one of these call sites that shares a run: simultaneous calls for one resolved app directory join the run already in flight (`preflightRuns` keyed by that directory, `apps.ts:631#"const preflightRuns = new Map<string, Promise<PreflightReport>>();"`, entry removed when the run settles so nothing is cached), while the deploy and rollback preflights above call `runPreflightChecks` directly and never join or wait for a shared run.
 
 ## The in-flight marker starts where the deploy starts changing things
 

@@ -2,11 +2,18 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtemp, mkdir, symlink, rm, realpath, writeFile, readdir, readFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { safeAppDir, validateBranch, validateServiceName, fetchLogs, clampLogLines, rollbackApp, rollbackPhaseOf, deployApp, deployAppStreaming, getAppDetail, listApps, FETCH_LOGS_TIMEOUT_MS, acquireOperationLock } from "./apps.js";
+import { safeAppDir, validateBranch, validateServiceName, fetchLogs, clampLogLines, rollbackApp, rollbackPhaseOf, deployApp, deployAppStreaming, getAppDetail, listApps, runPreflight, FETCH_LOGS_TIMEOUT_MS, acquireOperationLock } from "./apps.js";
 import { env } from "../config/env.js";
 import { STEP_OUTPUT_MAX_CHARS } from "../deploy/engine.js";
 import type { RelayConfig } from "../config/relay.js";
+import type { PreflightReport } from "../deploy/preflight.js";
 
+// The real file system, with `realpath` observable: resolving the app directory
+// is all a call that joins a shared pre-flight run does.
+vi.mock("node:fs/promises", async () => {
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  return { ...actual, realpath: vi.fn(actual.realpath) };
+});
 // Mock exec and relay so fetchLogs tests don't require a real docker + compose file on disk.
 vi.mock("../deploy/exec.js", () => ({
   runExec: vi.fn(),
@@ -1454,4 +1461,233 @@ describe("rollbackApp: the reloaded config is the committed one", () => {
     expect(mockRunExec.mock.calls.find(([command]) => command === "docker")).toBeUndefined();
     expect(mockLoadRelayConfig).not.toHaveBeenCalled();
   });
+});
+
+// The standalone pre-flight (GET /api/apps/:name/preflight, MCP relay_preflight)
+// runs its battery once per app directory at a time: an ops dashboard that
+// reloads twice while the first battery is still going gets that same answer
+// instead of starting a second battery of docker and git calls. The entry goes
+// with the run, on a rejection as on an answer, so the next call reads the disk
+// again and nothing is cached. The deploy and the rollback pre-flight are not
+// part of that: they run their own battery and wait for no shared one.
+describe("runPreflight: one run per app at a time", () => {
+  let tmpRoot: string;
+  let appsDir: string;
+  let originalAppsDir: string;
+
+  const fakeConfig: RelayConfig = {
+    name: "myapp",
+    health: "/health",
+    compose_file: "docker-compose.yml",
+    pre_update: [],
+    post_update: [],
+    rollback: true,
+  };
+  const head = "b".repeat(40);
+
+  // Each call of the battery hands out a promise the test settles by hand, so
+  // a run can be held open while another call arrives.
+  type Run = { promise: Promise<PreflightReport>; resolve: (r: PreflightReport) => void; reject: (e: unknown) => void };
+  let runs: Run[];
+  const openRun = (): Run => {
+    let resolve!: (r: PreflightReport) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<PreflightReport>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const report = (message: string): PreflightReport => ({
+    passed: true,
+    checks: [{ name: "health_defined", passed: true, message, critical: true }],
+  });
+
+  // Starts a call that is expected to join a run in flight and returns once it
+  // has: both `realpath` calls of the directory resolution have returned, and
+  // one turn of the event loop has let the call act on the result. A call that
+  // does not join has started its own run by then. It counts the two
+  // `realpath` calls of `safeAppDir`; a change there needs a change here.
+  const startJoining = async (name: string) => {
+    const resolutions = vi.mocked(realpath).mock.results;
+    const before = resolutions.length;
+    const call = runPreflight(name);
+    // A rejection is asserted by the test itself, later.
+    call.catch(() => undefined);
+    await vi.waitFor(() => expect(resolutions.length).toBe(before + 2));
+    await Promise.allSettled(resolutions.slice(before).map((r) => r.value));
+    await new Promise((resolveTick) => setImmediate(resolveTick));
+    return { call };
+  };
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    runs = [];
+    mockRunPreflightChecks.mockImplementation(() => {
+      const run = openRun();
+      runs.push(run);
+      return run.promise;
+    });
+    tmpRoot = await mkdtemp(resolve(tmpdir(), "agent-relay-shared-preflight-"));
+    appsDir = resolve(tmpRoot, "apps");
+    await mkdir(resolve(appsDir, "myapp"), { recursive: true });
+    await mkdir(resolve(appsDir, "other"), { recursive: true });
+    // A second name for myapp: the shared run is keyed by the resolved
+    // directory, so this name must join the run of the directory it points at.
+    await symlink(resolve(appsDir, "myapp"), resolve(appsDir, "alias"));
+    originalAppsDir = env.APPS_DIR;
+    env.APPS_DIR = appsDir;
+    mockLoadRelayConfig.mockResolvedValue(fakeConfig);
+    mockLoadHeadRelayConfig.mockResolvedValue(fakeConfig);
+    // A checkout on main at the commit origin has; `cat-file` says the object a
+    // rollback target names is a commit. Covers both the deploy and the
+    // rollback below.
+    mockRunExec.mockImplementation(async (_command, args) => {
+      if (args[0] === "ls-remote") return { stdout: `${head}\t${args.at(-1)}\n`, stderr: "", exitCode: 0 };
+      if (args[0] === "cat-file") return { stdout: "commit\n", stderr: "", exitCode: 0 };
+      const stdout = args.includes("--symbolic-full-name") ? "refs/heads/main\n" : `${head}\n`;
+      return { stdout, stderr: "", exitCode: 0 };
+    });
+    mockRunShell.mockResolvedValue({ stdout: "ok", stderr: "", exitCode: 0 });
+  });
+
+  afterEach(async () => {
+    env.APPS_DIR = originalAppsDir;
+    await rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("gives two calls that overlap for one app the answer of the one run", async () => {
+    const first = runPreflight("myapp");
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+
+    const { call: second } = await startJoining("myapp");
+    expect(runs).toHaveLength(1);
+    // The .relay.yml is read inside the run, so joining reads nothing.
+    expect(mockLoadRelayConfig).toHaveBeenCalledTimes(1);
+
+    const answer = report("one run");
+    runs[0]!.resolve(answer);
+    await expect(first).resolves.toBe(answer);
+    await expect(second).resolves.toBe(answer);
+  });
+
+  it("gives two calls that overlap for one app the same rejection", async () => {
+    const first = runPreflight("myapp");
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    const { call: second } = await startJoining("myapp");
+
+    const failure = new Error("docker is not reachable");
+    runs[0]!.reject(failure);
+    await expect(first).rejects.toBe(failure);
+    await expect(second).rejects.toBe(failure);
+    expect(runs).toHaveLength(1);
+  });
+
+  // Each outcome of the shared run is its own row: the entry has to go with
+  // the run whatever the run answered, or the next call would get an answer
+  // that is not its own.
+  for (const settled of ["fulfilled", "rejected"] as const) {
+    it(`starts a new run for the next call once the shared run was ${settled}`, async () => {
+      const first = runPreflight("myapp");
+      await vi.waitFor(() => expect(runs).toHaveLength(1));
+
+      if (settled === "fulfilled") runs[0]!.resolve(report("first"));
+      else runs[0]!.reject(new Error("first run failed"));
+      await first.then(() => undefined, () => undefined);
+
+      const second = runPreflight("myapp");
+      await vi.waitFor(() => expect(runs).toHaveLength(2));
+      expect(mockLoadRelayConfig).toHaveBeenCalledTimes(2);
+      const answer = report("second run");
+      runs[1]!.resolve(answer);
+      await expect(second).resolves.toBe(answer);
+    });
+  }
+
+  // The config is read inside the shared run, so a failed read ends the run too.
+  it("starts a new run for the next call after the config could not be read", async () => {
+    const failure = new Error(".relay.yml is not readable");
+    mockLoadRelayConfig.mockRejectedValueOnce(failure);
+    await expect(runPreflight("myapp")).rejects.toBe(failure);
+
+    const next = runPreflight("myapp");
+    next.catch(() => undefined);
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    const answer = report("after the failed read");
+    runs[0]!.resolve(answer);
+    await expect(next).resolves.toBe(answer);
+  });
+
+  // The other app's run ends both ways: neither may remove myapp's entry.
+  for (const settled of ["fulfilled", "rejected"] as const) {
+    it(`runs one battery per app for two apps, and the other app's ${settled} run leaves the first shared`, async () => {
+      const mine = runPreflight("myapp");
+      await vi.waitFor(() => expect(runs).toHaveLength(1));
+
+      const other = runPreflight("other");
+      await vi.waitFor(() => expect(runs).toHaveLength(2));
+      // The second app answers while the first app's run is still open.
+      const otherOutcome = new Error("other failed");
+      if (settled === "fulfilled") {
+        const otherAnswer = report("other answered");
+        runs[1]!.resolve(otherAnswer);
+        await expect(other).resolves.toBe(otherAnswer);
+      } else {
+        runs[1]!.reject(otherOutcome);
+        await expect(other).rejects.toBe(otherOutcome);
+      }
+
+      const { call: mineAgain } = await startJoining("myapp");
+      expect(runs).toHaveLength(2);
+
+      const mineAnswer = report("myapp answered");
+      runs[0]!.resolve(mineAnswer);
+      await expect(mine).resolves.toBe(mineAnswer);
+      await expect(mineAgain).resolves.toBe(mineAnswer);
+    });
+  }
+
+  it("shares one run between two names that resolve to the same app directory", async () => {
+    const byDir = runPreflight("myapp");
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+
+    // A run of its own would read the working-tree .relay.yml first; a call
+    // that joins the run in flight reads nothing.
+    const { call: byLink } = await startJoining("alias");
+    expect(runs).toHaveLength(1);
+    expect(mockLoadRelayConfig).toHaveBeenCalledTimes(1);
+
+    const answer = report("shared by resolved dir");
+    runs[0]!.resolve(answer);
+    await expect(byDir).resolves.toBe(answer);
+    await expect(byLink).resolves.toBe(answer);
+  });
+
+  // The operation's own battery must neither join the run above nor wait for
+  // it: here the standalone run is open and never answers, so an operation that
+  // joined it could not finish, and one that shared it would run no battery of
+  // its own.
+  for (const operation of [
+    { label: "a deploy", run: () => deployApp("myapp") },
+    { label: "a rollback", run: () => rollbackApp("myapp") },
+  ]) {
+    it(`${operation.label}: its own pre-flight neither joins a shared standalone run nor waits for it`, async () => {
+      const standalone = runPreflight("myapp");
+      await vi.waitFor(() => expect(runs).toHaveLength(1));
+      // The operation's own calls answer at once; the standalone run stays open.
+      mockRunPreflightChecks.mockResolvedValue({ passed: true, checks: [] });
+
+      const result = await operation.run();
+
+      expect(result.success).toBe(true);
+      // Its own battery ran (more than the one call the standalone made), and
+      // it read no working-tree .relay.yml: that read belongs to the standalone.
+      expect(mockRunPreflightChecks.mock.calls.length).toBeGreaterThan(1);
+      expect(mockLoadRelayConfig).toHaveBeenCalledTimes(1);
+
+      const answer = report("standalone answered late");
+      runs[0]!.resolve(answer);
+      await expect(standalone).resolves.toBe(answer);
+    });
+  }
 });

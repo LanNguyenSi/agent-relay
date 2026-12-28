@@ -30,7 +30,7 @@ rollback: true                      # auto-rollback when the re-read .relay.yml 
 | `command` | `string` | No | -- | Custom deploy command (replaces default git+compose flow). **Arbitrary shell.** |
 | `pre_update` | `string[]` | No | `[]` | Commands to run before the deploy. **Arbitrary shell.** |
 | `post_update` | `string[]` | No | `[]` | Commands to run after compose up. **Arbitrary shell.** Auto-rollback does not run or reverse these, so a migration one applied stays applied; keep such commands backward compatible or rollback-safe |
-| `health_port` | `number` | No | `3000, 3001, 4000, 5000, 8000, 8080` (tried in turn) | Container-internal port the probe requests on `localhost` |
+| `health_port` | `integer` | No | `3000, 3001, 4000, 5000, 8000, 8080` (tried in turn) | Container-internal port the probe requests on `localhost` (1-65535). An absent field keeps that default port list |
 | `rollback` | `boolean` | No | `true` | Auto-rollback to previous commit on failure. It restores the code and rebuilds but runs no `pre_update`/`post_update` command and reverses nothing those did |
 | `step_timeout_seconds` | `integer` | No | `300` | Per-step exec timeout, in seconds (1-7200). Applies to `pre_update`, `git pull`, `compose build`/`up`, `post_update`, `command`, and rollback `compose build`/`up`. A step killed by this timeout, or by the fixed 16 MiB per-stream (stdout and stderr each) buffer cap, carries a `[relay] ...` reason line appended to its output. A command that reaches this timeout or the buffer cap is sent SIGTERM, and SIGKILL if it is still running 10 s later, so a step can end up to 10 s after the limit. Both signals go to the command the relay started (for `pre_update`, `post_update` and `command` that is the shell), not to processes that command started itself. The stored step output itself is separately capped at 200,000 characters; a step that exceeds it keeps only the last 200,000 characters, with a `[relay] output truncated: ...` notice line prepended. |
 | `health_retries` | `integer` | No | `5` | Health-check attempts per deploy (1-30). The auto-rollback's `rollback: health check` step uses the same count from the pre-deploy config |
@@ -201,7 +201,7 @@ The `docker compose logs` call is bounded by a fixed 30 s timeout (independent o
 
 ### `GET /api/apps/:name/preflight`
 
-Run pre-flight checks without deploying.
+Run pre-flight checks without deploying. Simultaneous requests for one app share one run of the checks and all get its answer, a failure included; a request that arrives after a run has ended starts a new one, and nothing is cached. Apps do not share with each other and do not wait for each other.
 
 ```json
 {
@@ -366,7 +366,7 @@ Recent Docker Compose logs.
 
 ### `relay_preflight`
 
-Run pre-flight checks without deploying. Returns the same 9 checks as `GET /api/apps/:name/preflight`.
+Run pre-flight checks without deploying. Returns the same 9 checks as `GET /api/apps/:name/preflight`, and shares its run the same way: simultaneous calls for one app get one run, later calls start a new one, apps stay independent.
 
 | Input | Type | Required | Description |
 |-------|------|----------|-------------|

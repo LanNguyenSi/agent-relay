@@ -1,6 +1,8 @@
 # Log
 
 <!-- Add new entries at the top, newest first. -->
+- 2026-12-28T06:27:27Z, `health_port` is an integer from 1 to 65535 and standalone pre-flight requests for one app that overlap share one run (`src/config/relay.ts`, `src/services/apps.ts`, `docs/integration.md`, `docs/security.md`, `CHANGELOG.md`): four docs read against the change. `deploy-phase-model.md` names the function that starts the shared run, `path-containment-idiom.md` follows the moved lines in `relay.ts`; the statements of the two others hold. Re-stamped: deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, path-containment-idiom.md.
+
 - 2026-12-27T15:00:02Z, deploy-failure-surfaces.md re-stamped after the 0.10.0 release cut moved the `[Unreleased]` section of `CHANGELOG.md` under `[0.10.0]`; no entry changed. The doc's claim that rests on the changelog (blocked deploy response under `result`, PR #45, `[0.4.0]` section) still resolves.
 
 - 2026-12-27T12:31:34Z, token length check, contained app listing and moved lines: the claims on safeAppDir, rollbackApp and the exec trust boundary were re-read against the code. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, health-check-reality.md, path-containment-idiom.md.
