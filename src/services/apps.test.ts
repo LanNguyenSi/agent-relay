@@ -8,13 +8,13 @@ import { STEP_OUTPUT_MAX_CHARS } from "../deploy/engine.js";
 import type { RelayConfig } from "../config/relay.js";
 import type { PreflightReport } from "../deploy/preflight.js";
 
-// Mock exec and relay so fetchLogs tests don't require a real docker + compose file on disk.
 // The real file system, with `realpath` observable: resolving the app directory
 // is all a call that joins a shared pre-flight run does.
 vi.mock("node:fs/promises", async () => {
   const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
   return { ...actual, realpath: vi.fn(actual.realpath) };
 });
+// Mock exec and relay so fetchLogs tests don't require a real docker + compose file on disk.
 vi.mock("../deploy/exec.js", () => ({
   runExec: vi.fn(),
   runShell: vi.fn(),
@@ -1506,7 +1506,8 @@ describe("runPreflight: one run per app at a time", () => {
   // Starts a call that is expected to join a run in flight and returns once it
   // has: both `realpath` calls of the directory resolution have returned, and
   // one turn of the event loop has let the call act on the result. A call that
-  // does not join has started its own run by then.
+  // does not join has started its own run by then. It counts the two
+  // `realpath` calls of `safeAppDir`; a change there needs a change here.
   const startJoining = async (name: string) => {
     const resolutions = vi.mocked(realpath).mock.results;
     const before = resolutions.length;
