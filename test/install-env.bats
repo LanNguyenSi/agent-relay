@@ -638,12 +638,13 @@ _check_len() {
 # ─── the whole installer: which token it uses ────────────────────────────────
 
 # Run install.sh itself, non-root and port-only, against $RELAY_DIR: <preset> is
-# the AUTH_TOKEN of the run, "-" leaves it unset. Every docker call is logged to
-# $WORK/docker-calls.
+# the AUTH_TOKEN of the run, "-" leaves it unset; [port] sets RELAY_PORT, which
+# is unset otherwise. Every docker call is logged to $WORK/docker-calls.
 _install() {
   local preset="$1" bin="${WORK}/bin"
   local -a preset_env=(-u AUTH_TOKEN)
   [ "$preset" = "-" ] || preset_env=("AUTH_TOKEN=${preset}")
+  [ "$#" -lt 2 ] || preset_env+=("RELAY_PORT=$2")
   mkdir -p "$bin" "${WORK}/home"
   printf '#!/bin/sh\n[ "$1" = "-u" ] && echo 1000 && exit 0\nexec /usr/bin/id "$@"\n' > "${bin}/id"
   printf '#!/bin/sh\necho "$*" >> "%s"\n[ "$1" = "--version" ] && echo "Docker version 24.0.0, build abc123"\nexit 0\n' \
@@ -701,6 +702,37 @@ BOM=$'\xef\xbb\xbf'
   _install "$PRESET"
   [ "$status" -eq 0 ]
   _compose_sees_token "$PRESET"
+}
+
+@test "installer: RELAY_PORT follows the relay's PORT rule; a refused value changes nothing" {
+  [ "$(/usr/bin/id -u)" != "0" ] || skip "runs the whole installer; not as root"
+  local old; old="$(printf 'AUTH_TOKEN=%s\nPORT=9000' "$PRESET")"
+  local port
+  # 18446744073709551617 is 2^64 + 1: shell arithmetic that wraps reads it as 1.
+  for port in 0 08222 65536 18446744073709551617 100000 abc +80 ' 80' '80 '; do
+    echo "row: refused '$port'"
+    printf '%s\n' "$old" > "$RELAY_DIR/.env"
+    _install - "$port"
+    [ "$status" -ne 0 ]
+    printf '%s\n' "$output" | grep -F "RELAY_PORT='$port' is not" \
+      | grep -qF 'plain decimal digits from 1 to 65535, with no sign, no leading zero'
+    # The refusal comes without a shell arithmetic error before it.
+    [ "$(printf '%s\n' "$output" | grep -c 'integer')" -eq 0 ]
+    [ "$(cat "$RELAY_DIR/.env")" = "$old" ]
+    [ "$(ls -A "$RELAY_DIR")" = ".env" ]
+    # Nothing past the non-root detection: no Docker or compose step ran.
+    [ -z "$(grep -vx 'info' "${WORK}/docker-calls")" ]
+  done
+  # <RELAY_PORT, "-" for unset> <PORT written>
+  local -a rows=(1 1  65535 65535  - 8222  "" 8222)
+  local i
+  for ((i = 0; i < ${#rows[@]}; i += 2)); do
+    port="${rows[i]}"
+    echo "row: accepted '$port'"
+    if [ "$port" = "-" ]; then _install -; else _install - "$port"; fi
+    [ "$status" -eq 0 ]
+    grep -Fqx "PORT=${rows[i + 1]}" "$RELAY_DIR/.env"
+  done
 }
 
 @test "installer: the value of a token in .env is kept byte for byte with no preset or an equal one" {

@@ -40,7 +40,9 @@
 #                          and hold no colon, no control character other than tab and DEL, no white
 #                          space before # and no $ before a letter, _, { or $.
 #   RELAY_DIR              Where install.sh writes compose + .env (default /opt/agent-relay as root, $HOME/.local/share/agent-relay non-root)
-#   RELAY_PORT             Container port (default 8222)
+#   RELAY_PORT             Container port (default 8222; empty counts as unset). Plain decimal digits from 1
+#                          to 65535, with no sign, no leading zero and no surrounding spaces, the form the relay
+#                          starts on. Any other value stops the run before anything is changed.
 #   RELAY_MODE             auto | greenfield | existing-traefik | port-only  (default auto)
 #   TRAEFIK_NETWORK        Docker network to attach to in existing-traefik mode (default traefik-public)
 #   TRAEFIK_CERTRESOLVER   ACME resolver name on the existing Traefik (default letsencrypt)
@@ -166,6 +168,17 @@ validate_value() {
   local name="$1" value="$2" pattern="$3"
   [ -z "$value" ] && return 0
   [[ "$value" =~ ^${pattern}$ ]] || err "${name}='${value}' has invalid characters (expected: ${pattern})."
+}
+
+# RELAY_PORT becomes PORT in .env, so it follows the relay's own rule for PORT
+# (src/config/env.ts): anything else would install a relay that does not start.
+# The pattern bounds the length before the numeric compare, which keeps a long
+# digit string out of shell arithmetic. LC_ALL=C makes [0-9] the ASCII digits.
+agent_relay_validate_relay_port() {
+  local LC_ALL=C
+  if ! [[ "$RELAY_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || ! [ "$RELAY_PORT" -le 65535 ]; then
+    err "RELAY_PORT='${RELAY_PORT}' is not a port the relay starts on (expected plain decimal digits from 1 to 65535, with no sign, no leading zero and no surrounding spaces)."
+  fi
 }
 
 # TRAEFIK_IMAGE is written verbatim as the generated compose image: line, so a
@@ -1089,7 +1102,7 @@ validate_value TRAEFIK_NETWORK     "$TRAEFIK_NETWORK"     '[A-Za-z0-9._-]+'
 validate_value TRAEFIK_CERTRESOLVER "$TRAEFIK_CERTRESOLVER" '[A-Za-z0-9_-]+'
 validate_value RELAY_BIND          "$RELAY_BIND"          '[0-9a-fA-F:.]+'
 validate_value TRAEFIK_EMAIL       "$TRAEFIK_EMAIL"       '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]+'
-validate_value RELAY_PORT          "$RELAY_PORT"          '[0-9]+'
+agent_relay_validate_relay_port
 validate_value PEBBLE_URL          "$PEBBLE_URL"          '[A-Za-z0-9._:/~?=&%-]+'
 agent_relay_validate_traefik_image
 agent_relay_validate_apps_dir

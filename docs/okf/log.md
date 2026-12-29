@@ -1,6 +1,8 @@
 # Log
 
 <!-- Add new entries at the top, newest first. -->
+- 2026-12-29T07:47:52Z, `install.sh` accepts `RELAY_PORT` only as plain digits from 1 to 65535, before it changes anything (`install.sh`, `docs/operations.md`, `CHANGELOG.md`): three docs read against the change. `apps-dir-contract.md` follows the moved range of the `/apps` check; the statements of the two others hold. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, health-check-reality.md.
+
 - 2026-12-28T12:23:00Z, the 0.11.0 release cut moved the `[Unreleased]` section of `CHANGELOG.md` under `[0.11.0]`; no entry changed. The claim that rests on the changelog (blocked deploy response under `result`, PR #45, `[0.4.0]` section) still resolves. Re-stamped: deploy-failure-surfaces.md.
 
 - 2026-12-28T07:34:47Z, `install.sh` keeps or refuses a preset `AUTH_TOKEN`, reads a token written with a colon or behind a byte order mark, and the shipped compose files mount no SSH directory (`install.sh`, `docs/operations.md`, `docs/security.md`, `CHANGELOG.md`): five docs read against the change. `apps-dir-contract.md` follows the moved range of the `/apps` check; none of the others states how the installer handles the token or the mount. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, health-check-reality.md.
