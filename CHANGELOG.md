@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **`install.sh` refuses a `RELAY_PORT` the relay would not start on.** The installer accepted any digit string, `0`, `08222` and `65536` included, although the relay stops over such a `PORT`. Only plain decimal digits from `1` to `65535` without a leading zero pass now, and the run stops before it installs Docker or changes a file.
 
+### Security
+
+- **A refused `PUT /api/apps/:name/env` no longer tells which sent values are the stored ones.** Whether a write was answered `400` for an assignment behind a closing quote, for a quote that never closes or for the 1 MiB limit depended on which sent values differed from the stored ones. It now follows from the file and the sent entries alone: every sent key counts as one that may be rewritten, and the size limit counts each sent key with the longer of its stored lines and its written line. A size refusal still depends on lengths (see [docs/integration.md](docs/integration.md)). Upgrade note: some writes that were accepted are refused now, a `GET` followed by an unchanged `PUT` included: (1) a sent key is set again behind a closing quote on a line below its own, (2) a sent key stands behind a quote that never closes (or is new) and its written form contains that quote, (3) in a file near 1 MiB the longer forms together pass the limit, although the file the write would leave may fit. Such a write fails, whatever else it changes, until the file is fixed on the host or the request leaves out a key concerned.
+
 ## [0.11.0] - 2026-12-28
 
 ### Changed
