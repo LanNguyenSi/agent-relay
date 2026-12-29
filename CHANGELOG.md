@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`install.sh` refuses a `RELAY_PORT` the relay would not start on.** The installer accepted any digit string, `0`, `08222` and `65536` included, although the relay stops over such a `PORT`. Only plain decimal digits from `1` to `65535` without a leading zero pass now, and the run stops before it installs Docker or changes a file.
+
 ## [0.11.0] - 2026-12-28
 
 ### Changed
