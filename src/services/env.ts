@@ -11,7 +11,9 @@
  * variable, only the units of changed and removed keys are replaced or
  * dropped, and new keys are appended. Comments, blank lines and the other lines
  * the API does not read keep their bytes; an unread line behind a changed key
- * that sets it again goes too. Documented in docs.
+ * that sets it again goes too. Whether a write is refused does not depend on
+ * which of the sent values are the stored ones (see `refuseWrite`). Documented
+ * in docs.
  */
 import { lstat, open, readdir, rename, rm, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -54,6 +56,8 @@ interface EnvUnit {
   key: string;
   /** The variables of further statements behind closing quotes. */
   later: string[];
+  /** The quote of a value of this unit that never closes, or "". */
+  open: string;
   /** What the API reads from the unit; null for a line it does not read. */
   entry: EnvEntry | null;
 }
@@ -131,10 +135,14 @@ function* envUnits(data: Buffer): Generator<EnvUnit> {
     const later: string[] = [];
     let last = at;
     let multiline = false;
+    let open = "";
     while (statement) {
       const quote = statement[2];
       const close = quote ? closingQuote(text, STATEMENT.lastIndex, quote) : -1;
-      if (close < 0) break;
+      if (close < 0) {
+        open = quote ?? "";
+        break;
+      }
       // Only the first statement starts at the line start.
       if (last === at) multiline = close > lineEnd(text, at).stop;
       last = close;
@@ -155,7 +163,7 @@ function* envUnits(data: Buffer): Generator<EnvUnit> {
     }
     if (key !== undefined) {
       const entry = readEntry(text.slice(from, multiline ? stop : lineEnd(text, from).stop));
-      yield { start, end, eol, key, later, entry };
+      yield { start, end, eol, key, later, open, entry };
     }
     start = end;
   }
@@ -313,6 +321,65 @@ async function sweepStaleEnvTmp(dir: string): Promise<void> {
   if (removed > 0) console.warn(`[env] removed ${removed} stale .env temp file(s) left by an interrupted write`);
 }
 
+// The refusals of a write. None of the texts holds a value.
+const setAgainRefusal = (key: string) =>
+  new Error(`Cannot write ${key}: an assignment behind a closing quote on a later line of the .env file sets it again`);
+const takenInRefusal = (key: string) =>
+  new Error(`Cannot write ${key}: a quote in the .env file that never closes would take the line in`);
+const tooLargeRefusal = () =>
+  new Error("The .env file would exceed 1 MiB; reduce the number or size of the values");
+
+// Refuses a write before the edit. Every sent key counts as one that may be
+// rewritten and every other key as removed; which sent values equal the stored
+// ones plays no part, so the answer says nothing about that. `lines` holds the
+// written line of each sent key, `lastOfKey` where the last entry of each key
+// of the file starts.
+function refuseWrite(current: Buffer, lines: Map<string, string>, lastOfKey: Map<string, number>): void {
+  // Where a key is written: at its last entry, a new one behind the file.
+  const writtenAt = (key: string) => lastOfKey.get(key) ?? Infinity;
+  // An upper bound of the size of the result, in bytes.
+  let size = current.length;
+  let unterminated = current.length > bomLength(current) && current.at(-1) !== 0x0a;
+  // Per sent key, the bytes of the lines a change of it replaces or drops, and
+  // the line end of its last entry.
+  const stored = new Map<string, number>();
+  const ends = new Map<string, string>();
+  // The units with a quote that never closes. Such a quote is the last of its
+  // kind in the file, so there are two at most.
+  const open: EnvUnit[] = [];
+  for (const unit of envUnits(current)) {
+    const { start, end, key, entry } = unit;
+    if (entry && !lines.has(key)) {
+      // The line of a removed key goes, whatever is sent.
+      size -= end - start;
+      if (end === current.length) unterminated = false;
+      continue;
+    }
+    if (unit.open) open.push(unit);
+    if (lines.has(key) && (entry || start > writtenAt(key))) stored.set(key, (stored.get(key) ?? 0) + end - start);
+    if (start === writtenAt(key)) ends.set(key, unit.eol);
+    // A change of the line's own key removes such a line, so that key is out.
+    const set = unit.later.find((later) => later !== key && lines.has(later) && start > writtenAt(later));
+    if (set !== undefined) throw setAgainRefusal(set);
+  }
+
+  const eol = dominantEol(current);
+  let appends = false;
+  for (const [key, line] of lines) {
+    // A line of the key itself with such a quote goes when the key is written.
+    const takenIn = open.some(
+      (unit) => unit.entry?.key !== key && writtenAt(key) > unit.start && closingQuote(line, 0, unit.open) >= 0,
+    );
+    if (takenIn) throw takenInRefusal(key);
+    // The larger of the two forms: the stored lines stay or the new one comes.
+    const written = Buffer.byteLength(line + (ends.get(key) ?? eol));
+    size += Math.max(0, written - (stored.get(key) ?? 0));
+    if (!lastOfKey.has(key)) appends = true;
+  }
+  if (appends && unterminated) size += eol.length;
+  if (size > ENV_MAX_BYTES) throw tooLargeRefusal();
+}
+
 // The file that holds `entries`, edited from `current`. A key with the value
 // the API reads keeps all its lines. A changed key is written where its last
 // unit stands; it loses the earlier ones and every line behind that sets it
@@ -329,6 +396,7 @@ function editEnv(current: Buffer, entries: EnvEntry[]): Buffer {
     values.set(entry.key, entry.value);
     lastOfKey.set(entry.key, start);
   }
+  refuseWrite(current, serialized, lastOfKey);
   // The keys whose value is new or different.
   const changed = new Map([...requested].filter(([key, value]) => values.get(key) !== value));
   // Whether a statement for `key` in the unit at `start` would override the new
@@ -352,11 +420,8 @@ function editEnv(current: Buffer, entries: EnvEntry[]): Buffer {
       replace(unit);
     } else {
       const set = unit.later.find((later) => overrides(later, unit.start));
-      if (set !== undefined) {
-        throw new Error(
-          `Cannot write ${set}: an assignment behind a closing quote on a later line of the .env file sets it again`,
-        );
-      }
+      // refuseWrite has refused this; a safety net, like the check below.
+      if (set !== undefined) throw setAgainRefusal(set);
     }
   }
   out.push(current.subarray(done));
@@ -375,7 +440,7 @@ function editEnv(current: Buffer, entries: EnvEntry[]): Buffer {
   const after = readValues(result);
   for (const [key, value] of changed) {
     if (after.get(key) !== value) {
-      throw new Error(`Cannot write ${key}: a quote in the .env file that never closes would take the line in`);
+      throw takenInRefusal(key);
     }
   }
   return result;
@@ -443,9 +508,7 @@ async function replaceEnvFile(name: string, dir: string, entries: EnvEntry[]): P
   await sweepStaleEnvTmp(dir);
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   const body = editEnv(await currentEnv(name, path), entries);
-  if (body.length > ENV_MAX_BYTES) {
-    throw new Error("The .env file would exceed 1 MiB; reduce the number or size of the values");
-  }
+  if (body.length > ENV_MAX_BYTES) throw tooLargeRefusal();
   const handle = await open(tmp, "wx", 0o600);
   try {
     await handle.chmod(0o600);
