@@ -538,6 +538,7 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
 
   // A file of exactly `size` bytes that ends in `tail`.
   const near = (size: number, tail: string) => "#".repeat(size - tail.length - 1) + "\n" + tail;
+  const nearCrlf = (size: number, tail: string) => "#".repeat(size - tail.length - 2) + "\r\n" + tail;
   const setAgain = (key: string) =>
     `Cannot write ${key}: an assignment behind a closing quote on a later line of the .env file sets it again`;
   const takenIn = (key: string) => `Cannot write ${key}: a quote in the .env file that never closes would take the line in`;
@@ -551,8 +552,23 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
     ["a quote that never closes behind a closing one", 'export Y="a" Z="open\nB=x y\n', (v) => [e("B", v)], ["x y", "x z"], takenIn("B")],
     ["a later assignment on an unread line", 'A=1\nexport B="x" A=2\n', (v) => [e("A", v)], ["1", "3"], setAgain("A")],
     ["a later assignment on a read line", 'A=1\nB="x" A=2\n', (v) => [e("A", v), e("B", '"x" A=2')], ["1", "3"], setAgain("A")],
+    ["a quote that never closes on an unread line of the same key", 'export B="open\nB=x y\n', (v) => [e("B", v)], ["x y", "x z"], takenIn("B")],
+    ["a single quote that never closes", "export Z='open\nB=a\\'b\n", (v) => [e("B", v)], ["a\\'b", "a\\'c"], takenIn("B")],
+    ["a single quote that never closes above a value without one", "export Z='open\nB=x y\n", (v) => [e("B", v)], ["x y", "x z"], null],
+    ["both quotes never closing", "export Y='o\nexport Z=\"p\nB=x y\n", (v) => [e("B", v)], ["x y", "x z"], takenIn("B")],
+    ["the second later assignment of a line", 'A=1\nexport J="a" K="b" A=2\n', (v) => [e("A", v)], ["1", "3"], setAgain("A")],
     ["a line in non-canonical form near 1 MiB", near(ONE_MIB - 1, "B=a b\n"), (v) => [e("B", v)], ["a b", "a c"], tooLarge],
     ["a line in non-canonical form that just fits", near(ONE_MIB - 2, "B=a b\n"), (v) => [e("B", v)], ["a b", "a c"], null],
+    ["an unread line above the entry near 1 MiB", near(ONE_MIB - 1, "export B=1\nB=a b\n"), (v) => [e("B", v)], ["a b", "a c"], tooLarge],
+    ["a value outside ASCII near 1 MiB", near(ONE_MIB - 2, "B=é b\n"), (v) => [e("B", v)], ["é b", "é c"], tooLarge],
+    ["a new key in a CRLF file near 1 MiB", nearCrlf(ONE_MIB - 6, "B=a b\r\n"), (v) => [e("B", v), e("N", "1")], ["a b", "a c"], tooLarge],
+    [
+      "a new key behind a last line without an end in a CRLF file near 1 MiB",
+      nearCrlf(ONE_MIB - 8, "B=a b"),
+      (v) => [e("B", v), e("N", "1")],
+      ["a b", "a c"],
+      tooLarge,
+    ],
     ["duplicate keys near 1 MiB", near(ONE_MIB - 1, "A=1\nA=1\n"), (v) => [e("A", v), e("N", "1")], ["1", "2"], tooLarge],
     [
       "a new key behind a last line without an end, which only a change removes",
@@ -574,11 +590,15 @@ describe("/api/apps/:name/env keeps the lines a PUT does not change", () => {
     expect(answers).toEqual([expected, expected]);
   });
 
+  // 32 lines of 32 KiB, the first one shorter by the byte order mark: 1 MiB in all.
+  const fullFile = Array.from({ length: 32 }, (_, i) => e(`K${i + 10}`, "x".repeat(32 * 1024 - 5 - (i === 0 ? 3 : 0))));
   it.each<[string, string, Entry[], number]>([
     ["unread lines that set a key again count as its stored form", near(ONE_MIB, "A=1\nexport A=2\n"), [e("A", "12345678")], 200],
     ["a removed line frees its bytes", near(ONE_MIB, "A=1\nB=2\n"), [e("B", "12345")], 200],
     ["a removed last line without an end leaves no end to add", near(ONE_MIB - 1, "A=1"), [e("N", "1")], 200],
     ["a last line without an end is written without one", near(ONE_MIB, "A=1"), [e("A", "2")], 200],
+    ["every copy of a repeated key counts as its stored form", near(ONE_MIB, "A=1\nA=1\n"), [e("A", "12345")], 200],
+    ["a file with only a byte order mark has no last line to end", "\uFEFF", fullFile, 200],
     ["a shorter value makes no room for a longer one", near(ONE_MIB, "A=123\nB=1\n"), [e("A", "1"), e("B", "123")], 400],
   ])("PUT near 1 MiB: %s", async (_label, contents, entries, status) => {
     await writeFile(file, contents, "utf8");
