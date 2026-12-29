@@ -1,6 +1,8 @@
 # Log
 
 <!-- Add new entries at the top, newest first. -->
+
+- 2026-12-29T08:48:06Z, whether an env write is refused is decided before the edit, from the file and the sent entries (`src/services/env.ts`, `docs/integration.md`, `CHANGELOG.md`): the doc rests on the changelog only for the blocked deploy response (PR #45, `[0.4.0]` section), which still stands there. Re-stamped: deploy-failure-surfaces.md.
 - 2026-12-29T07:47:52Z, `install.sh` accepts `RELAY_PORT` only as plain digits from 1 to 65535, before it changes anything (`install.sh`, `docs/operations.md`, `CHANGELOG.md`): three docs read against the change. `apps-dir-contract.md` follows the moved range of the `/apps` check; the statements of the two others hold. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, health-check-reality.md.
 
 - 2026-12-28T12:23:00Z, the 0.11.0 release cut moved the `[Unreleased]` section of `CHANGELOG.md` under `[0.11.0]`; no entry changed. The claim that rests on the changelog (blocked deploy response under `result`, PR #45, `[0.4.0]` section) still resolves. Re-stamped: deploy-failure-surfaces.md.
