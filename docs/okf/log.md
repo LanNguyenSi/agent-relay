@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2027-01-01T09:42:08Z, a metrics role with its own server and a listen address (`src/index.ts`, `src/metrics-server.ts`, `src/config/env.ts`, `src/api/routes.ts`, `docs/operations.md`, `docs/security.md`, `CHANGELOG.md`): five docs read against the change. Their statements are about the full relay, whose routes, apps directory and exec call sites are unchanged. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, health-check-reality.md.
+
 - 2027-01-01T09:10:16Z, `GET /api/system` reads host metrics per platform in `src/services/system.ts` and answers unreadable values as null (`src/api/routes.ts`, `docs/security.md`, `CHANGELOG.md`): three docs read against the change. `deploy-failure-surfaces.md` and `exec-trust-boundary.md` follow the moved ranges, the latter names the new module; `deploy-phase-model.md` rests on no changed statement. Re-stamped: deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md.
 
 - 2027-01-01T06:12:03Z, re-stamp of `deploy-failure-surfaces.md` after a `CHANGELOG.md` entry on lockfile updates (`minimatch`, `brace-expansion`); no claim rests on that entry and none changed.
