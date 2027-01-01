@@ -112,6 +112,15 @@ describe("collectSystemMetrics on Linux", () => {
     });
   });
 
+  // /proc/stat exists on Linux only, so the default interval of this reader is
+  // measured here, not through the route.
+  it("takes the two CPU samples 200 ms apart by default", async () => {
+    readFileMock.mockResolvedValue("cpu  100 0 100 700 100 0 0 0\n");
+    const startedAt = performance.now();
+    await collectSystemMetrics({ platform: "linux", run: runner({}) });
+    expect(performance.now() - startedAt).toBeGreaterThanOrEqual(190);
+  });
+
   it("starts free and df without waiting for each other", async () => {
     readFileMock.mockRejectedValue(new Error("ENOENT"));
     const pending: Array<() => void> = [];

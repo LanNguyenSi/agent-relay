@@ -1,7 +1,8 @@
 /**
  * HTTP-layer test of GET /system with the real child processes: it does not
  * block the event loop, the platform picks the reader, and the children get a
- * time limit and none of the relay's environment.
+ * time limit, the C locale and none of the relay's environment. Without
+ * injection, CPU, memory and disk come from the system itself.
  *
  * Nothing is mocked: stub `free`, `df` and `vm_stat` executables created under
  * `.ap-logs/` are prepended to PATH and `process.platform` is set per case.
@@ -13,6 +14,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { api } from "./routes.js";
 import { env } from "../config/env.js";
@@ -36,9 +38,9 @@ function writeStub(name: string, script: string) {
   chmodSync(path.join(stubDir, name), 0o755);
 }
 
-function freeStub(total: string) {
+function freeStub(total: string, used = "1024") {
   // "Mem: total used free shared buff/cache available"
-  writeStub("free", `sleep ${STUB_SLEEP_S}\necho "Mem:  ${total} 1024 2000 10 800 2900"`);
+  writeStub("free", `sleep ${STUB_SLEEP_S}\necho "Mem:  ${total} ${used} 2000 10 800 2900"`);
 }
 
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -46,7 +48,11 @@ function setPlatform(value: NodeJS.Platform) {
   Object.defineProperty(process, "platform", { ...platform, value });
 }
 
+const systemDrive = process.env.SystemDrive;
+
 afterEach(() => {
+  if (systemDrive === undefined) delete process.env.SystemDrive;
+  else process.env.SystemDrive = systemDrive;
   Object.defineProperty(process, "platform", platform);
   delete process.env.RELAY_STUB_SECRET;
 });
@@ -131,13 +137,41 @@ describe("GET /api/system with real child processes", () => {
     }
   });
 
-  it("gives the commands none of the relay's environment", async () => {
+  it("gives the commands the C locale and none of the relay's environment", async () => {
     setPlatform("linux");
     process.env.RELAY_STUB_SECRET = "7";
-    freeStub("${RELAY_STUB_SECRET:-4096}");
+    // The stub reports 1 MiB used unless it runs under LC_ALL=C.
+    freeStub("${RELAY_STUB_SECRET:-4096}", '$([ "$LC_ALL" = C ] && echo 1024 || echo 1)');
     const res = await request("/system");
-    expect(((await res.json()) as Body).memory.totalMb).toBe(4096);
+    expect(((await res.json()) as Body).memory).toEqual({ usedMb: 1024, totalMb: 4096 });
     freeStub("4096");
+  });
+
+  // The Windows reader starts no process, so every value here is Node's own.
+  it("reads core times, memory and the volume from the system itself", async () => {
+    setPlatform("win32");
+    // The reader asks for `<SystemDrive>\\`: off Windows a directory of that name.
+    process.env.SystemDrive = path.join(stubDir, "drive");
+    mkdirSync(`${process.env.SystemDrive}\\`, { recursive: true });
+
+    const startedAt = performance.now();
+    const res = await request("/system");
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Body;
+    const totalMb = Math.floor(os.totalmem() / (1024 * 1024));
+    expect(body.cpu.usage).toEqual(expect.any(Number));
+    expect(body.memory.totalMb).toBe(totalMb);
+    expect(body.memory.usedMb).toBeGreaterThan(0);
+    expect(body.memory.usedMb).toBeLessThan(totalMb);
+    expect(body.disk).toEqual({
+      used: expect.stringMatching(/^[\d.]+[KMGTP]?$/),
+      total: expect.stringMatching(/^[\d.]+[KMGTP]$/),
+      percent: expect.stringMatching(/^\d+%$/),
+    });
+    // The two CPU samples are the default 200 ms apart.
+    expect(elapsedMs).toBeGreaterThanOrEqual(190);
   });
 
   it("stops a command after 5 s and still answers with the other values", async () => {

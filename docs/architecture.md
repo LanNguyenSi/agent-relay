@@ -35,6 +35,7 @@ flowchart TD
         HISTM["history.ts"]
         ENVM["env.ts"]
         UPM["upstream.ts"]
+        SYS["system.ts<br/>host metrics"]
     end
 
     subgraph ENGINE["Deploy engine: src/deploy"]
@@ -48,6 +49,7 @@ flowchart TD
     subgraph OUTSIDE["Outside the process"]
         GIT["git CLI<br/>run on each app checkout"]
         DOCKER["Docker daemon<br/>via the mounted socket"]
+        HOSTCMD["free, df, vm_stat<br/>host metric commands"]
     end
 
     subgraph STATE["State on disk, under APPS_DIR"]
@@ -69,7 +71,8 @@ flowchart TD
     MCP --> HISTM
     API --> ENVM
     API --> SELF
-    API --> EXEC
+    API --> SYS
+    SYS --> HOSTCMD
     APPS --> ENG
     APPS --> EXEC
     APPS --> UPM
