@@ -128,7 +128,9 @@ function humanSize(bytes: number): string {
 
 /** The volume that holds `path`; used is the total minus what is available. */
 async function volumeUsage(deps: SystemDeps, path: string): Promise<DiskMetrics> {
-  const { bsize, blocks, bavail } = await deps.statfs(path);
+  const stats = await deps.statfs(path).catch(() => null);
+  if (stats === null) return NO_DISK;
+  const { bsize, blocks, bavail } = stats;
   const total = bsize * blocks;
   if (!(total > 0)) return NO_DISK;
   const used = total - bsize * bavail;
@@ -211,13 +213,15 @@ const windowsReader: Reader = {
 
 /** Read all host metrics with the reader of the platform. Never rejects. */
 export async function collectSystemMetrics(overrides: Partial<SystemDeps> = {}): Promise<SystemMetrics> {
-  const deps = { ...defaultDeps(), ...overrides };
+  const given = { ...defaultDeps(), ...overrides };
+  // A command that cannot even be started is one more unreadable value.
+  const deps: SystemDeps = { ...given, run: (command, args) => given.run(command, args).catch(() => null) };
   const reader =
     deps.platform === "darwin" ? macReader : deps.platform === "win32" ? windowsReader : linuxReader;
   const [usage, memory, disk] = await Promise.all([
     reader.cpu(deps),
-    reader.memory(deps).catch(() => NO_MEMORY),
-    reader.disk(deps).catch(() => NO_DISK),
+    reader.memory(deps),
+    reader.disk(deps),
   ]);
   return { cpu: { usage }, memory, disk };
 }

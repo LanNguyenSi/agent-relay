@@ -161,6 +161,7 @@ describe("collectSystemMetrics on macOS", () => {
   };
   it.each<[string, Partial<SystemDeps>, object]>([
     ["vm_stat", { run: runner({}) }, { memory: { usedMb: null, totalMb: 8192 } }],
+    ["vm_stat (cannot be started)", { run: async () => Promise.reject(new Error("EMFILE")) }, { memory: { usedMb: null, totalMb: 8192 } }],
     ["the total memory (throws)", { totalmem: throws }, { memory: { usedMb: 115, totalMb: null } }],
     ["the total memory (0)", { totalmem: () => 0 }, { memory: { usedMb: 115, totalMb: null } }],
     ["the volume (rejects)", { statfs: volumes({}) }, { disk: NO_DISK }],
