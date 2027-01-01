@@ -1,6 +1,6 @@
 # Security
 
-agent-relay runs as a long-lived daemon on a VPS, with access to the Docker socket and to every app under `APPS_DIR`. Two trust boundaries matter. A relay in the [metrics role](#the-metrics-role) has neither of the two accesses and serves host metrics only.
+agent-relay runs as a long-lived daemon on a VPS, with access to the Docker socket and to every app under `APPS_DIR`. Two trust boundaries matter. A relay in the [metrics role](#the-metrics-role) uses neither the Docker socket nor `APPS_DIR` and serves host metrics only.
 
 ## API authentication
 
