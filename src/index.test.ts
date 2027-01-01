@@ -195,11 +195,12 @@ describe("start file: full role", () => {
 describe("start file: a start that cannot work", () => {
   it.each<[Record<string, string>, string]>([
     [{ RELAY_ROLE: "metrics" }, "LISTEN_HOST is required"],
-    [{ RELAY_ROLE: "m3trics-typo" }, "RELAY_ROLE must be"],
+    [{ RELAY_ROLE: "m3trics-typo", LISTEN_HOST: "127.0.0.1" }, "RELAY_ROLE must be"],
   ])(
     "stops with %o",
     async (vars, message) => {
-      const relay = startRelay(vars);
+      // A free port and a scratch APPS_DIR: a relay that starts anyway stays off the real ones.
+      const relay = startRelay({ ...vars, PORT: String(await freePort()), APPS_DIR: join(dir, `apps-${runs}`) });
       expect(await relay.exited).toBe(1);
       expect(relay.stderr()).toContain(message);
       expect(relay.output()).not.toContain("m3trics-typo");
