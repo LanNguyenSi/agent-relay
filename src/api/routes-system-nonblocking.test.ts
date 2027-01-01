@@ -1,22 +1,17 @@
 /**
- * HTTP-layer test proving GET /system does not block the event loop while it
- * runs its `free`/`df` shell pipelines.
+ * HTTP-layer test of GET /system with the real child processes: it does not
+ * block the event loop, the platform picks the reader, and the children get a
+ * time limit and none of the relay's environment.
  *
- * This is a separate file from routes-extra.test.ts on purpose: that file's
- * `vi.mock("../deploy/exec.js")` is hoisted file-wide, so `runShell` cannot be
- * un-mocked for a single describe block there. Here nothing is mocked: the
- * real execFile-backed `runShell` runs stub `free` and `df` executables
- * created under `.ap-logs/` and prepended to PATH. Each stub sleeps 0.45 s
- * and prints real-format output. A setInterval heartbeat (every 5 ms) counts
- * event-loop turns while the request is pending, both in absolute terms and
- * relative to how long the request stayed pending: a synchronous execSync in
- * the handler blocks the thread, so the ticks that should have fired during
- * that window are missing and the ratio collapses (~0.5 when one of the two
- * calls blocks, ~0 when both do). The parsed JSON additionally proves the
- * stubs really ran (macOS has no `free`, and its real `df` output cannot
- * contain the stub values).
+ * Nothing is mocked: stub `free`, `df` and `vm_stat` executables created under
+ * `.ap-logs/` are prepended to PATH and `process.platform` is set per case.
+ * Each stub sleeps and prints real-format output. A setInterval heartbeat
+ * (every 5 ms) counts event-loop turns while the request is pending, both in
+ * absolute terms and relative to how long the request stayed pending: a
+ * synchronous child process blocks the thread, so the ticks that should have
+ * fired during that window are missing and the ratio collapses.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { api } from "./routes.js";
@@ -36,25 +31,49 @@ function request(pathname: string) {
   }));
 }
 
+function writeStub(name: string, script: string) {
+  writeFileSync(path.join(stubDir, name), `#!/bin/sh\n${script}\n`);
+  chmodSync(path.join(stubDir, name), 0o755);
+}
+
+function freeStub(total: string) {
+  // "Mem: total used free shared buff/cache available"
+  writeStub("free", `sleep ${STUB_SLEEP_S}\necho "Mem:  ${total} 1024 2000 10 800 2900"`);
+}
+
+const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+function setPlatform(value: NodeJS.Platform) {
+  Object.defineProperty(process, "platform", { ...platform, value });
+}
+
+afterEach(() => {
+  Object.defineProperty(process, "platform", platform);
+  delete process.env.RELAY_STUB_SECRET;
+});
+
 beforeAll(() => {
   const logsRoot = path.join(process.cwd(), ".ap-logs");
   mkdirSync(logsRoot, { recursive: true });
   stubDir = mkdtempSync(path.join(logsRoot, "system-stub-bin-"));
 
-  // `free -m` style: Mem row is "Mem: total used free shared buff/cache available",
-  // so the handler's `awk '/Mem:/{printf "%d %d", $3, $2}'` sees total 4096, used 1024.
-  writeFileSync(
-    path.join(stubDir, "free"),
-    `#!/bin/sh\nsleep ${STUB_SLEEP_S}\necho 'Mem:  4096 1024 2000 10 800 2900'\n`,
+  freeStub("4096");
+  // `df -h /`: header line, then "fs size used avail capacity mount".
+  writeStub(
+    "df",
+    `sleep ${STUB_SLEEP_S}\necho 'Filesystem Size Used Avail Capacity Mounted on'\necho '/dev/stub 228Gi 50Gi 150Gi 25% /'`,
   );
-  // `df -h /` style: header line, then the device line NR==2 with fields
-  // fs size used avail capacity mount, so `awk 'NR==2{...}'` sees used 50Gi, size 228Gi, capacity 25%.
-  writeFileSync(
-    path.join(stubDir, "df"),
-    `#!/bin/sh\nsleep ${STUB_SLEEP_S}\necho 'Filesystem Size Used Avail Capacity Mounted on'\necho '/dev/stub 228Gi 50Gi 150Gi 25% /'\n`,
+  // 64 pages of 16384 bytes are 1 MiB.
+  writeStub(
+    "vm_stat",
+    `sleep ${STUB_SLEEP_S}
+cat <<'OUT'
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages wired down: 640.
+Pages purgeable: 0.
+Anonymous pages: 0.
+Pages occupied by compressor: 0.
+OUT`,
   );
-  chmodSync(path.join(stubDir, "free"), 0o755);
-  chmodSync(path.join(stubDir, "df"), 0o755);
 
   previousPath = process.env.PATH;
   process.env.PATH = `${stubDir}:${previousPath ?? ""}`;
@@ -65,15 +84,28 @@ afterAll(() => {
   rmSync(stubDir, { recursive: true, force: true });
 });
 
-describe("GET /api/system event-loop non-blocking (real runShell, stub executables)", () => {
-  it("keeps the event loop turning while both shell measurements sleep", async () => {
+type Body = {
+  cpu: { usage: number | null };
+  memory: { usedMb: number | null; totalMb: number | null };
+  disk: { used: string | null; total: string | null; percent: string | null };
+};
+
+describe("GET /api/system with real child processes", () => {
+  it.each<[NodeJS.Platform, (body: Body) => void]>([
+    [
+      "linux",
+      (body) => {
+        expect(body.memory).toEqual({ usedMb: 1024, totalMb: 4096 });
+        expect(body.disk).toEqual({ used: "50Gi", total: "228Gi", percent: "25%" });
+      },
+    ],
+    ["darwin", (body) => expect(body.memory.usedMb).toBe(10)],
+  ])("keeps the event loop turning while the %s commands sleep", async (os, check) => {
+    setPlatform(os);
     // Calibrate the heartbeat's real period on this machine right before
     // measuring (short timers coalesce well above their nominal 5-10 ms),
     // then require that at least 70% of the ticks the calibration period
-    // predicts for the pending window actually fired. Both children sleep
-    // ~450 ms; with one measurement made synchronous (execSync) its sleep
-    // blocks the thread and its share of ticks is missing (~0.5 ratio); with
-    // both synchronous the ratio drops to ~0.
+    // predicts for the pending window actually fired.
     let ticks = 0;
     const heartbeat = setInterval(() => {
       ticks += 1;
@@ -89,16 +121,8 @@ describe("GET /api/system event-loop non-blocking (real runShell, stub executabl
       const elapsedMs = performance.now() - startedAt;
 
       expect(res.status).toBe(200);
-      const body = (await res.json()) as {
-        memory: { usedMb: number; totalMb: number };
-        disk: { used: string; total: string; percent: string };
-      };
-      // Values only exist if the PATH-stubbed free/df actually ran and were parsed.
-      expect(body.memory.usedMb).toBe(1024);
-      expect(body.memory.totalMb).toBe(4096);
-      expect(body.disk.used).toBe("50Gi");
-      expect(body.disk.total).toBe("228Gi");
-      expect(body.disk.percent).toBe("25%");
+      // Values only exist if the PATH stubs actually ran and were parsed.
+      check((await res.json()) as Body);
 
       expect(ticks).toBeGreaterThanOrEqual(20);
       expect(ticks).toBeGreaterThanOrEqual(Math.floor((elapsedMs / msPerTick) * 0.7));
@@ -106,4 +130,29 @@ describe("GET /api/system event-loop non-blocking (real runShell, stub executabl
       clearInterval(heartbeat);
     }
   });
+
+  it("gives the commands none of the relay's environment", async () => {
+    setPlatform("linux");
+    process.env.RELAY_STUB_SECRET = "7";
+    freeStub("${RELAY_STUB_SECRET:-4096}");
+    const res = await request("/system");
+    expect(((await res.json()) as Body).memory.totalMb).toBe(4096);
+    freeStub("4096");
+  });
+
+  it("stops a command after 5 s and still answers with the other values", async () => {
+    setPlatform("linux");
+    writeStub("free", "echo 'Mem: 4096 1024'\nexec sleep 30");
+    const startedAt = performance.now();
+    const res = await request("/system");
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Body;
+    expect(body.memory).toEqual({ usedMb: null, totalMb: null });
+    expect(body.disk.used).toBe("50Gi");
+    expect(elapsedMs).toBeGreaterThanOrEqual(4_500);
+    expect(elapsedMs).toBeLessThan(8_000);
+    freeStub("4096");
+  }, 15_000);
 });

@@ -51,27 +51,17 @@ vi.mock("../services/history.js", () => ({
   getHistory: vi.fn(),
 }));
 
-// The /system handler runs the free/df pipelines through runShell; only the
-// shell entry is stubbed, the rest of the exec module stays real so the
-// engine's runExec imports keep resolving.
-vi.mock("../deploy/exec.js", async () => {
-  const actual = await vi.importActual<typeof import("../deploy/exec.js")>("../deploy/exec.js");
-  return { ...actual, runShell: vi.fn() };
-});
-
-vi.mock("../services/cpu.js", () => ({
-  readCpuUsage: vi.fn(),
+vi.mock("../services/system.js", () => ({
+  collectSystemMetrics: vi.fn(),
 }));
 
-import { runShell } from "../deploy/exec.js";
-import { readCpuUsage } from "../services/cpu.js";
+import { collectSystemMetrics } from "../services/system.js";
 
 const mockDeployAppStreaming = vi.mocked(apps.deployAppStreaming);
 const mockRollbackApp = vi.mocked(apps.rollbackApp);
 const mockRecordDeploy = vi.mocked(historyMod.recordDeploy);
 const mockGetHistory = vi.mocked(historyMod.getHistory);
-const mockRunShell = vi.mocked(runShell);
-const mockReadCpuUsage = vi.mocked(readCpuUsage);
+const mockCollectSystemMetrics = vi.mocked(collectSystemMetrics);
 const mockLoadRelayConfig = vi.mocked(relayMod.loadHeadRelayConfig);
 
 const AUTH = `Bearer ${env.AUTH_TOKEN}`;
@@ -445,170 +435,33 @@ describe("POST /api/apps/:name/rollback — error mapping", () => {
   });
 });
 
-// ── GET /system — async metric collection ────────────────────────────────────
-
-type ExecStub = { stdout: string; stderr: string; exitCode: number; killReason?: "timeout" | "maxbuffer" };
-
-function execOk(stdout: string): ExecStub {
-  return { stdout, stderr: "", exitCode: 0 };
-}
-
-const MEM_OK = execOk("1024 4096");
-const DISK_OK = execOk("50G 200G 25%");
+// ── GET /system ──────────────────────────────────────────────────────────────
 
 describe("GET /api/system", () => {
-  it("returns 500 with error message when a command exits non-zero", async () => {
-    mockRunShell.mockResolvedValue({ stdout: "", stderr: "free: not found", exitCode: 127 });
-
-    const res = await request("/system");
-
-    expect(res.status).toBe(500);
-    const body = (await res.json()) as { error: string };
-    expect(body.error).toBe("Failed to collect system metrics");
-  });
-
-  it("returns 500 when only the disk command exits non-zero", async () => {
-    mockRunShell
-      .mockResolvedValueOnce(MEM_OK)
-      .mockResolvedValueOnce({ stdout: "", stderr: "df: /: cannot read", exitCode: 1 });
-
-    const res = await request("/system");
-
-    expect(res.status).toBe(500);
-    const body = (await res.json()) as { error: string };
-    expect(body.error).toBe("Failed to collect system metrics");
-  });
-
-  it("returns 500 when the memory command times out and passes the 5 s timeout to both commands", async () => {
-    mockRunShell
-      .mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 1, killReason: "timeout" })
-      .mockResolvedValueOnce(DISK_OK);
-
-    const res = await request("/system");
-
-    expect(res.status).toBe(500);
-    const body = (await res.json()) as { error: string };
-    expect(body.error).toBe("Failed to collect system metrics");
-    expect(mockRunShell).toHaveBeenCalledWith(
-      expect.stringContaining("free"), process.cwd(), { timeoutMs: 5_000 },
-    );
-    expect(mockRunShell).toHaveBeenCalledWith(
-      expect.stringContaining("df"), process.cwd(), { timeoutMs: 5_000 },
-    );
-  });
-
-  it("returns 500 when a measurement rejects unexpectedly", async () => {
-    mockRunShell.mockRejectedValue(new Error("spawn /bin/sh ENOENT"));
-
-    const res = await request("/system");
-
-    expect(res.status).toBe(500);
-    const body = (await res.json()) as { error: string };
-    expect(body.error).toBe("Failed to collect system metrics");
-  });
-
-  it("returns 200 with system metrics on success", async () => {
-    mockReadCpuUsage.mockResolvedValueOnce(37.5);
-    mockRunShell
-      .mockResolvedValueOnce(MEM_OK)  // mem used total
-      .mockResolvedValueOnce(DISK_OK); // disk used total percent
+  it.each([
+    [
+      "values",
+      {
+        cpu: { usage: 37.5 },
+        memory: { usedMb: 1024, totalMb: 4096 },
+        disk: { used: "50G", total: "200G", percent: "25%" },
+      },
+    ],
+    [
+      "nulls",
+      {
+        cpu: { usage: null },
+        memory: { usedMb: null, totalMb: null },
+        disk: { used: null, total: null, percent: null },
+      },
+    ],
+  ])("answers 200 with the collected %s and the uptime", async (_name, metrics) => {
+    mockCollectSystemMetrics.mockResolvedValueOnce(metrics);
 
     const res = await request("/system");
 
     expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      cpu: { usage: number };
-      memory: { usedMb: number; totalMb: number };
-      disk: { used: string; total: string; percent: string };
-    };
-    expect(body.cpu.usage).toBe(37.5);
-    expect(body.memory.usedMb).toBe(1024);
-    expect(body.memory.totalMb).toBe(4096);
-    expect(body.disk.used).toBe("50G");
-    expect(body.disk.percent).toBe("25%");
-  });
-
-  it("falls back to 0 and \"?\" when both commands print nothing", async () => {
-    mockReadCpuUsage.mockResolvedValueOnce(0);
-    mockRunShell.mockResolvedValue(execOk(""));
-
-    const res = await request("/system");
-
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      memory: { usedMb: number; totalMb: number };
-      disk: { used: string; total: string; percent: string };
-    };
-    expect(body.memory.usedMb).toBe(0);
-    expect(body.memory.totalMb).toBe(0);
-    expect(body.disk.used).toBe("?");
-    expect(body.disk.total).toBe("?");
-    expect(body.disk.percent).toBe("?");
-  });
-
-  it("falls back per field when a command prints only part of its output", async () => {
-    mockReadCpuUsage.mockResolvedValueOnce(0);
-    mockRunShell
-      .mockResolvedValueOnce(execOk("1024"))
-      .mockResolvedValueOnce(execOk("50G 200G"));
-
-    const res = await request("/system");
-
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      memory: { usedMb: number; totalMb: number };
-      disk: { used: string; total: string; percent: string };
-    };
-    expect(body.memory.usedMb).toBe(1024);
-    expect(body.memory.totalMb).toBe(0);
-    expect(body.disk.used).toBe("50G");
-    expect(body.disk.total).toBe("200G");
-    expect(body.disk.percent).toBe("?");
-  });
-
-  it("runs both shell measurements in parallel", async () => {
-    const pending: Array<(r: ExecStub) => void> = [];
-    mockRunShell.mockImplementation(() => new Promise<ExecStub>((resolve) => pending.push(resolve)));
-    mockReadCpuUsage.mockResolvedValue(0);
-
-    const systemPromise = request("/system");
-    // Both measurements are in flight at the same time; neither can start
-    // before the other returns when the handler awaits them sequentially.
-    await vi.waitFor(() => expect(pending).toHaveLength(2));
-    pending[0](MEM_OK);
-    pending[1](DISK_OK);
-
-    const res = await systemPromise;
-    expect(res.status).toBe(200);
-  });
-
-  it("does not block the event loop: /health is served while /system waits on a measurement", async () => {
-    const settled: string[] = [];
-    let releaseMem: (r: ExecStub) => void = () => {};
-    mockRunShell.mockImplementation((cmd) =>
-      cmd.includes("free")
-        ? new Promise<ExecStub>((resolve) => { releaseMem = resolve; })
-        : Promise.resolve(DISK_OK));
-    mockReadCpuUsage.mockResolvedValue(0);
-
-    const systemPromise = Promise.resolve(request("/system")).then((res) => {
-      settled.push("system");
-      return res;
-    });
-    const healthRes = await Promise.resolve(request("/health")).then((res) => {
-      settled.push("health");
-      return res;
-    });
-
-    expect(healthRes.status).toBe(200);
-    // A synchronous measurement would have run to completion (or failed)
-    // before the event loop could serve /health.
-    expect(settled).toEqual(["health"]);
-
-    releaseMem(MEM_OK);
-    const systemRes = await systemPromise;
-    expect(systemRes.status).toBe(200);
-    expect(settled).toEqual(["health", "system"]);
+    expect(await res.json()).toEqual({ ...metrics, uptime: expect.any(Number) });
   });
 });
 
