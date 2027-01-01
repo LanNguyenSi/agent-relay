@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { z } from "zod";
 
 // Exported for tests: pins PORT handling. An absent, empty or ASCII-blank-only
@@ -49,7 +50,19 @@ function isPlainPort(value: unknown): boolean {
 const AUTH_TOKEN_ERROR =
   "AUTH_TOKEN must be at least 32 characters (generate one with: openssl rand -hex 32)";
 
-export const envSchema = z.object({
+// RELAY_ROLE picks the server the start file builds (src/index.ts): the full
+// relay, or one that only reports host metrics (src/metrics-server.ts). Unset
+// and empty mean the full relay. Any other value stops the start, so a typo in
+// "metrics" cannot bring up the full relay. LISTEN_HOST is the IP address to
+// listen on; the metrics role requires it, the full role listens on all
+// interfaces without it. None of the messages repeats the value.
+const RELAY_ROLE_ERROR = 'RELAY_ROLE must be "full" or "metrics" (unset or empty is "full")';
+const LISTEN_HOST_ERROR = "LISTEN_HOST must be an IPv4 or IPv6 address";
+const LISTEN_HOST_REQUIRED_ERROR = "LISTEN_HOST is required with RELAY_ROLE=metrics (the IP address to listen on)";
+
+const emptyAsUnset = (value: unknown) => (value === "" ? undefined : value);
+
+const envObject = z.object({
   PORT: z.preprocess(
     (value) => (typeof value === "string" && /^[ \t\n\r]*$/.test(value) ? undefined : value),
     z
@@ -59,6 +72,20 @@ export const envSchema = z.object({
   ),
   AUTH_TOKEN: z.string().min(32, AUTH_TOKEN_ERROR),
   APPS_DIR: z.string().default("/apps"),
+  RELAY_ROLE: z.preprocess(
+    emptyAsUnset,
+    z.enum(["full", "metrics"], { error: RELAY_ROLE_ERROR }).default("full"),
+  ),
+  LISTEN_HOST: z.preprocess(
+    emptyAsUnset,
+    z.string().refine((value) => isIP(value) !== 0, LISTEN_HOST_ERROR).optional(),
+  ),
+});
+
+export const envSchema = envObject.superRefine((value, ctx) => {
+  if (value.RELAY_ROLE === "metrics" && value.LISTEN_HOST === undefined) {
+    ctx.addIssue({ code: "custom", path: ["LISTEN_HOST"], message: LISTEN_HOST_REQUIRED_ERROR });
+  }
 });
 
 function loadEnv() {

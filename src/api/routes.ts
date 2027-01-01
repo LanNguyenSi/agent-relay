@@ -9,13 +9,13 @@ import {
   ENV_PUT_MAX_BODY_BYTES,
   bodyLimitFor,
 } from "./body-limit.js";
-import { getRelayRevision, RELAY_VERSION } from "../config/version.js";
+import { getRelayRevision } from "../config/version.js";
 import { loadHeadRelayConfig, RelayConfigError } from "../config/relay.js";
 import * as apps from "../services/apps.js";
 import * as appEnv from "../services/env.js";
 import { recordDeploy, getHistory } from "../services/history.js";
 import { isValidDeployId } from "../services/deploy-id.js";
-import { collectSystemMetrics } from "../services/system.js";
+import { healthBody, systemBody } from "./host-info.js";
 
 export const api = new Hono();
 
@@ -141,14 +141,14 @@ api.use("*", (c, next) =>
 
 // ── GET /api/health ─────────────────────────────────────────────────────────
 api.get("/health", (c) => {
-  return c.json({ status: "ok", version: RELAY_VERSION, revision: getRelayRevision(), uptime: process.uptime() });
+  return c.json(healthBody("full"));
 });
 
 // ── GET /api/system — host CPU/RAM/Disk metrics ────────────────────────────
 
 // The values come from src/services/system.ts; one that cannot be read is null.
 api.get("/system", async (c) => {
-  return c.json({ ...(await collectSystemMetrics()), uptime: process.uptime() });
+  return c.json(await systemBody());
 });
 
 // ── GET /api/apps ───────────────────────────────────────────────────────────

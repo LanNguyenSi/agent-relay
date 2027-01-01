@@ -52,6 +52,10 @@ sudo RELAY_MODE=port-only bash "$d/install.sh"
 
 The installer prints a generated `AUTH_TOKEN` on success. It also supports a non-root install for users in the `docker` group; see [docs/operations.md](docs/operations.md#non-root-install) for the requirements, and [docs/operations.md](docs/operations.md#apps_dir-hostcontainer-contract) for the `APPS_DIR` host/container contract the installer enforces (the relay runs `docker compose` from inside its container, and the docker daemon resolves bind mounts against the host's `/apps`, so it must be the same directory as `APPS_DIR`).
 
+## Metrics only
+
+To watch a machine without deploying to it, start the relay with `RELAY_ROLE=metrics` and `LISTEN_HOST=<private address>`: it then serves its health and host metrics and nothing else, without Docker or git. See [docs/metrics-role.md](docs/metrics-role.md) for macOS and Windows setup.
+
 ## Usage
 
 Every write goes through the same bearer token, over HTTP or MCP:
@@ -69,6 +73,7 @@ That call runs, in order: pre-flight checks (pre-pull), `pre_update` commands, `
 - [docs/operations.md](docs/operations.md): installing on a VPS, install modes, running locally, the deploy lifecycle, runtime env vars.
 - [docs/integration.md](docs/integration.md): `.relay.yml` config reference, the HTTP API, the 5 MCP tools.
 - [docs/security.md](docs/security.md): the auth model, the shell-exec trust boundary, public vs authenticated endpoints.
+- [docs/metrics-role.md](docs/metrics-role.md): the metrics-only role, its setup on macOS and Windows.
 - [CONTRIBUTING.md](CONTRIBUTING.md): issue and PR process, dev setup, style.
 - [deploy-panel](https://github.com/LanNguyenSi/deploy-panel): web UI for managing servers and deployments.
 

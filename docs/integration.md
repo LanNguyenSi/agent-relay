@@ -44,6 +44,8 @@ The shell-exec fields (`command`, `pre_update`, `post_update`) and `health`, whi
 
 All `/api` endpoints require `Authorization: Bearer <AUTH_TOKEN>` unless noted otherwise. Base path: `/api`.
 
+A relay started with `RELAY_ROLE=metrics` serves only `GET /health`, `GET /api/health` and `GET /api/system` of this reference and has no MCP endpoint; every other request is answered `401` without the token under `/api` and `/mcp`, `404` otherwise (see [metrics-role.md](metrics-role.md)).
+
 ### `GET /health`
 
 Public liveness probe. **No authentication required.** Returns `status` and nothing else, so an external uptime monitor or load balancer can ask "is the relay answering" without learning anything about the deployment.
@@ -54,10 +56,10 @@ Public liveness probe. **No authentication required.** Returns `status` and noth
 
 ### `GET /api/health`
 
-Authenticated relay health check: `status`, `version`, `revision` and server `uptime`. `version` is the running relay's `package.json` version, read dynamically at startup; `revision` is the build commit SHA from `RELAY_REVISION` (set by `.github/workflows/publish.yml` via `Dockerfile` build arg) or `"unknown"` on local/development runs where `RELAY_REVISION` is unset or empty. Clients that compare the running build against the newest published image (`deploy-panel`) read `revision` here with the bearer token; the unauthenticated probe above answers `status` alone and never names the build.
+Authenticated relay health check: `status`, `version`, `revision`, server `uptime`, `role` (`full` or `metrics`) and `platform` (Node's `process.platform` of the relay process, for example `linux`, `darwin` or `win32`). `version` is the running relay's `package.json` version, read dynamically at startup; `revision` is the build commit SHA from `RELAY_REVISION` (set by `.github/workflows/publish.yml` via `Dockerfile` build arg) or `"unknown"` on local/development runs where `RELAY_REVISION` is unset or empty. Clients that compare the running build against the newest published image (`deploy-panel`) read `revision` here with the bearer token; the unauthenticated probe above answers `status` alone and never names the build.
 
 ```json
-{ "status": "ok", "version": "<version>", "revision": "<commit sha | unknown>", "uptime": 12345.67 }
+{ "status": "ok", "version": "<version>", "revision": "<commit sha | unknown>", "uptime": 12345.67, "role": "full", "platform": "linux" }
 ```
 
 ### `GET /api/system`

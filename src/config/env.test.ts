@@ -326,3 +326,47 @@ describe("envSchema PORT numeric input", () => {
     },
   );
 });
+
+// RELAY_ROLE picks the server the start file builds, LISTEN_HOST the address it
+// binds. Empty counts as unset for both. The refusals carry a fixed message and
+// so cannot repeat the value.
+const RELAY_ROLE_ERROR = 'RELAY_ROLE must be "full" or "metrics" (unset or empty is "full")';
+const LISTEN_HOST_ERROR = "LISTEN_HOST must be an IPv4 or IPv6 address";
+const LISTEN_HOST_REQUIRED_ERROR = "LISTEN_HOST is required with RELAY_ROLE=metrics (the IP address to listen on)";
+
+describe("envSchema RELAY_ROLE and LISTEN_HOST", () => {
+  it.each<[string | undefined, string | undefined, "full" | "metrics", string | undefined]>([
+    [undefined, undefined, "full", undefined],
+    ["", "", "full", undefined],
+    ["full", undefined, "full", undefined],
+    [undefined, "127.0.0.1", "full", "127.0.0.1"],
+    ["full", "::1", "full", "::1"],
+    ["metrics", "100.64.0.10", "metrics", "100.64.0.10"],
+    ["metrics", "0.0.0.0", "metrics", "0.0.0.0"],
+    ["metrics", "fd7a:115c:a1e0::1", "metrics", "fd7a:115c:a1e0::1"],
+  ])("RELAY_ROLE %j with LISTEN_HOST %j gives role %s on %j", (role, host, wantRole, wantHost) => {
+    const result = envSchema.safeParse({ AUTH_TOKEN: TEST_TOKEN, RELAY_ROLE: role, LISTEN_HOST: host });
+    expect(result.success).toBe(true);
+    expect(result.data?.RELAY_ROLE).toBe(wantRole);
+    expect(result.data?.LISTEN_HOST).toBe(wantHost);
+  });
+
+  it.each<[string | undefined, string | undefined, string, string]>([
+    ["Metrics", "127.0.0.1", "RELAY_ROLE", RELAY_ROLE_ERROR],
+    ["FULL", undefined, "RELAY_ROLE", RELAY_ROLE_ERROR],
+    ["metrics ", "127.0.0.1", "RELAY_ROLE", RELAY_ROLE_ERROR],
+    [" ", undefined, "RELAY_ROLE", RELAY_ROLE_ERROR],
+    ["off", undefined, "RELAY_ROLE", RELAY_ROLE_ERROR],
+    [undefined, "localhost", "LISTEN_HOST", LISTEN_HOST_ERROR],
+    [undefined, " ", "LISTEN_HOST", LISTEN_HOST_ERROR],
+    ["full", "127.0.0.1:8222", "LISTEN_HOST", LISTEN_HOST_ERROR],
+    ["full", "[::1]", "LISTEN_HOST", LISTEN_HOST_ERROR],
+    ["metrics", "mini.local", "LISTEN_HOST", LISTEN_HOST_ERROR],
+    ["metrics", undefined, "LISTEN_HOST", LISTEN_HOST_REQUIRED_ERROR],
+    ["metrics", "", "LISTEN_HOST", LISTEN_HOST_REQUIRED_ERROR],
+  ])("refuses RELAY_ROLE %j with LISTEN_HOST %j", (role, host, path, message) => {
+    const result = envSchema.safeParse({ AUTH_TOKEN: TEST_TOKEN, RELAY_ROLE: role, LISTEN_HOST: host });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((issue) => [issue.path.join("."), issue.message])).toEqual([[path, message]]);
+  });
+});

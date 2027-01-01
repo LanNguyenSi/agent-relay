@@ -10,7 +10,7 @@ import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import type { Server } from "node:http";
+import { request, type Server } from "node:http";
 
 vi.mock("./config/relay.js", async () => {
   const actual = await vi.importActual<typeof import("./config/relay.js")>("./config/relay.js");
@@ -36,6 +36,7 @@ import { deployAppStreaming } from "./services/apps.js";
 import { env } from "./config/env.js";
 import { RELAY_VERSION } from "./config/version.js";
 import { createApp, createRelayServer } from "./server.js";
+import { createMetricsServer } from "./metrics-server.js";
 import { getHistory } from "./services/history.js";
 
 const AUTH = `Bearer ${env.AUTH_TOKEN}`;
@@ -43,8 +44,8 @@ const AUTH = `Bearer ${env.AUTH_TOKEN}`;
 let server: Server | undefined;
 const cleanups: Array<() => void> = [];
 
-async function listen(): Promise<string> {
-  server = createRelayServer();
+async function listen(create: () => Server = createRelayServer): Promise<string> {
+  server = create();
   const s = server;
   await new Promise<void>((resolve, reject) => {
     s.once("error", reject);
@@ -166,7 +167,9 @@ describe("relay server over a real socket: routing", () => {
       const res = await fetch(`${url}/api/health`, { headers: { Authorization: AUTH } });
       expect(res.status).toBe(200);
       const body = (await res.json()) as Record<string, unknown>;
-      expect(Object.keys(body).sort()).toEqual(["revision", "status", "uptime", "version"]);
+      expect(Object.keys(body).sort()).toEqual(["platform", "revision", "role", "status", "uptime", "version"]);
+      expect(body.role).toBe("full");
+      expect(body.platform).toBe(process.platform);
       expect(body.status).toBe("ok");
       expect(body.version).toBe(RELAY_VERSION);
       expect(body.revision).toBe("89b3f8b920be3ae58617395fddb4d73fe5138f72");
@@ -185,7 +188,7 @@ describe("relay server over a real socket: routing", () => {
       const res = await fetch(`${url}/api/health`, { headers: { Authorization: AUTH } });
       expect(res.status).toBe(200);
       const body = (await res.json()) as Record<string, unknown>;
-      expect(Object.keys(body).sort()).toEqual(["revision", "status", "uptime", "version"]);
+      expect(Object.keys(body).sort()).toEqual(["platform", "revision", "role", "status", "uptime", "version"]);
       expect(body.revision).toBe("unknown");
     } finally {
       if (prev === undefined) delete process.env.RELAY_REVISION;
@@ -309,6 +312,104 @@ describe("relay server over a real socket: SSE streaming", () => {
     expect(deployEnded).toBe(true);
     const end = await withDeadline(readFrame(reader, state), "stream end");
     expect(end).toBeNull();
+  });
+});
+
+/** One request with the target sent as written: fetch() would resolve dot segments and re-encode. */
+function send(url: string, method: string, path: string, authorization?: string) {
+  const headers = authorization ? { Authorization: authorization } : {};
+  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const req = request(url, { method, path, headers }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => (body += chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+describe("metrics role over a real socket", () => {
+  it("answers /health without a token, and /api/health and /api/system with it", async () => {
+    const url = await listen(createMetricsServer);
+    expect(await send(url, "GET", "/health?probe=1")).toEqual({ status: 200, body: '{"status":"ok"}' });
+
+    const health = await send(url, "GET", "/api/health", AUTH);
+    expect(health.status).toBe(200);
+    expect(JSON.parse(health.body)).toEqual({
+      status: "ok",
+      version: RELAY_VERSION,
+      revision: expect.any(String),
+      uptime: expect.any(Number),
+      role: "metrics",
+      platform: process.platform,
+    });
+
+    const system = await send(url, "GET", "/api/system?x=1", AUTH);
+    expect(system.status).toBe(200);
+    expect(Object.keys(JSON.parse(system.body)).sort()).toEqual(["cpu", "disk", "memory", "uptime"]);
+  });
+
+  // Method, target and the status without the token: 401 under /api and /mcp.
+  // With the token each of these is 404.
+  it.each<[string, string, 401 | 404]>([
+    ["GET", "/api", 401],
+    ["GET", "/api/", 401],
+    ["GET", "/api/apps", 401],
+    ["GET", "/api/apps/demo", 401],
+    ["POST", "/api/apps/demo/deploy", 401],
+    ["POST", "/api/apps/demo/deploy?stream=true", 401],
+    ["POST", "/api/apps/demo/rollback", 401],
+    ["GET", "/api/apps/demo/env", 401],
+    ["PUT", "/api/apps/demo/env", 401],
+    ["GET", "/api/apps/demo/logs", 401],
+    ["GET", "/api/apps/demo/preflight", 401],
+    ["GET", "/api/deploys", 401],
+    ["GET", "/api/self-update", 401],
+    ["POST", "/api/self-update", 401],
+    ["POST", "/api/health", 401],
+    ["POST", "/api/system", 401],
+    ["PUT", "/api/system", 401],
+    ["PATCH", "/api/system", 401],
+    ["DELETE", "/api/system", 401],
+    ["OPTIONS", "/api/system", 401],
+    ["HEAD", "/api/system", 401],
+    ["GET", "/api/system/", 401],
+    ["GET", "/api//system", 401],
+    ["GET", "/api/./system", 401],
+    ["GET", "/api/apps/../system", 401],
+    ["GET", "/api/%73ystem", 401],
+    ["GET", "/api/system%2F", 401],
+    ["GET", "/api/apps%2Fdemo", 401],
+    ["GET", "/mcp", 401],
+    ["POST", "/mcp", 401],
+    ["DELETE", "/mcp", 401],
+    ["POST", "/mcp/", 401],
+    ["GET", "/", 404],
+    ["POST", "/health", 404],
+    ["HEAD", "/health", 404],
+    ["GET", "/health/", 404],
+    ["GET", "//health", 404],
+    ["GET", "/%68ealth", 404],
+    ["GET", "//api/system", 404],
+    ["GET", "/api%2Fsystem", 404],
+    ["GET", "/%61pi/system", 404],
+    ["GET", "/API/system", 404],
+    ["GET", "/apix", 404],
+    ["GET", "/mcpx", 404],
+  ])("does not serve %s %s (%i without the token)", async (method, path, anonymous) => {
+    const url = await listen(createMetricsServer);
+    expect((await send(url, method, path)).status).toBe(anonymous);
+    expect((await send(url, method, path, `Bearer ${"x".repeat(env.AUTH_TOKEN.length)}`)).status).toBe(anonymous);
+    expect((await send(url, method, path, AUTH)).status).toBe(404);
+  });
+
+  it("answers 401 to a caller without the token on the two routes it serves under /api", async () => {
+    const url = await listen(createMetricsServer);
+    for (const path of ["/api/health", "/api/system"]) {
+      expect(await send(url, "GET", path)).toEqual({ status: 401, body: '{"error":"unauthorized"}' });
+      expect((await send(url, "GET", path, `Bearer ${env.AUTH_TOKEN}x`)).status).toBe(401);
+    }
   });
 });
 
