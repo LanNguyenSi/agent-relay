@@ -44,8 +44,8 @@ describe("cpuUsageBetween", () => {
     expect(cpuUsageBetween(a, b)).toBe(66.7);
   });
 
-  it("is 0 when no time elapsed and clamps to 0..100", () => {
-    expect(cpuUsageBetween({ total: 5, idle: 1 }, { total: 5, idle: 1 })).toBe(0);
+  it("is null when no time elapsed and clamps to 0..100", () => {
+    expect(cpuUsageBetween({ total: 5, idle: 1 }, { total: 5, idle: 1 })).toBeNull();
     expect(cpuUsageBetween({ total: 0, idle: 0 }, { total: 10, idle: 0 })).toBe(100);
     expect(cpuUsageBetween({ total: 0, idle: 0 }, { total: 10, idle: 20 })).toBe(0);
   });
@@ -59,8 +59,8 @@ describe("readCpuUsage", () => {
     expect(await readCpuUsage(0)).toBe(66.7);
   });
 
-  it("returns 0 when /proc/stat is unreadable", async () => {
+  it("returns null when /proc/stat is unreadable", async () => {
     readFileMock.mockRejectedValue(new Error("ENOENT"));
-    expect(await readCpuUsage(0)).toBe(0);
+    expect(await readCpuUsage(0)).toBeNull();
   });
 });

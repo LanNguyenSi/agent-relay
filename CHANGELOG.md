@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`GET /api/system` describes the host on macOS and Windows, and reports an unreadable value as `null`.** Memory and disk came from `free` and `df -h /` everywhere: macOS has no `free` (the request failed with 500), its `/` is the sealed system volume, and CPU needs `/proc/stat`. macOS now reads per-core times, `vm_stat` and the data volume, Windows reads per-core times, Node's memory figures and the system drive, Linux keeps its sources (see [docs/integration.md](docs/integration.md)). Upgrade note: every value except `uptime` can now be `null`, where the relay answered `0` or `"?"` before, and one unreadable value no longer fails the request with 500. A client has to accept `null`.
+
 - **`install.sh` refuses a `RELAY_PORT` the relay would not start on.** The installer accepted any digit string, `0`, `08222` and `65536` included, although the relay stops over such a `PORT`. Only plain decimal digits from `1` to `65535` without a leading zero pass now, and the run stops before it installs Docker or changes a file.
 
 ### Security

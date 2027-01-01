@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2027-01-01T09:10:16Z, `GET /api/system` reads host metrics per platform in `src/services/system.ts` and answers unreadable values as null (`src/api/routes.ts`, `docs/security.md`, `CHANGELOG.md`): three docs read against the change. `deploy-failure-surfaces.md` and `exec-trust-boundary.md` follow the moved ranges, the latter names the new module; `deploy-phase-model.md` rests on no changed statement. Re-stamped: deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md.
+
 - 2027-01-01T06:12:03Z, re-stamp of `deploy-failure-surfaces.md` after a `CHANGELOG.md` entry on lockfile updates (`minimatch`, `brace-expansion`); no claim rests on that entry and none changed.
 
 - 2026-12-29T08:48:06Z, whether an env write is refused is decided before the edit, from the file and the sent entries (`src/services/env.ts`, `docs/integration.md`, `CHANGELOG.md`): the doc rests on the changelog only for the blocked deploy response (PR #45, `[0.4.0]` section), which still stands there. Re-stamped: deploy-failure-surfaces.md.

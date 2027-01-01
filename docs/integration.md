@@ -62,9 +62,7 @@ Authenticated relay health check: `status`, `version`, `revision` and server `up
 
 ### `GET /api/system`
 
-Server resource metrics (CPU, memory, disk). `cpu.usage` and `memory.*Mb` are numbers; the `disk` fields are the raw `df -h` strings (size/used carry unit suffixes, `percent` includes the `%`). `disk` describes the filesystem that holds the relay container's root (`df -h /`), and `uptime` is the relay process uptime in seconds.
-
-`cpu.usage` is the host CPU busy percentage (0-100) over a roughly 200 ms window, computed from two reads of `/proc/stat`. It reports `0` when `/proc/stat` is unreadable.
+Host metrics (CPU, memory, disk) and the relay process uptime in seconds. `cpu.usage` and `memory.*Mb` are numbers, the `disk` fields are strings in the `df -h` style (size and used carry unit suffixes, `percent` includes the `%`). Every value except `uptime` can be `null`: a value that cannot be read is `null`, the others are still reported, and the request answers 200.
 
 ```json
 {
@@ -74,6 +72,17 @@ Server resource metrics (CPU, memory, disk). `cpu.usage` and `memory.*Mb` are nu
   "uptime": 12345.67
 }
 ```
+
+Where the values come from depends on the system the relay runs on:
+
+| Value | Linux (and any other system) | macOS | Windows |
+|---|---|---|---|
+| `cpu.usage` | two reads of `/proc/stat` | two samples of Node's per-core times | as on macOS |
+| `memory.totalMb` | `free -m` | Node's total memory | Node's total memory |
+| `memory.usedMb` | `free -m` | `vm_stat`: anonymous minus purgeable pages, plus wired and compressor pages, which is what Activity Monitor counts as used | Node's total minus free memory |
+| `disk` | `df -h /`, the filesystem that holds the relay's root (in the image, the container's) | the data volume `/System/Volumes/Data` | the system drive (`%SystemDrive%`, `C:` if unset) |
+
+`cpu.usage` is the host CPU busy percentage (0-100) over a roughly 200 ms window. On macOS and Windows, `disk.used` is the total minus what is available, so on macOS it includes what other volumes of the same container occupy. The `free`, `df` and `vm_stat` calls are stopped after 5 s.
 
 ### `GET /api/apps`
 

@@ -35,6 +35,7 @@ flowchart TD
         HISTM["history.ts"]
         ENVM["env.ts"]
         UPM["upstream.ts"]
+        SYS["system.ts<br/>host metrics"]
     end
 
     subgraph ENGINE["Deploy engine: src/deploy"]
@@ -48,6 +49,7 @@ flowchart TD
     subgraph OUTSIDE["Outside the process"]
         GIT["git CLI<br/>run on each app checkout"]
         DOCKER["Docker daemon<br/>via the mounted socket"]
+        HOSTCMD["free, df, vm_stat<br/>host metric commands"]
     end
 
     subgraph STATE["State on disk, under APPS_DIR"]
@@ -69,7 +71,8 @@ flowchart TD
     MCP --> HISTM
     API --> ENVM
     API --> SELF
-    API --> EXEC
+    API --> SYS
+    SYS --> HOSTCMD
     APPS --> ENG
     APPS --> EXEC
     APPS --> UPM
@@ -110,7 +113,8 @@ The same chain in words:
 - The engine drives the deploy steps, calling `src/deploy/preflight.ts` for the
   checks and `src/deploy/exec.ts` for every command (`git` commands by way of
   `src/deploy/git.ts`).
-- `src/deploy/exec.ts` is the only place commands leave the process: `git` runs
+- `src/deploy/exec.ts` is the only place the deploy engine's commands leave the
+  process (the host metrics start their own): `git` runs
   against the app's own checkout, `docker compose` against the daemon through
   the mounted socket. Each command gets the environment `src/deploy/child-env.ts`
   builds from an allowlist, not the relay's own.
@@ -120,9 +124,10 @@ The same chain in words:
   deploy's `pull` those that let it only fast-forward.
 - `src/deploy/self-update.ts` is a side path from `POST /api/self-update` that
   updates the relay's own image through the same exec helper.
-- The API surface also calls the exec helper directly for the two fixed host-metric
-  pipelines behind `GET /api/system`, and call `src/services/history.ts` to
-  append a deploy record after a deploy or rollback.
+- The API surface reads the host metrics behind `GET /api/system` from
+  `src/services/system.ts`, which does not use the exec helper: it starts its own
+  fixed commands, and loads no deploy module. Both surfaces call
+  `src/services/history.ts` to append a deploy record after a deploy or rollback.
 - What lands on disk is on the right of the picture: `git` reads and writes each
   app's checkout, `src/services/history.ts` writes `.relay-history.json`,
   `src/deploy/self-update.ts` writes `.relay-self-update.json`,
@@ -136,14 +141,15 @@ The same chain in words:
 |--------|------|-------|
 | `src/index.ts` | process entry: reads env, builds the server, binds `PORT` | `src/server.ts`, `src/config/env.ts` |
 | `src/server.ts` | the single HTTP server, `/mcp` routing and its auth check, `GET /health`, the start-up reconcile of an interrupted self-update and of interrupted deploys and rollbacks | `src/api`, `src/mcp`, `src/config/auth.ts`, `src/deploy/self-update.ts`, `src/deploy/engine.ts` |
-| `src/api/routes.ts` | every HTTP route, the `/api` auth middleware, SSE deploy streaming, deploy-id and branch pre-validation | `src/services`, `src/config`, `src/deploy/exec.ts`, `src/deploy/self-update.ts`, `src/api/body-limit.ts` |
+| `src/api/routes.ts` | every HTTP route, the `/api` auth middleware, SSE deploy streaming, deploy-id and branch pre-validation | `src/services`, `src/config`, `src/deploy/self-update.ts`, `src/api/body-limit.ts` |
 | `src/api/body-limit.ts` | the request body caps: 1 MiB, plus the computed cap for the env PUT | -- |
 | `src/mcp/server.ts` | the 5 `relay_*` tools and their zod input schemas | `src/services`, `src/config/version.ts` |
 | `src/services/apps.ts` | app-name and path containment (`safeAppDir`), app listing and detail, deploy and rollback entrypoints, log fetch | `src/deploy/engine.ts`, `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/deploy/git.ts`, `src/config`, `src/deploy/timeouts.ts`, `src/services/upstream.ts`, `src/services/branch-name.ts` |
 | `src/services/history.ts` | the deploy history file, newest 100 records, atomic writes; also the `interrupted` record (with its `kind` and marker id) for a deploy or rollback the relay died in | `src/config/env.ts`, `src/deploy/timeouts.ts` |
 | `src/services/env.ts` | read and write of each app's `.env` (flat `KEY=VALUE`); a write replaces only the lines of changed, added and removed keys | `src/services/apps.ts` for containment, `src/config/bounded-file.ts` |
 | `src/services/upstream.ts` | read-only upstream state per app (`git ls-remote`, cached), and the uncached lookup of a deploy's branch | `src/deploy/git.ts`, `src/services/branch-name.ts` |
-| `src/services/cpu.ts` | host CPU usage from `/proc/stat` | -- |
+| `src/services/system.ts` | the host metrics of `GET /api/system`: one reader each for Linux, macOS and Windows, `null` for a value that cannot be read; its own `free`, `df` and `vm_stat` calls | `src/services/cpu.ts` |
+| `src/services/cpu.ts` | CPU busy share between two samples, from `/proc/stat` or Node's per-core times | -- |
 | `src/services/branch-name.ts`, `src/services/deploy-id.ts` | leaf validators shared across layers; `branch-name.ts` also builds the only form in which a branch reaches git (`refs/heads/<name>`) | -- |
 | `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the on-disk deploy and rollback marker and its start-up reconcile, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/deploy/git.ts`, `src/config/relay.ts`, `src/services/history.ts`, `src/deploy/timeouts.ts`, `src/services/branch-name.ts`, `src/services/upstream.ts`, `src/config/git-failure.ts`, `src/config/env.ts` |
 | `src/deploy/preflight.ts` | the 9 pre-flight checks and which phases and `force` levels they gate | `src/deploy/compose-drift.ts`, `src/deploy/exec.ts`, `src/deploy/git.ts`, `src/config` |
@@ -167,7 +173,7 @@ exec, and outward from there (the one shortcut: at start-up `src/server.ts`
 calls `src/deploy/self-update.ts` to finish the record of an interrupted
 self-update, and `src/deploy/engine.ts` to record an interrupted deploy or
 rollback; the
-engine in turn calls `src/services/history.ts` for that one record). The surfaces never run a command themselves except the fixed host-metric pipelines in `GET /api/system`; `src/deploy` never
+engine in turn calls `src/services/history.ts` for that one record). The surfaces never run a command themselves (the fixed host-metric commands of `GET /api/system` are in `src/services/system.ts`); `src/deploy` never
 imports `src/api` or `src/mcp`. A cross-layer import is
 `src/deploy/engine.ts` on `src/services/branch-name.ts`, a validator leaf with
 no imports of its own, placed there so the engine can validate an
@@ -264,8 +270,8 @@ the relay's job; whatever sits in front terminates it. See
   documented arbitrary shell under the "push access to the deployed branch"
   trust boundary; and
 - fixed command strings chosen in the code, with no request- or
-  config-derived part in them, namely the `free` and `df` pipelines behind
-  `GET /api/system`.
+  config-derived part in them. No caller passes one today: `GET /api/system`
+  starts its commands without a shell, in `src/services/system.ts`.
 
 Everything else that carries external data goes through `runExec` (`git` by way of
 `src/deploy/git.ts`), which passes
