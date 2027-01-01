@@ -553,14 +553,14 @@ describe("GET /api/health", () => {
     }
   });
 
-  it("answers status, version, revision and uptime with the bearer", async () => {
+  it("answers status, version, revision, uptime, role and platform with the bearer", async () => {
     const prev = process.env.RELAY_REVISION;
     process.env.RELAY_REVISION = "89b3f8b920be3ae58617395fddb4d73fe5138f72";
     try {
       const res = await request("/health");
       expect(res.status).toBe(200);
       const body = (await res.json()) as Record<string, unknown>;
-      expect(Object.keys(body).sort()).toEqual(["revision", "status", "uptime", "version"]);
+      expect(Object.keys(body).sort()).toEqual(["platform", "revision", "role", "status", "uptime", "version"]);
     } finally {
       if (prev === undefined) delete process.env.RELAY_REVISION;
       else process.env.RELAY_REVISION = prev;

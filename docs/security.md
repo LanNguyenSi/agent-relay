@@ -1,18 +1,24 @@
 # Security
 
-agent-relay runs as a long-lived daemon on a VPS, with access to the Docker socket and to every app under `APPS_DIR`. Two trust boundaries matter.
+agent-relay runs as a long-lived daemon on a VPS, with access to the Docker socket and to every app under `APPS_DIR`. Two trust boundaries matter. A relay in the [metrics role](#the-metrics-role) has neither of the two accesses and serves host metrics only.
 
 ## API authentication
 
 All `/api` endpoints require `Authorization: Bearer <AUTH_TOKEN>`. The exception is `GET /health`: a public, unauthenticated liveness probe that returns `{status: "ok"}` and nothing else, suitable for external uptime monitors and load balancer probes.
 
-The relay's build identity (package `version` and the `revision` commit SHA) is reported only by the authenticated `GET /api/health`, so an anonymous caller cannot tell which build an internet-facing relay runs.
+The relay's build identity (package `version` and the `revision` commit SHA, next to `role` and `platform`) is reported only by the authenticated `GET /api/health`, so an anonymous caller cannot tell which build an internet-facing relay runs.
 
 The installer writes the token file `$RELAY_DIR/.env` with mode `600` inside a `700` directory, so other local users cannot read the bearer token. Because this one token is the whole secret in front of arbitrary shell, the relay refuses to start with an `AUTH_TOKEN` shorter than 32 characters (the start-up error names the variable and the minimum, never the value), and `install.sh` stops, before it installs Docker, creates a directory or starts a container, when the value an existing `$RELAY_DIR/.env` gives docker compose is that short, or when the file does not show that length (a character outside printable ASCII, `$` or a backslash outside a single-quoted value, quotes that do not enclose the whole value); the value is never printed either; `install.sh` and `openssl rand -hex 32` generate a 64-character token. A token preset as `AUTH_TOKEN` for the installer is held to the same 32 characters and to the characters `A-Z a-z 0-9 . _ ~ + / = -`, and never replaces the token `.env` already holds.
 
-The auth model is intentionally minimal: one bearer token, constant-time compared. No rate limits, no TLS termination, no mTLS. TLS is the responsibility of whatever sits in front of the relay (Traefik in `greenfield` / `existing-traefik` modes; nginx or Caddy in `port-only`). See [docs/operations.md](operations.md) for install modes.
+The auth model is intentionally minimal: one bearer token, constant-time compared. No rate limits, no TLS termination, no mTLS. TLS is the responsibility of whatever sits in front of the relay (Traefik in `greenfield` / `existing-traefik` modes; nginx or Caddy in `port-only`). `LISTEN_HOST` limits the relay to one of the host's addresses. See [docs/operations.md](operations.md) for install modes.
 
 In `greenfield` mode, the compose file written by `install.sh` also publishes `RELAY_PORT` (default 8222) over plain HTTP, next to the Traefik route. Traefik routes to the relay only when `RELAY_DOMAIN` is set together with `TRAEFIK_EMAIL` or `TRAEFIK_CA=self-signed`. With that TLS route the plain port binds `127.0.0.1` by default, so other hosts must use the HTTPS domain. Without it (no domain, or a domain without email or self-signed) the plain port is the only way in and binds all host interfaces, so the relay is reachable over plain HTTP from the network. An explicitly set `RELAY_BIND` (non-empty) wins in both cases. Block the port with a firewall rule that also applies to Docker-published ports, or use `existing-traefik`, or `port-only` with the default loopback bind.
+
+## The metrics role
+
+`RELAY_ROLE=metrics` is for a machine that only has to be watched. The start file then builds a server with three routes (`GET /health`, `GET /api/health`, `GET /api/system`) and never loads the deploy engine, the MCP server or the app services, so a holder of its token cannot deploy, run a command, read a file or change the host through it. Every other request is answered `401` without the token under `/api` and `/mcp`, `404` otherwise. It requires `LISTEN_HOST`, which should be a private network address: the relay speaks plain HTTP. The limit is in the relay's code, not a sandbox: the process has the rights of its user. See [docs/metrics-role.md](metrics-role.md).
+
+An unset or empty `RELAY_ROLE` is the full relay. Any other value than `full` or `metrics` stops the start, so a misspelled `metrics` does not bring up the full relay.
 
 ## `.relay.yml` shell-exec trust boundary
 
@@ -63,7 +69,7 @@ Mount data directories separately, and read-only where the app only reads. The r
 
 ## Environment of the processes the relay starts
 
-Every process the relay starts (`git`, `docker`, the `pre_update`, `post_update` and `command` shells, the self-update calls) gets an environment built from an explicit allowlist of names (`src/deploy/child-env.ts`), never the relay's `process.env`. `AUTH_TOKEN`, `PORT`, `APPS_DIR` and any other line of the relay's `.env` outside that list do not reach them, so a compose file that references `AUTH_TOKEN` or `PORT` is interpolated with the app's own values. [docs/operations.md](operations.md#environment-of-hooks-git-and-docker) lists what is passed on. A variable on the list, such as `TZ`, still takes precedence over the same name in an app's `.env` when `docker compose` interpolates.
+Every process the relay starts, except the host-metric commands of `GET /api/system` (last paragraph of this section), gets an environment built from an explicit allowlist of names (`src/deploy/child-env.ts`), never the relay's `process.env`; that covers `git`, `docker`, the `pre_update`, `post_update` and `command` shells and the self-update calls. `AUTH_TOKEN`, `PORT`, `APPS_DIR` and any other line of the relay's `.env` outside that list do not reach them, so a compose file that references `AUTH_TOKEN` or `PORT` is interpolated with the app's own values. [docs/operations.md](operations.md#environment-of-hooks-git-and-docker) lists what is passed on. A variable on the list, such as `TZ`, still takes precedence over the same name in an app's `.env` when `docker compose` interpolates.
 
 This keeps the relay's settings out of the children's environment. It is not a sandbox: a hook still runs as the relay user with access to the Docker socket, so the trust boundary of the section above is unchanged. Names on the list can themselves carry credentials (`DOCKER_AUTH_CONFIG`, a `GIT_CONFIG_VALUE_<n>` with an `Authorization` header, a proxy URL with a password) or access (`SSH_AUTH_SOCK`): what the relay has in them is visible to every hook and to `docker compose` interpolation.
 
@@ -84,7 +90,7 @@ Command-mode deploys (`.relay.yml` with a `command:` field) run pre-flight *befo
 | Endpoint | Auth | Purpose |
 |----------|------|---------|
 | `GET /health` | None | Public liveness probe: `{status: "ok"}` only, no build identity |
-| `GET /api/health` | Bearer | Authenticated health: `status`, `version`, `revision` and `uptime`; the only surface that reports the build identity |
+| `GET /api/health` | Bearer | Authenticated health: `status`, `version`, `revision`, `uptime`, `role` and `platform`; the only surface that reports the build identity |
 | All other `/api/*` | Bearer | Read or mutate state |
 
-The MCP `/mcp` endpoint sits behind the same `AUTH_TOKEN`.
+The MCP `/mcp` endpoint sits behind the same `AUTH_TOKEN`. In the [metrics role](#the-metrics-role) there is no MCP endpoint and no `/api` route beyond `health` and `system`.

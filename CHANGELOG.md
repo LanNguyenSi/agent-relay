@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **A metrics role that only reports host metrics, and a listen address.** With `RELAY_ROLE=metrics` the relay answers `GET /health`, `GET /api/health` and `GET /api/system` and nothing else, needs no Docker, git or `APPS_DIR`, and requires `LISTEN_HOST` (see [docs/metrics-role.md](docs/metrics-role.md)). `LISTEN_HOST` sets the address in the full role too; unset, the relay listens on all interfaces as before. `GET /api/health` also reports `role` and `platform`. A listen error now ends the process with code 1 and one line, and the start message names role and address instead of `localhost` URLs. Upgrade note: a `RELAY_ROLE` or `LISTEN_HOST` already set in the relay's environment now takes effect, and a value that is not valid stops the start.
+
 ### Fixed
 
 - **`GET /api/system` describes the host on macOS and Windows, and reports an unreadable value as `null`.** Memory and disk came from `free` and `df -h /` everywhere: macOS has no `free` (the request failed with 500), its `/` is the sealed system volume, and CPU needs `/proc/stat`. macOS now reads per-core times, `vm_stat` and the data volume, Windows reads per-core times, Node's memory figures and the system drive, Linux keeps its sources (see [docs/integration.md](docs/integration.md)). Upgrade note: every value except `uptime` can now be `null`, where the relay answered `0` or `"?"` before, and one unreadable value no longer fails the request with 500. A client has to accept `null`.

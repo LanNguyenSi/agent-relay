@@ -52,6 +52,8 @@ describe("createApp() GET /api/health revision reporting", () => {
         version: RELAY_VERSION,
         revision: "89b3f8b920be3ae58617395fddb4d73fe5138f72",
         uptime: expect.any(Number),
+        role: "full",
+        platform: process.platform,
       });
     } finally {
       if (prev === undefined) delete process.env.RELAY_REVISION;

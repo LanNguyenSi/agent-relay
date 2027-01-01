@@ -132,8 +132,8 @@ export function runExec(
  * fields under operator control (pre_update, post_update, command), where
  * operators who have push access to .relay.yml are trusted to supply these
  * values; and (2) fixed command strings chosen by the code itself, with no
- * caller-, request- or config-derived part in them (the `free -m | awk` and
- * `df -h / | awk` pipelines in GET /api/system are the example). Nothing
+ * caller-, request- or config-derived part in them (no call site passes one
+ * today: GET /api/system starts its commands without a shell). Nothing
  * else may reach this function: user-supplied or network-derived input is
  * NOT safe here, and all docker and git invocations that accept external
  * data must use runExec with an arg array instead.

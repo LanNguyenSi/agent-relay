@@ -11,6 +11,11 @@ the calls go, what state the process keeps, and where the trust boundaries sit.
 Reference material (install modes, the `.relay.yml` fields, the endpoint
 reference) stays where it already lives and is linked, not copied.
 
+The map is that of the full role. With `RELAY_ROLE=metrics` the start file
+builds `src/metrics-server.ts` instead: `GET /health`, `GET /api/health` and
+`GET /api/system`, on top of `src/services/system.ts`, with no deploy module,
+MCP module or app service loaded ([metrics-role.md](metrics-role.md)).
+
 ## Shape
 
 ```mermaid
@@ -125,7 +130,7 @@ The same chain in words:
 - `src/deploy/self-update.ts` is a side path from `POST /api/self-update` that
   updates the relay's own image through the same exec helper.
 - The API surface reads the host metrics behind `GET /api/system` from
-  `src/services/system.ts`, which does not use the exec helper: it starts its own
+  `src/services/system.ts` (through `src/api/host-info.ts`), which does not use the exec helper: it starts its own
   fixed commands, and loads no deploy module. Both surfaces call
   `src/services/history.ts` to append a deploy record after a deploy or rollback.
 - What lands on disk is on the right of the picture: `git` reads and writes each
@@ -139,9 +144,11 @@ The same chain in words:
 
 | Module | Owns | Calls |
 |--------|------|-------|
-| `src/index.ts` | process entry: reads env, builds the server, binds `PORT` | `src/server.ts`, `src/config/env.ts` |
+| `src/index.ts` | process entry: reads env, loads and builds the server of `RELAY_ROLE`, binds `LISTEN_HOST` and `PORT`, exits on a listen error | `src/server.ts` or `src/metrics-server.ts`, `src/config/env.ts` |
+| `src/metrics-server.ts` | the server of the metrics role: its three routes and their auth check | `src/api/host-info.ts`, `src/config/auth.ts` |
 | `src/server.ts` | the single HTTP server, `/mcp` routing and its auth check, `GET /health`, the start-up reconcile of an interrupted self-update and of interrupted deploys and rollbacks | `src/api`, `src/mcp`, `src/config/auth.ts`, `src/deploy/self-update.ts`, `src/deploy/engine.ts` |
-| `src/api/routes.ts` | every HTTP route, the `/api` auth middleware, SSE deploy streaming, deploy-id and branch pre-validation | `src/services`, `src/config`, `src/deploy/self-update.ts`, `src/api/body-limit.ts` |
+| `src/api/routes.ts` | every HTTP route of the full role, the `/api` auth middleware, SSE deploy streaming, deploy-id and branch pre-validation | `src/services`, `src/config`, `src/deploy/self-update.ts`, `src/api/body-limit.ts` |
+| `src/api/host-info.ts` | the bodies of `GET /api/health` and `GET /api/system`, shared by both roles | `src/services/system.ts`, `src/config/version.ts` |
 | `src/api/body-limit.ts` | the request body caps: 1 MiB, plus the computed cap for the env PUT | -- |
 | `src/mcp/server.ts` | the 5 `relay_*` tools and their zod input schemas | `src/services`, `src/config/version.ts` |
 | `src/services/apps.ts` | app-name and path containment (`safeAppDir`), app listing and detail, deploy and rollback entrypoints, log fetch | `src/deploy/engine.ts`, `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/deploy/git.ts`, `src/config`, `src/deploy/timeouts.ts`, `src/services/upstream.ts`, `src/services/branch-name.ts` |
@@ -159,7 +166,7 @@ The same chain in words:
 | `src/deploy/git.ts` | the only start of `git`: a closed set of subcommands, with the options on `status`, `pull` and `reset` that keep git from working inside submodules, and the fast-forward-only pull of a deploy | `src/deploy/exec.ts` |
 | `src/deploy/self-update.ts` | relay image update: validation, pull, state file, detached helper container | `src/deploy/engine.ts` (lock), `src/deploy/exec.ts`, `src/config/env.ts`, `src/config/version.ts` |
 | `src/deploy/timeouts.ts` | the 30 s bound for read-only compose and git queries, and the 10 s limit on waiting for a marker or history write to settle | -- |
-| `src/config/env.ts` | process env parsing (`PORT`, `AUTH_TOKEN`, `APPS_DIR`), fatal on invalid | -- |
+| `src/config/env.ts` | process env parsing (`PORT`, `AUTH_TOKEN`, `APPS_DIR`, `RELAY_ROLE`, `LISTEN_HOST`), fatal on invalid | -- |
 | `src/config/auth.ts` | constant-time bearer comparison, shared by both surfaces | `src/config/env.ts` |
 | `src/config/bounded-file.ts` | bounded read of an app-checkout file a deploy or a pre-flight check parses (`.relay.yml`, the compose file): opens with `O_NONBLOCK` and (unless configured to follow links) `O_NOFOLLOW`, then checks on the opened handle that it is a regular file (and, when asked, has a single hard link) and reads at most the cap plus one byte, so a symlink, FIFO, device node, hard link to another file or oversize file is refused with no window between check and use | -- |
 | `src/config/yaml-error.ts` | reduces a js-yaml parse error to only its ` at line N, column M` position, so a `.relay.yml` or compose error shown to an API caller, in a pre-flight report or in a log never repeats the document text around it (those documents can hold secret values) | -- |
