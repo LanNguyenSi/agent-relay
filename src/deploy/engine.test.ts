@@ -50,6 +50,7 @@ import {
   BUILD_CACHE_PRUNE_TIMEOUT_MS,
   acquireOperationLock,
   acquireOperationEntry,
+  isOperationLocked,
   resetOperationLockForTests,
   setHealthCheckRetryDelayMsForTests,
   reconcileInterruptedDeploys,
@@ -1703,6 +1704,38 @@ describe("deploy — result structure", () => {
       expect(step).toHaveProperty("output");
       expect(step).toHaveProperty("durationMs");
     }
+  });
+});
+
+describe("deploy: one operation per app directory", () => {
+  beforeEach(() => resetOperationLockForTests());
+  afterEach(() => resetOperationLockForTests());
+
+  it("refuses a second direct deploy of the same directory while the first runs", async () => {
+    let finishBuild!: () => void;
+    const build = new Promise<void>((resolve) => {
+      finishBuild = resolve;
+    });
+    let held = false;
+    mockRunExec.mockImplementation(async (command, args) => {
+      // Only the first build is held, so a second deploy that is let in runs to its end.
+      if (command === "docker" && args.includes("build") && !held) {
+        held = true;
+        await build;
+      }
+      if (command === "git" && args.includes("rev-parse")) return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
+      return gitOrOk(args);
+    });
+
+    const first = deploy({ appDir: "/apps/demo", config: baseConfig, branch: "main" });
+    await expect(deploy({ appDir: "/apps/demo", config: baseConfig, branch: "main" })).rejects.toThrow(
+      /^Cannot start deploy: deploy of demo is already in progress since /,
+    );
+
+    finishBuild();
+    await expect(first).resolves.toMatchObject({ success: true });
+    // The refused call left no entry behind.
+    expect(isOperationLocked()).toBe(false);
   });
 });
 

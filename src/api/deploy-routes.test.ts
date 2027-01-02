@@ -325,13 +325,40 @@ describe("POST deploy / rollback: unreadable or unknown body key", () => {
     });
   }
 
+  // A `force` or `to_commit` of the wrong type is refused by name: a string
+  // "false" would read as a forced deploy.
+  const wrongTypes = [
+    ["force", "/apps/demo/deploy", '{"force":"false"}', "a boolean"],
+    ["force", "/apps/demo/deploy?stream=true", '{"force":0}', "a boolean"],
+    ["force", "/apps/demo/deploy", '{"force":null}', "a boolean"],
+    ["to_commit", "/apps/demo/rollback", '{"to_commit":1234567}', "a string or null"],
+    ["to_commit", "/apps/demo/rollback", '{"to_commit":false}', "a string or null"],
+    ["to_commit", "/apps/demo/rollback", '{"to_commit":["HEAD~1"]}', "a string or null"],
+  ] as const;
+  for (const [key, path, raw, rule] of wrongTypes) {
+    it(`refuses ${raw} on ${path} with 400 naming the key`, async () => {
+      const s = spies();
+      const res = await request(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: raw,
+      });
+      expect(res.status).toBe(400);
+      expect(res.headers.get("content-type")).not.toContain("text/event-stream");
+      expect(await res.json()).toEqual({ error: `Body key "${key}" must be ${rule}` });
+      assertNothingStarted(s);
+    });
+  }
+
   // A body of only known keys still runs.
   for (const [label, path, raw, args] of [
     ["plain deploy", "/apps/demo/deploy", '{"force":true}', { branch: undefined, force: true }],
     ["plain deploy", "/apps/demo/deploy", '{"branch":"feat/x","deployId":"d-1"}', { branch: "feat/x", force: undefined }],
     ["rollback", "/apps/demo/rollback", '{"to_commit":"HEAD~1","deployId":"d-2"}', "HEAD~1"],
+    ["plain deploy", "/apps/demo/deploy", '{"force":false}', { branch: undefined, force: false }],
+    ["rollback", "/apps/demo/rollback", '{"to_commit":null}', null],
   ] as const) {
-    it(`still runs a ${label} of only known keys`, async () => {
+    it(`still runs a ${label} of only known keys: ${raw}`, async () => {
       const s = spies();
       const res = await request(path, {
         method: "POST",

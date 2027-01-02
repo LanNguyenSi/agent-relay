@@ -158,7 +158,7 @@ The same chain in words:
 | `src/services/system.ts` | the host metrics of `GET /api/system`: one reader each for Linux, macOS and Windows, `null` for a value that cannot be read; its own `free`, `df` and `vm_stat` calls | `src/services/cpu.ts` |
 | `src/services/cpu.ts` | CPU busy share between two samples, from `/proc/stat` or Node's per-core times | -- |
 | `src/services/branch-name.ts`, `src/services/deploy-id.ts` | leaf validators shared across layers; `branch-name.ts` also builds the only form in which a branch reaches git (`refs/heads/<name>`) | -- |
-| `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock, the on-disk deploy and rollback marker and its start-up reconcile, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/deploy/git.ts`, `src/config/relay.ts`, `src/services/history.ts`, `src/deploy/timeouts.ts`, `src/services/branch-name.ts`, `src/services/upstream.ts`, `src/config/git-failure.ts`, `src/config/env.ts` |
+| `src/deploy/engine.ts` | the deploy and rollback flows, the shared operation lock and its one-operation-per-app claim, the on-disk deploy and rollback marker and its start-up reconcile, the post-deploy build-cache prune | `src/deploy/preflight.ts`, `src/deploy/exec.ts`, `src/deploy/git.ts`, `src/config/relay.ts`, `src/services/history.ts`, `src/deploy/timeouts.ts`, `src/services/branch-name.ts`, `src/services/upstream.ts`, `src/config/git-failure.ts`, `src/config/env.ts` |
 | `src/deploy/preflight.ts` | the 9 pre-flight checks and which phases and `force` levels they gate | `src/deploy/compose-drift.ts`, `src/deploy/exec.ts`, `src/deploy/git.ts`, `src/config` |
 | `src/deploy/compose-drift.ts` | the `compose_drift` check: the working-tree compose file against the blob at the checked-out commit, critical, not overridable by `force` | `src/config/committed-file.ts`, `src/config/git-failure.ts`, `src/deploy/git.ts`, `src/config/bounded-file.ts`, `src/deploy/timeouts.ts`, `src/deploy/preflight.ts` (a type only) |
 | `src/deploy/exec.ts` | `runExec` (`execFile` argv) and `runShell` (`/bin/sh -c`), step timeout and output buffer budgets | `src/deploy/child-env.ts` |
@@ -249,7 +249,8 @@ the host apps directory). There is no database and no queue.
 - Each app's `.env`: read and rewritten through the API as a flat key and value
   list.
 - In memory only: the operation lock that keeps a self-update from overlapping a
-  deploy or rollback (a running deploy additionally stands on disk as its
+  deploy or rollback, and the claim on it that keeps two deploys or rollbacks of
+  one app from overlapping (a running deploy additionally stands on disk as its
   marker, see above, so that a crash leaves a trace), the upstream `ls-remote`
   cache, and the history cache.
   Deploy step outputs (build and log tails) are streamed and returned but only
@@ -309,9 +310,10 @@ resolved and rejected when they land outside `APPS_DIR`. Details in
   reject any app directory or `compose_file` that resolves outside it. (The
   Docker socket it is given is host-wide, which is the point of the boundaries
   above rather than a gap in them.)
-- It never schedules, retries or queues a deploy: one request is one run, and
-  the in-memory lock only keeps a self-update from overlapping a deploy or
-  rollback. Deploys of different apps are not serialized against each other.
+- It never schedules, retries or queues a deploy: one request is one run. The
+  in-memory lock keeps a self-update from overlapping a deploy or rollback and
+  refuses a second deploy or rollback of an app while one runs. Deploys of
+  different apps are not serialized against each other.
 - It does not terminate TLS and does not rate limit. It does not install or
   rewrite compose files: `install.sh` writes them, the self-update helper
   container mounts the relay's compose directory read-only and only runs

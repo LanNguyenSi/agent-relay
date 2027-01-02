@@ -776,6 +776,8 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     refused?: RegExp;
     /** The refusal comes before git is asked anything. */
     noGit?: boolean;
+    /** The route refuses the body's type: no rollback runs, so no phase. */
+    notRun?: boolean;
   }
 
   const targetRows: TargetRow[] = [
@@ -890,13 +892,13 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
     },
     { name: "the full id of a tree", request: ({ first }) => git(appDir, "rev-parse", `${first}^{tree}`), refused: /unknown commit/ },
     { name: "the full id of a blob", request: ({ first }) => git(appDir, "rev-parse", `${first}:.relay.yml`), refused: /unknown commit/ },
-    { name: "a number", request: () => 12345678, refused: /Invalid commit reference/, noGit: true },
-    { name: "an array", request: ({ first }) => [first], refused: /Invalid commit reference/, noGit: true },
-    { name: "false", request: () => false, refused: /Invalid commit reference/, noGit: true },
-    { name: "zero", request: () => 0, refused: /Invalid commit reference/, noGit: true },
+    { name: "a number", request: () => 12345678, refused: /Body key "to_commit" must be a string or null/, noGit: true, notRun: true },
+    { name: "an array", request: ({ first }) => [first], refused: /Body key "to_commit" must be a string or null/, noGit: true, notRun: true },
+    { name: "false", request: () => false, refused: /Body key "to_commit" must be a string or null/, noGit: true, notRun: true },
+    { name: "zero", request: () => 0, refused: /Body key "to_commit" must be a string or null/, noGit: true, notRun: true },
   ];
 
-  it.each(targetRows)("rollback to_commit: $name", async ({ request: requestFor, lands, refused, noGit }) => {
+  it.each(targetRows)("rollback to_commit: $name", async ({ request: requestFor, lands, refused, noGit, notRun }) => {
     const first = await createApp({ ".relay.yml": relayYml({}) });
     const second = await publish({ "app.txt": "v2\n" }, "second");
     git(appDir, "pull", "-q", "origin", "main");
@@ -921,7 +923,7 @@ describe("deploy and rollback over a real git checkout", { timeout: TIMEOUT_MS }
         head: commits[lands],
       });
     } else {
-      expect({ status: res.status, phase: body.phase, head }).toEqual({ status: 400, phase: "before_reset", head: second });
+      expect({ status: res.status, phase: body.phase, head }).toEqual({ status: 400, phase: notRun ? undefined : "before_reset", head: second });
       expect(body.error).toMatch(refused!);
     }
   });

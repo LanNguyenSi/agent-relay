@@ -2,7 +2,7 @@ import { resolve, sep, dirname, basename, isAbsolute } from "node:path";
 import { readdir, stat, lstat, readlink, realpath } from "node:fs/promises";
 import { env } from "../config/env.js";
 import { loadRelayConfig, loadHeadRelayConfig, RelayConfigError } from "../config/relay.js";
-import { deploy, stepExecOptions, capStepOutput, DeployConflictError, acquireOperationLock, acquireOperationEntry, assertOperationAllowed, isOperationLocked, createDeployMarker, type ActiveOperation } from "../deploy/engine.js";
+import { deploy, stepExecOptions, capStepOutput, DeployConflictError, acquireOperationLock, acquireOperationEntry, assertOperationAllowed, claimApp, isOperationLocked, createDeployMarker, type ActiveOperation } from "../deploy/engine.js";
 import { runPreflightChecks, ROLLBACK_CRITICAL_CHECKS, type PreflightReport } from "../deploy/preflight.js";
 import { runExec } from "../deploy/exec.js";
 import { runGit } from "../deploy/git.js";
@@ -20,7 +20,7 @@ import { validateBranch as validateBranchName } from "./branch-name.js";
 // `runPreflight(name)` below, which still reads the current working
 // tree.
 
-export { RelayConfigError, DeployConflictError, acquireOperationLock, acquireOperationEntry, assertOperationAllowed, isOperationLocked };
+export { RelayConfigError, DeployConflictError, acquireOperationLock, acquireOperationEntry, assertOperationAllowed, claimApp, isOperationLocked };
 export type { ActiveOperation };
 
 // realpath() requires every path segment to exist, so it can't tell us where
@@ -229,7 +229,7 @@ export async function safeAppDir(name: string): Promise<string> {
 }
 
 export function validateCommitRef(ref: string): string {
-  // The route hands over the body value as parsed: it need not be a string.
+  // A caller is not held to the type at run time: a non-string is refused too.
   if (typeof ref !== "string" || !COMMIT_REF.test(ref)) throw new Error("Invalid commit reference");
   return ref;
 }
@@ -333,19 +333,27 @@ export async function getAppDetail(name: string) {
 }
 
 export async function deployApp(name: string, options?: { branch?: string; force?: boolean }) {
-  assertOperationAllowed("deploy"); // fail fast; deploy() takes the real lock
-  const dir = await safeAppDir(name);
-  // Validated before the config load: that load runs git, and an invalid
-  // branch is rejected with no exec at all.
-  const branch = options?.branch ? validateBranch(options.branch) : undefined;
-  // The deploy config (and with it the `pre_update` / `command` shell hooks)
-  // comes from the checked-out COMMIT, not from the working tree: a container
-  // that can write the checkout must not be able to plant what the relay runs.
-  // An untracked or uncommitted `.relay.yml` fails here as a RelayConfigError,
-  // before any hook runs.
-  const config = await loadHeadRelayConfig(dir);
-  if (branch) await assertBranchOnRemote(dir, branch);
-  return deploy({ appDir: dir, config, branch, force: options?.force });
+  // Held until the deploy is over, and handed down to deploy().
+  const { entry, release } = acquireOperationEntry("deploy", name);
+  try {
+    const dir = await safeAppDir(name);
+    // Claimed before anything of the app is read: while it is busy, its tree
+    // is changing, and the answer is the conflict.
+    claimApp(entry, dir);
+    // Validated before the config load: that load runs git, and an invalid
+    // branch is rejected with no exec at all.
+    const branch = options?.branch ? validateBranch(options.branch) : undefined;
+    // The deploy config (and with it the `pre_update` / `command` shell hooks)
+    // comes from the checked-out COMMIT, not from the working tree: a container
+    // that can write the checkout must not be able to plant what the relay runs.
+    // An untracked or uncommitted `.relay.yml` fails here as a RelayConfigError,
+    // before any hook runs.
+    const config = await loadHeadRelayConfig(dir);
+    if (branch) await assertBranchOnRemote(dir, branch);
+    return await deploy({ appDir: dir, config, branch, force: options?.force, heldOperation: entry });
+  } finally {
+    release();
+  }
 }
 
 /**
@@ -367,8 +375,9 @@ export async function deployAppStreaming(
     config,
     branch,
     force: options?.force,
-    // The route's own lock entry, so deploy()'s prune does not read it as a
-    // competing operation (see DeployOptions.heldOperation).
+    // The route's own lock entry, with the app claimed on it; deploy()'s prune
+    // does not read it as a competing operation (see
+    // DeployOptions.heldOperation).
     heldOperation: options?.heldOperation,
     onStep,
   });
@@ -423,10 +432,10 @@ export async function rollbackApp(
   name: string,
   toCommit?: string,
 ): Promise<RollbackResult | RollbackBlockedResult> {
-  const release = acquireOperationLock("rollback", name);
+  const { entry, release } = acquireOperationEntry("rollback", name);
   let phase: RollbackPhase = "before_reset";
   try {
-    return await rollbackAppInner(name, toCommit, () => { phase = "after_reset"; });
+    return await rollbackAppInner(entry, name, toCommit, () => { phase = "after_reset"; });
   } catch (err) {
     // Preserve error class and message for HTTP status mapping; only add phase tag.
     if (err instanceof Error) (err as Error & { rollbackPhase?: RollbackPhase }).rollbackPhase = phase;
@@ -500,13 +509,16 @@ async function resolveRollbackTarget(target: string, dir: string): Promise<strin
 }
 
 async function rollbackAppInner(
+  entry: ActiveOperation,
   name: string,
   toCommit: string | undefined,
   markReset: () => void,
 ): Promise<RollbackResult | RollbackBlockedResult> {
   const dir = await safeAppDir(name);
+  // One deploy or rollback per app: claimed before anything of the app is read.
+  claimApp(entry, dir);
   // Only a missing, null or empty value takes the default: any other falsy
-  // value from a request body is refused like every malformed one.
+  // value a caller passes is refused like every malformed one.
   const target = (toCommit ?? "") === "" ? "HEAD~1" : validateCommitRef(toCommit!);
 
   const commitBefore = await readHeadCommit(dir);
