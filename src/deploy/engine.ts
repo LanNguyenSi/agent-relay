@@ -82,14 +82,15 @@ export interface DeployOptions {
    */
   force?: boolean;
   /**
-   * An operation entry the caller already holds on the shared operation lock
-   * and is handing down to this deploy. The `stream=true` API route is the
-   * only such caller: it takes its own entry before opening the stream (so a
-   * self-update that arrives during the route's config resolution is the one
-   * refused) and `deploy()` then takes its own, which means two entries of
-   * this same deploy are live at prune time. Passing the route's entry here
-   * lets the prune tell "these are my own holds" from "some other operation
-   * holds the lock" (see pruneBuildCache); identity, never kind or target.
+   * An operation entry the caller already holds on the shared operation lock,
+   * with the app claimed on it (claimApp), and is handing down to this deploy.
+   * The deploy service and the `stream=true` API route do this: they claim the
+   * app before they load its config (the route also so that a self-update that
+   * arrives meanwhile is the one refused), so `deploy()` does not claim again.
+   * `deploy()` still takes an entry of its own, which means two entries of this
+   * same deploy are live at prune time. Passing the caller's entry here lets
+   * the prune tell "these are my own holds" from "some other operation holds
+   * the lock" (see pruneBuildCache); identity, never kind or target.
    */
   heldOperation?: ActiveOperation;
 }
@@ -350,13 +351,15 @@ export async function deploy(
 ): Promise<DeployResult | DeployBlockedResult> {
   // Own lock entry (not just its release closure) so the post-deploy
   // build-cache prune can tell "the current deploy holds the lock" from
-  // "some other operation holds the lock" (see pruneBuildCache). A stream
-  // deploy holds a second entry of its own from the route; it arrives as
+  // "some other operation holds the lock" (see pruneBuildCache). The service
+  // and the stream route hold an entry of their own; it arrives as
   // options.heldOperation and is treated as this deploy's own too.
   const current = acquireOperation("deploy", options.appDir);
   const marker = createDeployMarker(options.appDir, "deploy");
   try {
     const { appDir, config } = options;
+    // A caller that hands down its entry has claimed the app on it.
+    if (options.heldOperation === undefined) claimApp(current, appDir);
     let branch = options.branch;
     let branchUnread: string | undefined;
     if (!branch) {
@@ -1222,20 +1225,31 @@ export interface ActiveOperation {
 export class DeployConflictError extends Error {
   readonly activeOperation: ActiveOperation;
 
-  constructor(requestedKind: OperationKind, active: ActiveOperation) {
+  /**
+   * `app` is set for a refusal over one app: the message then names the app,
+   * not `active.target`, which can be a directory.
+   */
+  constructor(requestedKind: OperationKind, active: ActiveOperation, app?: string) {
     const targetSuffix = active.target ? ` (${active.target})` : "";
+    const subject = app === undefined ? targetSuffix : ` of ${app}`;
     super(
-      `Cannot start ${requestedKind}: ${active.kind}${targetSuffix} is already in progress since ${active.startedAt}`,
+      `Cannot start ${requestedKind}: ${active.kind}${subject} is already in progress since ${active.startedAt}`,
     );
     this.name = "DeployConflictError";
     this.activeOperation = active;
   }
 }
 
-// Deploys and rollbacks share the lock (any number may run side by side,
-// as before); a self-update holds it exclusively, so it refuses while any
-// deploy or rollback is active and blocks new ones until it releases.
+// Deploys and rollbacks share the lock (any number may run side by side, one
+// per app: see claimApp); a self-update holds it exclusively, so it refuses
+// while any deploy or rollback is active and blocks new ones until it releases.
 const activeOperations = new Set<ActiveOperation>();
+
+// The real directory of the app each deploy or rollback entry works on. Kept
+// beside the entry, not on it: entries are copied into answers to clients
+// (getActiveOperation, DeployConflictError). A claim counts only while its
+// entry is in activeOperations, so releasing the entry frees the app.
+const appClaims = new WeakMap<ActiveOperation, string>();
 
 function blockingOperation(kind: OperationKind): ActiveOperation | null {
   for (const op of activeOperations) {
@@ -1261,9 +1275,9 @@ export function assertOperationAllowed(kind: OperationKind): void {
 
 // Adds a fresh entry to the shared set and returns it, so callers that need
 // to distinguish their own entry from other operations' (deploy's prune
-// hook) can; acquireOperationLock wraps this into the release-closure API
-// every other caller uses, acquireOperationEntry into the entry-plus-release
-// pair the stream deploy route needs.
+// hook) can; acquireOperationLock wraps this into the release-closure API of
+// the self-update, acquireOperationEntry into the entry-plus-release pair a
+// deploy or rollback claims its app on.
 function acquireOperation(kind: OperationKind, target?: string): ActiveOperation {
   assertOperationAllowed(kind);
   const current: ActiveOperation = {
@@ -1284,10 +1298,11 @@ export function acquireOperationLock(kind: OperationKind, target?: string): () =
 
 /**
  * Same acquire as acquireOperationLock, but hands back the entry itself
- * alongside the release closure, so the caller can later tell its own hold
- * apart from another operation's (the stream deploy route passes it into
- * deploy() as `heldOperation`). acquireOperationLock stays the API for
- * callers that only need to release.
+ * alongside the release closure, so the caller can claim its app on it
+ * (claimApp) and later tell its own hold apart from another operation's (the
+ * deploy service and the stream route pass it into deploy() as
+ * `heldOperation`). acquireOperationLock stays the API for callers that only
+ * need to release.
  */
 export function acquireOperationEntry(
   kind: OperationKind,
@@ -1295,6 +1310,22 @@ export function acquireOperationEntry(
 ): { entry: ActiveOperation; release: () => void } {
   const entry = acquireOperation(kind, target);
   return { entry, release: () => { activeOperations.delete(entry); } };
+}
+
+/**
+ * Claims one app for a held deploy or rollback entry, once per entry, or throws
+ * DeployConflictError when a held entry has claimed the same directory.
+ * `appDir` is the app's real directory (safeAppDir), so two names for one
+ * directory are one app. Check and claim are one synchronous step: callers
+ * claim before they read anything of the app.
+ */
+export function claimApp(entry: ActiveOperation, appDir: string): void {
+  for (const op of activeOperations) {
+    if (appClaims.get(op) === appDir) {
+      throw new DeployConflictError(entry.kind, { ...op }, basename(appDir));
+    }
+  }
+  appClaims.set(entry, appDir);
 }
 
 export function resetOperationLockForTests(): void {
@@ -1365,12 +1396,12 @@ export function resolveBuildCacheKeep(env: NodeJS.ProcessEnv = process.env): str
  * caller ignores the step beyond recording it.
  *
  * Skipped while any operation OTHER than this deploy holds the shared
- * operation lock: deploys run side by side, and pruning while another
- * deploy, rollback or self-update is mid-flight could reclaim layers that
- * operation is about to reuse. The entries that belong to this deploy are
- * `current` (the one deploy() took above) and, for a `stream=true` deploy,
- * `heldOperation` (the route's own entry, held since before the stream
- * opened); every other entry gates the prune. The comparison is by entry
+ * operation lock: deploys of different apps run side by side, and pruning
+ * while another deploy, rollback or self-update is mid-flight could reclaim
+ * layers that operation is about to reuse. The entries that belong to this
+ * deploy are `current` (the one deploy() took above) and `heldOperation` (the
+ * entry of the service or the stream route, held since before the app's config
+ * was loaded); every other entry gates the prune. The comparison is by entry
  * identity, never by kind or target, because a bare isOperationLocked()
  * would always report "busy" (this deploy's own entries are in the set
  * here) and because kind/target cannot tell two entries of the same deploy

@@ -26,7 +26,7 @@ export function createMcpServer(): McpServer {
   // ── relay_deploy ──────────────────────────────────────────
   server.tool(
     "relay_deploy",
-    "Deploy an app: git pull (fast-forward only), compose build, compose up, health check. Auto-rollback on failure.",
+    "Deploy an app: git pull (fast-forward only), compose build, compose up, health check. Auto-rollback on failure. Refused with an error while a deploy or rollback of the same app is running.",
     {
       app: z.string().min(1).describe("App directory name under APPS_DIR"),
       branch: z.string().optional().describe("Name of a branch on origin to pull, not a full ref or a tag (default: the app's currently checked-out branch; a detached or unresolvable HEAD fails the deploy). The checkout only moves forward: a branch behind it or diverged from it fails the deploy (use relay_rollback to go back)"),
@@ -69,7 +69,7 @@ export function createMcpServer(): McpServer {
   // ── relay_rollback ────────────────────────────────────────
   server.tool(
     "relay_rollback",
-    "Rollback an app to a previous commit, rebuild, and restart.",
+    "Rollback an app to a previous commit, rebuild, and restart. Refused with an error while a deploy or rollback of the same app is running.",
     {
       app: z.string().min(1).describe("App directory name"),
       to_commit: z.string().regex(COMMIT_REF, "Must be a hex SHA or HEAD~N").optional().describe("Target commit: its id or an unambiguous start of it (4-40 hex characters, never read as a tag or branch name), or HEAD~N (default: HEAD~1)"),

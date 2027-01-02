@@ -2,6 +2,8 @@
 
 <!-- Add new entries at the top, newest first. -->
 
+- 2027-01-02T06:43:37Z, one deploy or rollback of an app at a time, and typed `force` and `to_commit` (`src/deploy/engine.ts`, `src/services/apps.ts`, `src/api/routes.ts`, `src/mcp/server.ts`, `docs/operations.md`, `CHANGELOG.md`): the lock paragraph names the claim on the app's directory, moved ranges follow the code, the other claims were read against the change and hold. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, health-check-reality.md, path-containment-idiom.md.
+
 - 2027-01-01T09:42:08Z, a metrics role with its own server and a listen address (`src/index.ts`, `src/metrics-server.ts`, `src/config/env.ts`, `src/api/routes.ts`, `docs/operations.md`, `docs/security.md`, `CHANGELOG.md`): five docs read against the change. Their statements are about the full relay, whose routes, apps directory and exec call sites are unchanged. Re-stamped: apps-dir-contract.md, deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md, health-check-reality.md.
 
 - 2027-01-01T09:10:16Z, `GET /api/system` reads host metrics per platform in `src/services/system.ts` and answers unreadable values as null (`src/api/routes.ts`, `docs/security.md`, `CHANGELOG.md`): three docs read against the change. `deploy-failure-surfaces.md` and `exec-trust-boundary.md` follow the moved ranges, the latter names the new module; `deploy-phase-model.md` rests on no changed statement. Re-stamped: deploy-failure-surfaces.md, deploy-phase-model.md, exec-trust-boundary.md.

@@ -735,6 +735,18 @@ describe("rollbackApp — preflight gate", () => {
     expect(rollbackPhaseOf(err)).toBe("before_reset");
   });
 
+  // The routes and the MCP schema refuse these earlier; the service refuses
+  // them too. A number and an array would pass the pattern if read as text.
+  for (const [label, target] of [
+    ["a number", 12345678],
+    ["an array", ["abc1234"]],
+  ] as const) {
+    it(`refuses ${label} as the rollback target before any git call`, async () => {
+      await expect(rollbackApp("myapp", target as unknown as string)).rejects.toThrow("Invalid commit reference");
+      expect(mockRunExec).not.toHaveBeenCalled();
+    });
+  }
+
   it("tags a compose build failure after the reset as phase after_reset", async () => {
     mockRunPreflightChecks.mockResolvedValue({ passed: true, checks: [] });
     mockRunExec.mockImplementation(async (cmd, args) => {

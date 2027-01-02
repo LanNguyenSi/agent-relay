@@ -90,9 +90,10 @@ const ROLLBACK_BODY_KEYS = ["to_commit", "deployId"];
  * `c.req.json()` catch hid a syntax error as an empty body and let the operation
  * run. A JSON value that is not an object keeps the existing answer, and a key
  * the route does not know is refused by name. `Object.keys` lists an own
- * `__proto__`, so one is refused like any other unknown key. The types of the
- * accepted values are not checked here (branch by resolveBranch, the rest
- * downstream, as before).
+ * `__proto__`, so one is refused like any other unknown key. A `force` that is
+ * not a boolean and a `to_commit` that is neither a string nor null are refused
+ * by name too: a string "false" must not read as a forced deploy. `branch` is
+ * checked by resolveBranch, `deployId` by resolveDeployId.
  */
 async function readOperationBody(c: Context, allowedKeys: readonly string[]): Promise<BodyResult> {
   const text = await c.req.text();
@@ -109,6 +110,14 @@ async function readOperationBody(c: Context, allowedKeys: readonly string[]): Pr
   const body = parsed as Record<string, unknown>;
   for (const key of Object.keys(body)) {
     if (!allowedKeys.includes(key)) return { ok: false, error: `Unknown body key: "${key}"` };
+  }
+  // Parsed JSON has no undefined, so this is "present". Each key reaches here
+  // only on the route that accepts it.
+  if (body.force !== undefined && typeof body.force !== "boolean") {
+    return { ok: false, error: 'Body key "force" must be a boolean' };
+  }
+  if (body.to_commit !== undefined && body.to_commit !== null && typeof body.to_commit !== "string") {
+    return { ok: false, error: 'Body key "to_commit" must be a string or null' };
   }
   return { ok: true, body };
 }
@@ -213,6 +222,10 @@ api.post("/apps/:name/deploy", async (c) => {
     // running to its end, cancel() only stops sends, and the finally
     // releases the lock once it settles. An acquire conflict is a 409.
     //
+    // The app itself is claimed on this entry as soon as its real directory is
+    // known, before the config load: while another deploy or rollback of the
+    // app runs, claimApp throws and the answer is the same 409.
+    //
     // The entry itself (not only its release) is kept and handed down:
     // deploy() takes a second entry for itself, and the post-deploy
     // build-cache prune gates on "some operation other than mine holds the
@@ -225,7 +238,9 @@ api.post("/apps/:name/deploy", async (c) => {
       const lock = apps.acquireOperationEntry("deploy", name);
       heldOperation = lock.entry;
       releaseStreamLock = lock.release;
-      const dir = await apps.safeAppDir(name); await loadHeadRelayConfig(dir);
+      const dir = await apps.safeAppDir(name);
+      apps.claimApp(lock.entry, dir);
+      await loadHeadRelayConfig(dir);
       // After the config load, so an unknown app stays a 404.
       if (branchResult.branch) await apps.assertBranchOnRemote(dir, branchResult.branch);
     } catch (err) {

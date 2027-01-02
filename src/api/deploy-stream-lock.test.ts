@@ -8,19 +8,36 @@
  * keeps it held until the deploy finishes. The race is made deterministic by
  * injecting the self-update attempts INTO the route's mocked pre-deploy
  * await, never with timers.
+ *
+ * The second block covers the claim every entry takes on that lock: one
+ * deploy or rollback of an app at a time, through the routes and the MCP tools.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtemp, mkdir, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { api } from "./routes.js";
 import { env } from "../config/env.js";
 import { RelayConfigError } from "../config/relay.js";
 import * as relayMod from "../config/relay.js";
 import * as apps from "../services/apps.js";
 import * as historyMod from "../services/history.js";
+import { createMcpServer } from "../mcp/server.js";
+import { runExec, runShell } from "../deploy/exec.js";
+import { runPreflightChecks } from "../deploy/preflight.js";
 import {
   acquireOperationLock,
   isOperationLocked,
   resetOperationLockForTests,
 } from "../deploy/engine.js";
+
+vi.mock("../deploy/exec.js", () => ({ runShell: vi.fn(), runExec: vi.fn() }));
+vi.mock("../deploy/preflight.js", async () => {
+  const actual = await vi.importActual<typeof import("../deploy/preflight.js")>("../deploy/preflight.js");
+  return { ...actual, runPreflightChecks: vi.fn() };
+});
 
 // The route resolves the app config before opening the stream; default the
 // config load to success so tests only inject failures where they need them.
@@ -283,5 +300,264 @@ describe("stream deploy operation lock (check-then-act race)", () => {
     // written, and the stream's finally then releases the lock.
     await vi.waitFor(() => expect(mockRecordDeploy).toHaveBeenCalledWith("demo", OK_RESULT, "api"));
     await vi.waitFor(() => expect(isOperationLocked()).toBe(false));
+  });
+});
+
+// ── One deploy or rollback of an app at a time ──────────────────────────────
+// Real routes, MCP server, services and engine over a real APPS_DIR; exec,
+// pre-flight, the committed config and history are mocked.
+
+const mockRunExec = vi.mocked(runExec);
+const mockRunShell = vi.mocked(runShell);
+const mockPreflight = vi.mocked(runPreflightChecks);
+const HEAD = "abc123".padEnd(40, "0");
+const APP_CONFIG = {
+  name: "demo",
+  health: "/health",
+  compose_file: "docker-compose.yml",
+  pre_update: [],
+  post_update: [],
+  rollback: false,
+};
+const PASSED = { passed: true, checks: [] };
+
+type Entry = "plain deploy" | "stream deploy" | "rollback" | "MCP deploy" | "MCP rollback";
+
+interface Answer {
+  /** The HTTP status, or "ok" / "error" for an MCP tool call. */
+  outcome: number | "ok" | "error";
+  text: string;
+  error?: string;
+  phase?: string;
+}
+
+/** One operation through its production entry. */
+async function operate(entry: Entry, name: string, body: Record<string, unknown> = {}): Promise<Answer> {
+  if (entry.startsWith("MCP")) {
+    const server = createMcpServer();
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.0" });
+    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    try {
+      const tool = entry === "MCP deploy" ? "relay_deploy" : "relay_rollback";
+      const result = (await client.callTool({ name: tool, arguments: { app: name, ...body } })) as {
+        content: Array<{ text: string }>;
+        isError?: boolean;
+      };
+      const text = result.content[0]!.text;
+      return { outcome: result.isError ? "error" : "ok", text, error: (JSON.parse(text) as Answer).error };
+    } finally {
+      await client.close();
+    }
+  }
+  const path = entry === "rollback" ? "rollback" : entry === "plain deploy" ? "deploy" : "deploy?stream=true";
+  const res = await request(`/apps/${name}/${path}`, { method: "POST", body: JSON.stringify(body) });
+  const text = await res.text();
+  const json = res.headers.get("content-type")?.includes("application/json") ? (JSON.parse(text) as Answer) : undefined;
+  return { outcome: res.status, text, error: json?.error, phase: json?.phase };
+}
+
+/** Holds one call of a mock open: `reached` resolves when it arrives. */
+function gate() {
+  let open!: () => void;
+  let arrive!: () => void;
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  const reached = new Promise<void>((resolve) => (arrive = resolve));
+  const hold = () => {
+    arrive();
+    return opened;
+  };
+  return { open, reached, hold };
+}
+
+describe("one deploy or rollback per app at a time", () => {
+  let appsDir: string;
+  let originalAppsDir: string;
+  let buildGate: ReturnType<typeof gate> | undefined;
+  let buildExits: number[];
+
+  function holdConfigLoad() {
+    const held = gate();
+    mockLoadRelayConfig.mockImplementationOnce(async () => {
+      await held.hold();
+      return APP_CONFIG as never;
+    });
+    return held;
+  }
+
+  function holdBuild() {
+    buildGate = gate();
+    return buildGate;
+  }
+
+  beforeEach(async () => {
+    resetOperationLockForTests();
+    originalAppsDir = env.APPS_DIR;
+    appsDir = await mkdtemp(join(tmpdir(), "agent-relay-one-op-"));
+    await mkdir(join(appsDir, "demo"));
+    await mkdir(join(appsDir, "other"));
+    await symlink(join(appsDir, "demo"), join(appsDir, "alias"));
+    (env as { APPS_DIR: string }).APPS_DIR = appsDir;
+
+    buildGate = undefined;
+    buildExits = [];
+    mockRunExec.mockReset().mockImplementation(async (command, args) => {
+      if (command === "git" && args.includes("rev-parse")) return { stdout: `${HEAD}\n`, stderr: "", exitCode: 0 };
+      if (command === "git" && args[0] === "ls-remote") {
+        const ref = args.at(-1)!;
+        return { stdout: ref.endsWith("/gone") ? "" : `${HEAD}\t${ref}\n`, stderr: "", exitCode: 0 };
+      }
+      if (command === "docker" && args.includes("build")) {
+        const held = buildGate;
+        buildGate = undefined;
+        await held?.hold();
+        return { stdout: "", stderr: "", exitCode: buildExits.shift() ?? 0 };
+      }
+      return { stdout: "ok", stderr: "", exitCode: 0 };
+    });
+    mockRunShell.mockReset().mockResolvedValue({ stdout: "ok", stderr: "", exitCode: 0 });
+    mockLoadRelayConfig.mockReset().mockResolvedValue(APP_CONFIG as never);
+    mockPreflight.mockReset().mockResolvedValue(PASSED);
+    mockRecordDeploy.mockReset().mockResolvedValue({ record: { id: "d-1" } } as never);
+  });
+
+  afterEach(async () => {
+    resetOperationLockForTests();
+    (env as { APPS_DIR: string }).APPS_DIR = originalAppsDir;
+    await rm(appsDir, { recursive: true, force: true });
+    vi.clearAllMocks();
+  });
+
+  const kindOf = (entry: Entry) => (entry.endsWith("rollback") ? "rollback" : "deploy");
+  const ran = (entry: Entry) => (entry.startsWith("MCP") ? "ok" : 200);
+
+  const holders = ["plain deploy", "stream deploy", "rollback"] as const;
+  const challengers = ["plain deploy", "stream deploy", "rollback", "MCP deploy", "MCP rollback"] as const;
+
+  interface Overlap {
+    holder: Entry;
+    challenger: Entry;
+    /** Where the holder is when the second request arrives. */
+    at: "the config load" | "compose build";
+    names: readonly [string, string];
+  }
+
+  const refused: Overlap[] = [
+    ...holders.flatMap((holder) =>
+      challengers.map((challenger) => ({ holder, challenger, at: "the config load" as const, names: ["demo", "demo"] as const })),
+    ),
+    ...holders.map((holder) => ({ holder, challenger: "plain deploy" as const, at: "compose build" as const, names: ["demo", "demo"] as const })),
+    // Two names for one directory are one app.
+    { holder: "plain deploy", challenger: "stream deploy", at: "the config load", names: ["alias", "demo"] },
+    { holder: "stream deploy", challenger: "rollback", at: "the config load", names: ["alias", "demo"] },
+    { holder: "rollback", challenger: "plain deploy", at: "the config load", names: ["alias", "demo"] },
+  ];
+
+  it.each(refused)(
+    "refuses a $challenger of $names.1 while a $holder of $names.0 is at $at",
+    async ({ holder, challenger, at, names }) => {
+      const held = at === "compose build" ? holdBuild() : holdConfigLoad();
+      const first = operate(holder, names[0]);
+      await held.reached;
+      const touched = () => [
+        mockRunExec.mock.calls.length,
+        mockRunShell.mock.calls.length,
+        mockLoadRelayConfig.mock.calls.length,
+        mockPreflight.mock.calls.length,
+        mockRecordDeploy.mock.calls.length,
+      ];
+      const before = touched();
+
+      const second = await operate(challenger, names[1]);
+
+      expect(second.outcome).toBe(challenger.startsWith("MCP") ? "error" : 409);
+      // The message names the app, never its directory.
+      expect(second.error).toMatch(
+        new RegExp(`^Cannot start ${kindOf(challenger)}: ${kindOf(holder)} of demo is already in progress since [0-9T:.-]+Z$`),
+      );
+      if (challenger === "rollback") expect(second.phase).toBe("before_reset");
+      // Nothing of the app was read or changed, and no history row was written.
+      expect(touched()).toEqual(before);
+
+      held.open();
+      expect((await first).outcome).toBe(200);
+      expect(isOperationLocked()).toBe(false);
+    },
+  );
+
+  it.each(challengers)("lets a %s of another app run while demo is being deployed", async (challenger) => {
+    const held = holdBuild();
+    const first = operate("plain deploy", "demo");
+    await held.reached;
+
+    const second = await operate(challenger, "other");
+
+    expect(second.outcome).toBe(ran(challenger));
+    expect(second.error).toBeUndefined();
+    held.open();
+    expect((await first).outcome).toBe(200);
+  });
+
+  it("reads and writes the app's env while the app is being deployed", async () => {
+    const held = holdBuild();
+    const first = operate("plain deploy", "demo");
+    await held.reached;
+
+    const put = await request("/apps/demo/env", { method: "PUT", body: JSON.stringify({ entries: [{ key: "A", value: "1" }] }) });
+    const get = await request("/apps/demo/env");
+
+    expect(put.status).toBe(200);
+    expect(await get.json()).toEqual({ entries: [{ key: "A", value: "1" }] });
+    held.open();
+    await first;
+  });
+
+  const configError = () => mockLoadRelayConfig.mockRejectedValueOnce(new RelayConfigError("No .relay.yml found"));
+  const blocked = () => mockPreflight.mockResolvedValueOnce({ passed: false, checks: [] });
+  const buildFails = () => void buildExits.push(1);
+  const autoRollback = () => {
+    mockLoadRelayConfig.mockResolvedValue({ ...APP_CONFIG, rollback: true } as never);
+    buildFails();
+  };
+
+  const ends: Array<{ entry: Entry; end: string; arrange?: () => unknown; body?: Record<string, unknown>; shows: RegExp }> = [
+    ...(["plain deploy", "stream deploy"] as const).flatMap((entry) => [
+      { entry, end: "success", shows: /"success":true/ },
+      { entry, end: "a failed deploy", arrange: buildFails, shows: /"success":false/ },
+      { entry, end: "an auto-rollback", arrange: autoRollback, shows: /"name":"rollback:/ },
+      { entry, end: "a blocked pre-flight", arrange: blocked, shows: /"blocked":true|event: blocked/ },
+      { entry, end: "a config error", arrange: configError, shows: /No \.relay\.yml found/ },
+      { entry, end: "an unknown branch", body: { branch: "gone" }, shows: /No branch 'gone'/ },
+    ]),
+    { entry: "rollback", end: "success", shows: /"success":true/ },
+    { entry: "rollback", end: "a blocked pre-flight", arrange: blocked, shows: /"blocked":true/ },
+    { entry: "rollback", end: "a config error after the reset", arrange: configError, shows: /No \.relay\.yml found/ },
+    { entry: "rollback", end: "a failed rebuild", arrange: buildFails, shows: /Rebuild failed/ },
+  ];
+
+  it.each(ends)("frees the app after a $entry that ends in $end", async ({ entry, arrange, body, shows }) => {
+    arrange?.();
+
+    const first = await operate(entry, "demo", body);
+    expect(first.text).toMatch(shows);
+
+    mockLoadRelayConfig.mockResolvedValue(APP_CONFIG as never);
+    expect(isOperationLocked()).toBe(false);
+    const next = await operate("plain deploy", "demo");
+    expect(next.outcome).toBe(200);
+    expect(next.text).toContain('"success":true');
+  });
+
+  it("keeps the app claimed after a client leaves the stream, until the deploy has settled", async () => {
+    const held = holdBuild();
+    const res = await request("/apps/demo/deploy?stream=true", { method: "POST", body: "{}" });
+    await held.reached;
+    await res.body!.cancel();
+
+    expect((await operate("plain deploy", "demo")).outcome).toBe(409);
+
+    held.open();
+    await vi.waitFor(() => expect(isOperationLocked()).toBe(false));
+    expect((await operate("plain deploy", "demo")).outcome).toBe(200);
   });
 });
